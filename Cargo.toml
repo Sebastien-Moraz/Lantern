@@ -1,0 +1,34 @@
+[package]
+name = "gpui-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+env_logger = { version = "0.11", default-features = false }
+futures = { version = "0.3", default-features = false }
+# Wayland uniquement : on retire le backend X11 (libX11/xcb ne sont plus chargées)
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+# chargement à la demande de NVML (utilisation du GPU)
+libloading = "0.8"
+# sous-surface Wayland pour la vidéo (mêmes versions que GPUI)
+wayland-client = "0.31.2"
+wayland-backend = { version = "0.3.3", features = ["client_system"] }
+wayland-protocols = { version = "0.31.2", features = ["client"] }
+khronos-egl = { version = "6", features = ["dynamic"] }
+smallvec = "1"
+
+# xattr 0.2.3 (dépendance transitive de gpui) ne compile plus avec libc récent
+[patch.crates-io]
+xattr = { path = "patches/xattr" }
+blade-graphics = { path = "patches/blade-graphics" }
+gpui = { path = "patches/gpui" }
+
+# Binaire plus petit => moins de pages de code en mémoire
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
