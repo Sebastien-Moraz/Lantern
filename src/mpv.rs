@@ -41,6 +41,8 @@ struct MpvRenderParam {
     data: *mut c_void,
 }
 
+const MPV_FORMAT_NONE: c_int = 0;
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
@@ -56,8 +58,29 @@ const PARAM_SW_STRIDE: c_int = 19;
 const PARAM_SW_POINTER: c_int = 20;
 const UPDATE_FRAME: u64 = 1;
 
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+#[repr(C)]
+struct MpvEventProperty {
+    name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
+const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_FILE_LOADED: c_int = 8;
+const EVENT_PLAYBACK_RESTART: c_int = 21;
+const EVENT_PROPERTY_CHANGE: c_int = 22;
+
 #[link(name = "mpv")]
 unsafe extern "C" {
+    fn mpv_observe_property(ctx: *mut MpvHandle, userdata: u64, name: *const c_char, format: c_int) -> c_int;
+    fn mpv_wait_event(ctx: *mut MpvHandle, timeout: f64) -> *mut MpvEvent;
+    fn mpv_wakeup(ctx: *mut MpvHandle);
     fn mpv_create() -> *mut MpvHandle;
     fn mpv_initialize(ctx: *mut MpvHandle) -> c_int;
     fn mpv_terminate_destroy(ctx: *mut MpvHandle);
@@ -140,6 +163,82 @@ pub struct VideoFrame {
     pub bgra: Vec<u8>,
 }
 
+/// État du lecteur, tenu à jour par les notifications de mpv (thread `mpv-events`) :
+/// le lire ne coûte qu'un verrou, aucun appel à mpv.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerState {
+    pub idle: bool,
+    pub pos: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub title: String,
+    pub paused_for_cache: bool,
+    pub seeking: bool,
+    pub core_idle: bool,
+    /// mpv a configuré la sortie vidéo (au moins une image prête).
+    pub video_ready: bool,
+    /// Fin de la zone préchargée, en secondes.
+    pub cache_end: f64,
+    /// Incrémenté quand la liste des pistes change.
+    pub tracks_gen: u64,
+    /// Incrémenté à chaque fichier chargé.
+    pub file_gen: u64,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        Self {
+            idle: true,
+            pos: 0.,
+            duration: 0.,
+            paused: false,
+            volume: 100.,
+            muted: false,
+            speed: 1.,
+            title: String::new(),
+            paused_for_cache: false,
+            seeking: false,
+            core_idle: true,
+            video_ready: false,
+            cache_end: 0.,
+            tracks_gen: 0,
+            file_gen: 0,
+        }
+    }
+}
+
+/// Ce qui a changé, signalé à l'interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// Nouvelle image vidéo (mode relecture), ou sous-surface déplacée (mode direct).
+    Frame,
+    /// Un état important a changé (pause, titre, volume…), pas seulement la position.
+    State,
+    /// Saut dans la vidéo terminé.
+    Seeked,
+}
+
+/// Propriétés observées : (nom, format). L'index sert d'identifiant.
+const OBSERVED: &[(&str, c_int)] = &[
+    ("idle-active", MPV_FORMAT_FLAG),
+    ("time-pos", MPV_FORMAT_DOUBLE),
+    ("duration", MPV_FORMAT_DOUBLE),
+    ("pause", MPV_FORMAT_FLAG),
+    ("volume", MPV_FORMAT_DOUBLE),
+    ("mute", MPV_FORMAT_FLAG),
+    ("speed", MPV_FORMAT_DOUBLE),
+    ("media-title", MPV_FORMAT_STRING),
+    ("paused-for-cache", MPV_FORMAT_FLAG),
+    ("seeking", MPV_FORMAT_FLAG),
+    ("core-idle", MPV_FORMAT_FLAG),
+    ("vo-configured", MPV_FORMAT_FLAG),
+    ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
+    ("track-list", MPV_FORMAT_NONE),
+];
+
 #[derive(Default)]
 struct RenderState {
     dirty: bool,
@@ -159,8 +258,12 @@ struct Shared {
     stats: Mutex<RenderStats>,
     /// Description du moteur de rendu (« GPU OpenGL (…) » ou « CPU (logiciel) »).
     backend: Mutex<String>,
-    /// Appelé (depuis le thread render) quand une nouvelle frame est dispo.
-    on_frame: Box<dyn Fn() + Send + Sync>,
+    /// État du lecteur (mis à jour par le thread d'événements).
+    player: Mutex<PlayerState>,
+    /// Arrêt du thread d'événements.
+    events_stop: AtomicBool,
+    /// Prévient l'interface (depuis les threads de rendu / d'événements).
+    notify: Box<dyn Fn(Change) + Send + Sync>,
 }
 
 /// Appelé par mpv (depuis un de ses threads) : on ne doit appeler aucune
@@ -175,13 +278,16 @@ pub struct Mpv {
     handle: Handle,
     shared: Arc<Shared>,
     render_thread: Option<JoinHandle<()>>,
+    event_thread: Option<JoinHandle<()>>,
 }
 
 impl Mpv {
-    /// `on_frame` est appelé depuis un thread de fond à chaque nouvelle frame (en mode
-    /// direct : seulement quand la sous-surface a bougé, pour que GPUI valide sa position).
+    /// `notify` est appelé depuis un thread de fond :
+    /// - `Change::Frame` à chaque nouvelle image (en mode direct : seulement quand la
+    ///   sous-surface a bougé, pour que GPUI valide sa position) ;
+    /// - `Change::State` / `Change::Seeked` quand l'état du lecteur change.
     /// `window` : fenêtre Wayland où créer la sous-surface vidéo (mode direct).
-    pub fn new(on_frame: impl Fn() + Send + Sync + 'static, window: Option<WaylandWindow>) -> Result<Self, String> {
+    pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<WaylandWindow>) -> Result<Self, String> {
         let raw = unsafe { mpv_create() };
         if raw.is_null() {
             return Err("mpv_create a échoué".into());
@@ -258,7 +364,9 @@ impl Mpv {
             latest_frame: Mutex::new(None),
             stats: Mutex::new(RenderStats::default()),
             backend: Mutex::new(String::new()),
-            on_frame: Box::new(on_frame),
+            player: Mutex::new(PlayerState::default()),
+            events_stop: AtomicBool::new(false),
+            notify: Box::new(notify),
         });
 
         let thread_shared = shared.clone();
@@ -268,7 +376,17 @@ impl Mpv {
             .spawn(move || render_loop(handle, window, thread_shared, ready_tx))
             .map_err(|e| e.to_string())?;
 
-        let mpv = Self { handle, shared, render_thread: Some(render_thread) };
+        for (i, (name, format)) in OBSERVED.iter().enumerate() {
+            let name = CString::new(*name).unwrap();
+            unsafe { mpv_observe_property(raw, i as u64, name.as_ptr(), *format) };
+        }
+        let event_shared = shared.clone();
+        let event_thread = std::thread::Builder::new()
+            .name("mpv-events".into())
+            .spawn(move || event_loop(handle, event_shared))
+            .map_err(|e| e.to_string())?;
+
+        let mpv = Self { handle, shared, render_thread: Some(render_thread), event_thread: Some(event_thread) };
         ready_rx.recv().map_err(|_| "thread de rendu mort".to_string())??;
         Ok(mpv)
     }
@@ -439,6 +557,11 @@ impl Mpv {
         }
     }
 
+    /// État courant du lecteur (sans appel à mpv).
+    pub fn state(&self) -> PlayerState {
+        self.shared.player.lock().unwrap().clone()
+    }
+
     pub fn render_stats(&self) -> RenderStats {
         *self.shared.stats.lock().unwrap()
     }
@@ -465,14 +588,75 @@ pub struct Track {
 impl Drop for Mpv {
     fn drop(&mut self) {
         self.save_position();
-        // 1. arrêter le thread de rendu (il libère le contexte de rendu)
+        // 1. arrêter le thread d'événements (seul lui appelle mpv_wait_event)
+        self.shared.events_stop.store(true, Ordering::Relaxed);
+        unsafe { mpv_wakeup(self.handle.0) };
+        if let Some(t) = self.event_thread.take() {
+            let _ = t.join();
+        }
+        // 2. arrêter le thread de rendu (il libère le contexte de rendu)
         self.shared.state.lock().unwrap().stop = true;
         self.shared.wake.notify_one();
         if let Some(t) = self.render_thread.take() {
             let _ = t.join();
         }
-        // 2. détruire le lecteur
+        // 3. détruire le lecteur
         unsafe { mpv_terminate_destroy(self.handle.0) };
+    }
+}
+
+/// Attend les notifications de mpv et tient `PlayerState` à jour.
+fn event_loop(handle: Handle, shared: Arc<Shared>) {
+    while !shared.events_stop.load(Ordering::Relaxed) {
+        let ev = unsafe { &*mpv_wait_event(handle.0, -1.) };
+        match ev.event_id {
+            EVENT_SHUTDOWN => break,
+            EVENT_FILE_LOADED => {
+                shared.player.lock().unwrap().file_gen += 1;
+                (shared.notify)(Change::State);
+            }
+            EVENT_PLAYBACK_RESTART => (shared.notify)(Change::Seeked),
+            EVENT_PROPERTY_CHANGE => {
+                let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
+                let Some(&(name, _)) = OBSERVED.get(ev.reply_userdata as usize) else { continue };
+                let present = prop.format != MPV_FORMAT_NONE && !prop.data.is_null();
+                let flag = || present && unsafe { *(prop.data as *const c_int) } != 0;
+                let num = |default: f64| if present { unsafe { *(prop.data as *const f64) } } else { default };
+                let mut st = shared.player.lock().unwrap();
+                let before = st.clone();
+                match name {
+                    "idle-active" => st.idle = !present || flag(),
+                    "time-pos" => st.pos = num(0.),
+                    "duration" => st.duration = num(0.),
+                    "pause" => st.paused = flag(),
+                    "volume" => st.volume = num(100.),
+                    "mute" => st.muted = flag(),
+                    "speed" => st.speed = num(1.),
+                    "media-title" => {
+                        st.title = if present {
+                            let p = unsafe { *(prop.data as *const *const c_char) };
+                            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "paused-for-cache" => st.paused_for_cache = flag(),
+                    "seeking" => st.seeking = flag(),
+                    "core-idle" => st.core_idle = flag(),
+                    "vo-configured" => st.video_ready = flag(),
+                    "demuxer-cache-time" => st.cache_end = num(0.),
+                    "track-list" => st.tracks_gen += 1,
+                    _ => {}
+                }
+                // la position et le cache changent sans cesse : l'interface les relit à son rythme
+                let important = !matches!(name, "time-pos" | "demuxer-cache-time") && *st != before;
+                drop(st);
+                if important {
+                    (shared.notify)(Change::State);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -659,7 +843,7 @@ fn render_loop(
             }
             // la nouvelle position n'est prise en compte qu'au prochain commit de GPUI
             if moved {
-                (shared.on_frame)();
+                (shared.notify)(Change::Frame);
             }
             continue;
         }
@@ -756,7 +940,7 @@ fn render_loop(
             st.copy_ms = (t2 - t1).as_secs_f32() * 1000.;
         }
         *shared.latest_frame.lock().unwrap() = Some(VideoFrame { width: w as u32, height: h as u32, bgra });
-        (shared.on_frame)();
+        (shared.notify)(Change::Frame);
     }
 
     unsafe { mpv_render_context_free(ctx) };

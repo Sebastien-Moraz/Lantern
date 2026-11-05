@@ -5,6 +5,7 @@
 //! préchargée, menus vitesse / audio / sous-titres, reprise de lecture, récents,
 //! glisser-déposer, raccourcis clavier YouTube.
 
+mod desktop;
 mod gl;
 mod gpu;
 mod icons;
@@ -31,7 +32,7 @@ use gpui::{
 };
 
 use icons::{Assets, Icon};
-use mpv::{Mpv, Track, TrackKind};
+use mpv::{Change, Mpv, Track, TrackKind};
 
 actions!(
     player,
@@ -209,6 +210,11 @@ struct Player {
     was_fullscreen: bool,
     /// Mesure de l'utilisation GPU, ouverte au premier affichage des statistiques.
     gpu: Option<Option<gpu::Gpu>>,
+    /// MPRIS + anti-veille.
+    desktop: Option<desktop::Desktop>,
+    /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
+    tracks_gen: u64,
+    file_gen: u64,
     ticks: u32,
     _tasks: Vec<gpui::Task<()>>,
 }
@@ -218,11 +224,11 @@ impl Player {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
-        // mpv signale chaque nouvelle frame depuis son thread de rendu.
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        // mpv signale les nouvelles images et les changements d'état depuis ses threads.
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
         let (mpv, error) = match Mpv::new(
-            move || {
-                let _ = tx.unbounded_send(());
+            move |c| {
+                let _ = tx.unbounded_send(c);
             },
             wayland_window(window),
         ) {
@@ -230,10 +236,33 @@ impl Player {
             Err(e) => (None, Some(format!("Impossible de démarrer mpv : {e}").into())),
         };
 
+        let desktop = mpv.clone().map(desktop::Desktop::start);
         let frames = cx.spawn_in(window, async move |this, cx| {
-            while rx.next().await.is_some() {
-                while rx.try_recv().is_ok() {} // on ne garde que la plus récente
-                if this.update_in(cx, |this, window, cx| this.show_new_frame(window, cx)).is_err() {
+            while let Some(first) = rx.next().await {
+                // on regroupe les notifications en attente
+                let mut pending = vec![first];
+                while let Ok(c) = rx.try_recv() {
+                    pending.push(c);
+                }
+                let r = this.update_in(cx, |this, window, cx| {
+                    if pending.contains(&Change::Frame) {
+                        this.show_new_frame(window, cx);
+                    }
+                    if pending.contains(&Change::State) {
+                        if this.sync_state(window, cx) {
+                            cx.notify();
+                        }
+                        if let Some(d) = &this.desktop {
+                            d.update();
+                        }
+                    }
+                    if pending.contains(&Change::Seeked)
+                        && let Some(d) = &this.desktop
+                    {
+                        d.seeked();
+                    }
+                });
+                if r.is_err() {
                     break;
                 }
             }
@@ -300,6 +329,9 @@ impl Player {
             windowed_size: None,
             was_fullscreen: false,
             gpu: None,
+            desktop,
+            tracks_gen: 0,
+            file_gen: 0,
             ticks: 0,
             _tasks: vec![frames, ticker],
         };
@@ -483,7 +515,7 @@ impl Player {
             v.push(("Build", "debug (lent : utilise --release)".into()));
         }
         if self.log_stats {
-            let keys = ["Images perdues", "Cache", "GPU", "Processus"];
+            let keys = ["Images perdues", "Interface", "GPU", "Processus"];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
             eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));
@@ -514,34 +546,7 @@ impl Player {
         }
         let mut changed = false;
 
-        if let Some(m) = self.mpv.clone() {
-            let st = Status {
-                idle: m.get_flag("idle-active").unwrap_or(true),
-                pos: m.get_f64("time-pos").unwrap_or(0.),
-                duration: m.get_f64("duration").unwrap_or(0.),
-                paused: m.get_flag("pause").unwrap_or(false),
-                volume: m.get_f64("volume").unwrap_or(100.),
-                muted: m.get_flag("mute").unwrap_or(false),
-                speed: m.get_f64("speed").unwrap_or(1.),
-                title: m.get_string("media-title").unwrap_or_default(),
-                video_ready: m.get_flag("vo-configured").unwrap_or(false),
-                buffering: m.get_flag("paused-for-cache").unwrap_or(false)
-                    || m.get_flag("seeking").unwrap_or(false) && m.get_flag("core-idle").unwrap_or(false),
-                cache_end: m.get_f64("demuxer-cache-time").unwrap_or(0.),
-            };
-            if st.idle && !self.st.idle {
-                self.clear_frame(window, cx);
-            }
-            if st != self.st {
-                self.st = st;
-                changed = true;
-            }
-            // Pistes : relues environ chaque seconde (et à l'ouverture du menu)
-            if self.ticks % 7 == 0 && !self.st.idle {
-                self.tracks = m.tracks();
-                m.limit_back_cache();
-            }
-        }
+        changed |= self.sync_state(window, cx);
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
             self.update_stats(window);
@@ -567,6 +572,48 @@ impl Player {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Recopie l'état de mpv (tenu à jour par ses notifications, sans appel à mpv).
+    /// Renvoie `true` s'il faut redessiner : la position n'est prise en compte qu'à la
+    /// seconde près, et seulement si les contrôles sont visibles.
+    fn sync_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(m) = self.mpv.clone() else { return false };
+        let ps = m.state();
+        let st = Status {
+            idle: ps.idle,
+            pos: ps.pos,
+            duration: ps.duration,
+            paused: ps.paused,
+            volume: ps.volume,
+            muted: ps.muted,
+            speed: ps.speed,
+            title: ps.title,
+            buffering: ps.paused_for_cache || ps.seeking && ps.core_idle,
+            video_ready: ps.video_ready,
+            cache_end: ps.cache_end,
+        };
+        if st.idle && !self.st.idle {
+            self.clear_frame(window, cx);
+        }
+        if ps.tracks_gen != self.tracks_gen {
+            self.tracks_gen = ps.tracks_gen;
+            self.tracks = m.tracks();
+        }
+        // cache arrière : recalculé à chaque fichier, puis toutes les ~5 s (débit estimé)
+        if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
+            self.file_gen = ps.file_gen;
+            m.limit_back_cache();
+        }
+        if st == self.st {
+            return false;
+        }
+        let without_time = |s: &Status| Status { pos: 0., cache_end: 0., ..s.clone() };
+        let seconds = |s: &Status| (s.pos.floor(), s.cache_end.floor());
+        let shown = self.controls_visible || st.idle || self.show_stats;
+        let redraw = without_time(&st) != without_time(&self.st) || (shown && seconds(&st) != seconds(&self.st));
+        self.st = st;
+        redraw
     }
 
     fn wants_controls(&self) -> bool {

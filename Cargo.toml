@@ -12,6 +12,8 @@ image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 # chargement à la demande de NVML (utilisation du GPU)
 libloading = "0.8"
+# D-Bus : MPRIS (touches multimédia) et anti-veille (déjà utilisé par GPUI)
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # sous-surface Wayland pour la vidéo (mêmes versions que GPUI)
 wayland-client = "0.31.2"
 wayland-backend = { version = "0.3.3", features = ["client_system"] }
