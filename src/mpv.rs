@@ -330,6 +330,8 @@ impl Mpv {
             ("demuxer-donate-buffer", "no"),
             // Mise à l'échelle de qualité en rendu GPU (équivalent de profile=gpu-hq)
             ("profile", "high-quality"),
+            // tramage adapté à la profondeur de la sortie (8 bits : évite les bandes)
+            ("dither-depth", "auto"),
             ("terminal", "no"),
             ("osd-level", "0"),
         ] {
@@ -728,7 +730,7 @@ fn create_render_context(
         });
         match direct {
             Ok((ctx, gl, surface)) => {
-                let name = format!("GPU OpenGL direct, sans copie ({})", gl.renderer);
+                let name = format!("GPU OpenGL direct, sans copie, {} bits ({})", gl.depth, gl.renderer);
                 return Ok((ctx, Backend::Direct { gl, surface }, name));
             }
             Err(e) => eprintln!("Affichage direct impossible ({e}) — repli sur la relecture"),
@@ -827,6 +829,8 @@ fn render_loop(
             let ok = unsafe { mpv_render_context_render(ctx, params.as_mut_ptr()) } >= 0;
             let t1 = std::time::Instant::now();
             if ok {
+                let (r, left, right) = surface.corners;
+                gl.clear_corners(w, h, r, left, right);
                 if let Err(e) = gl.swap_buffers() {
                     eprintln!("{e}");
                 }

@@ -51,6 +51,10 @@ pub struct Placement {
     pub w: f32,
     pub h: f32,
     pub scale: f32,
+    /// Rayon des coins arrondis du bas (pixels logiques), et quels coins.
+    pub radius: f32,
+    pub round_left: bool,
+    pub round_right: bool,
 }
 
 #[derive(Default)]
@@ -99,6 +103,8 @@ pub struct VideoSurface {
     applied: Option<Placement>,
     /// Taille du buffer en pixels physiques.
     pub buffer_size: (i32, i32),
+    /// Coins du bas à rendre transparents : (rayon en pixels physiques, gauche, droite).
+    pub corners: (f32, bool, bool),
 }
 
 impl VideoSurface {
@@ -145,6 +151,7 @@ impl VideoSurface {
             display: win.display,
             applied: None,
             buffer_size: (16, 16),
+            corners: (0., false, false),
         })
     }
 
@@ -195,10 +202,16 @@ impl VideoSurface {
         unsafe { wl_egl_window_resize(self.egl_window, bw, bh, 0, 0) };
         self.buffer_size = (bw, bh);
 
-        // La vidéo est opaque : le compositeur peut ignorer ce qu'il y a dessous.
+        let r = if p.round_left || p.round_right { p.radius.max(0.) } else { 0. };
+        self.corners = (r * bw as f32 / w as f32, p.round_left, p.round_right);
+
+        // La vidéo est opaque (sauf les coins arrondis) : le compositeur peut ignorer
+        // ce qu'il y a dessous.
         let qh = self.queue.handle();
         let region = self.compositor.create_region(&qh, ());
-        region.add(0, 0, w, h);
+        let rc = r.ceil() as i32;
+        region.add(0, 0, w, h - rc);
+        region.add(rc, h - rc, w - 2 * rc, rc);
         self.surface.set_opaque_region(Some(&region));
         region.destroy();
         true

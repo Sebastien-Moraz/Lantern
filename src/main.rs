@@ -515,7 +515,7 @@ impl Player {
             v.push(("Build", "debug (lent : utilise --release)".into()));
         }
         if self.log_stats {
-            let keys = ["Images perdues", "Interface", "GPU", "Processus"];
+            let keys = ["Moteur", "Images perdues", "Interface", "GPU", "Processus"];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
             eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));
@@ -987,7 +987,8 @@ fn pill_button(id: &'static str, i: Icon, label: &'static str, primary: bool) ->
 }
 
 impl Player {
-    fn video_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `corners` : rayon des coins arrondis du bas de la fenêtre, et quels coins.
+    fn video_layer(&self, corners: (f32, bool, bool), cx: &mut Context<Self>) -> impl IntoElement {
         // Indique à mpv où se trouve la zone vidéo (position + taille, à chaque rendu).
         let mpv = self.mpv.clone();
         let placement = canvas(
@@ -999,6 +1000,9 @@ impl Player {
                         w: b.size.width / px(1.),
                         h: b.size.height / px(1.),
                         scale: window.scale_factor(),
+                        radius: corners.0,
+                        round_left: corners.1,
+                        round_right: corners.2,
                     });
                 }
             },
@@ -1909,6 +1913,16 @@ impl Render for Player {
         // Mode direct : la vidéo est sous la fenêtre, GPUI laisse la zone transparente.
         let see_through = !self.st.idle && self.mpv.as_ref().is_some_and(|m| m.is_direct());
         let video_bg = if see_through { transparent_black() } else { black() };
+        // coins arrondis du bas de la fenêtre, que la vidéo doit suivre (rayon intérieur,
+        // dans la bordure de 1 px)
+        let video_corners = match window.window_decorations() {
+            Decorations::Client { tiling } if !window.is_fullscreen() => (
+                (ROUNDING - px(1.)) / px(1.),
+                !(tiling.bottom || tiling.left),
+                !(tiling.bottom || tiling.right),
+            ),
+            _ => (0., false, false),
+        };
         let show_ui = self.controls_visible || self.st.idle;
 
         let content = div()
@@ -1954,7 +1968,7 @@ impl Render for Player {
             .text_color(white())
             .when(!show_ui, |d| d.cursor(CursorStyle::None))
             .child(self.global_mouse_listener(cx))
-            .child(self.video_layer(cx))
+            .child(self.video_layer(video_corners, cx))
             .child(self.center_overlays())
             .when(self.st.idle, |d| d.child(self.welcome(cx)))
             .children(self.osd_view())
@@ -1974,7 +1988,6 @@ impl Render for Player {
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element();
 
-        // coins du bas carrés en mode direct : la vidéo (rectangulaire) déborderait de l'arrondi
         window_frame(window, content, see_through)
     }
 }
@@ -2000,7 +2013,9 @@ fn resize_edge(pos: Point<Pixels>, m: Pixels, size: Size<Pixels>) -> Option<Resi
 
 /// Décorations côté client : marge transparente pour l'ombre et les poignées de
 /// redimensionnement, coins arrondis. Rien de tout ça en plein écran.
-fn window_frame(window: &mut Window, content: AnyElement, square_bottom: bool) -> AnyElement {
+/// `see_through` : la vidéo est affichée sous la fenêtre (mode direct), le contenu
+/// est transparent à cet endroit.
+fn window_frame(window: &mut Window, content: AnyElement, see_through: bool) -> AnyElement {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return content;
     };
@@ -2040,6 +2055,9 @@ fn window_frame(window: &mut Window, content: AnyElement, square_bottom: bool) -
             .size_full()
             .absolute(),
         )
+        // L'ombre est un rectangle sombre peint *sous* tout le contenu : elle voilerait
+        // la vidéo affichée sous la fenêtre. On ne la peint alors que dans la marge.
+        .when(!tiling.is_tiled() && see_through, |d| d.child(margin_shadow()))
         .when(!tiling.top, |d| d.pt(RESIZE_MARGIN))
         .when(!tiling.bottom, |d| d.pb(RESIZE_MARGIN))
         .when(!tiling.left, |d| d.pl(RESIZE_MARGIN))
@@ -2062,21 +2080,49 @@ fn window_frame(window: &mut Window, content: AnyElement, square_bottom: bool) -
                 .when(!tiling.right, |d| d.border_r_1())
                 .when(!(tiling.top || tiling.left), |d| d.rounded_tl(ROUNDING))
                 .when(!(tiling.top || tiling.right), |d| d.rounded_tr(ROUNDING))
-                .when(!(tiling.bottom || tiling.left || square_bottom), |d| d.rounded_bl(ROUNDING))
-                .when(!(tiling.bottom || tiling.right || square_bottom), |d| d.rounded_br(ROUNDING))
-                // L'ombre est un rectangle sombre peint *sous* tout le contenu : invisible
-                // d'habitude, mais elle voilerait la vidéo affichée en dessous de la fenêtre.
-                .when(!tiling.is_tiled() && !square_bottom, |d| {
-                    d.shadow(vec![BoxShadow {
-                        color: black().opacity(0.45),
-                        blur_radius: RESIZE_MARGIN / 2.,
-                        spread_radius: px(0.),
-                        offset: point(px(0.), px(0.)),
-                    }])
-                })
+                .when(!(tiling.bottom || tiling.left), |d| d.rounded_bl(ROUNDING))
+                .when(!(tiling.bottom || tiling.right), |d| d.rounded_br(ROUNDING))
+                .when(!tiling.is_tiled() && !see_through, |d| d.shadow(window_shadow()))
                 .child(content),
         )
         .into_any_element()
+}
+
+fn window_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: black().opacity(0.45),
+        blur_radius: RESIZE_MARGIN / 2.,
+        spread_radius: px(0.),
+        offset: point(px(0.), px(0.)),
+    }]
+}
+
+/// Ombre de la fenêtre limitée à la marge extérieure (4 bandes autour du cadre).
+fn margin_shadow() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |outer, _, window, _| {
+            let m = RESIZE_MARGIN;
+            let inner = Bounds::new(
+                point(outer.origin.x + m, outer.origin.y + m),
+                size(outer.size.width - m * 2., outer.size.height - m * 2.),
+            );
+            let strips = [
+                Bounds::new(outer.origin, size(outer.size.width, m)),
+                Bounds::new(point(outer.origin.x, inner.bottom()), size(outer.size.width, m)),
+                Bounds::new(point(outer.origin.x, inner.top()), size(m, inner.size.height)),
+                Bounds::new(point(inner.right(), inner.top()), size(m, inner.size.height)),
+            ];
+            let shadow = window_shadow();
+            for strip in strips {
+                window.with_content_mask(Some(gpui::ContentMask { bounds: strip }), |window| {
+                    window.paint_shadows(inner, gpui::Corners::all(ROUNDING), &shadow)
+                });
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 // ===================================================================== main

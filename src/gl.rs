@@ -34,6 +34,8 @@ const GL_RENDERER: u32 = 0x1F01;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_LINEAR: i32 = 0x2601;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 
 /// Les quelques fonctions OpenGL dont on a besoin, chargées via eglGetProcAddress.
 #[allow(clippy::type_complexity)]
@@ -51,6 +53,11 @@ struct Fns {
     pixel_storei: extern "system" fn(u32, i32),
     read_pixels: extern "system" fn(i32, i32, i32, i32, u32, u32, *mut c_void),
     get_string: extern "system" fn(u32) -> *const u8,
+    enable: extern "system" fn(u32),
+    disable: extern "system" fn(u32),
+    scissor: extern "system" fn(i32, i32, i32, i32),
+    clear_color: extern "system" fn(f32, f32, f32, f32),
+    clear: extern "system" fn(u32),
 }
 
 pub struct GlContext {
@@ -62,6 +69,8 @@ pub struct GlContext {
     fns: Fns,
     /// Nom du GPU / pilote OpenGL (pour les statistiques).
     pub renderer: String,
+    /// Bits par couleur de la surface (8 ou 10), 0 en mode FBO.
+    pub depth: i32,
     fbo: u32,
     tex: u32,
     size: (i32, i32),
@@ -106,7 +115,18 @@ impl GlContext {
         for display in displays {
             match Self::try_display(&egl, display) {
                 Ok((context, fns, renderer)) => {
-                    return Ok(Self { egl, display, context, surface: None, fns, renderer, fbo: 0, tex: 0, size: (0, 0) });
+                    return Ok(Self {
+                        egl,
+                        display,
+                        context,
+                        surface: None,
+                        fns,
+                        renderer,
+                        depth: 0,
+                        fbo: 0,
+                        tex: 0,
+                        size: (0, 0),
+                    });
                 }
                 Err(e) => {
                     last_err = e;
@@ -126,7 +146,12 @@ impl GlContext {
             .map_err(|e| format!("eglGetPlatformDisplay(wayland) : {e}"))?;
         egl.initialize(display).map_err(|e| format!("eglInitialize : {e}"))?;
         egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI : {e}"))?;
-        // RGB 8 bits sans alpha : le compositeur sait que la vidéo est opaque.
+        // Surface avec canal alpha : les pixels hors des coins arrondis de la fenêtre
+        // sont rendus transparents (`clear_corners`).
+        // 8 bits par défaut : mpv tramera l'image (dither-depth), ce qui évite les bandes.
+        // `PLAYER_DEPTH=10` demande du 10 bits, utile seulement si le compositeur et l'écran
+        // sont en 10 bits (sinon le compositeur tronque, sans tramage). Le pilote NVIDIA
+        // n'en propose de toute façon pas sous Wayland (seulement du 16 bits flottant).
         let mut configs = Vec::with_capacity(64);
         egl.choose_config(
             display,
@@ -138,12 +163,19 @@ impl GlContext {
         )
         .map_err(|e| e.to_string())?;
         let attr = |c, a| egl.get_config_attrib(display, c, a).unwrap_or(-1);
-        let config = configs
-            .iter()
-            .copied()
-            .find(|&c| attr(c, egl::ALPHA_SIZE) == 0 && attr(c, egl::RED_SIZE) == 8)
+        let want_10 = std::env::var("PLAYER_DEPTH").as_deref() == Ok("10");
+        let find = |red: i32| {
+            configs.iter().copied().find(|&c| {
+                attr(c, egl::RED_SIZE) == red && attr(c, egl::GREEN_SIZE) == red && attr(c, egl::ALPHA_SIZE) > 0
+            })
+        };
+        let config = want_10
+            .then(|| find(10))
+            .flatten()
+            .or_else(|| find(8))
             .or(configs.first().copied())
             .ok_or("aucune configuration EGL fenêtre")?;
+        let depth = attr(config, egl::RED_SIZE);
         let context = Self::create_context(&egl, display, config)?;
         let surface = unsafe { egl.create_window_surface(display, config, egl_window, None) }
             .map_err(|e| format!("eglCreateWindowSurface : {e}"))?;
@@ -156,7 +188,35 @@ impl GlContext {
         let renderer = unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }
             .to_string_lossy()
             .into_owned();
-        Ok(Self { egl, display, context, surface: Some(surface), fns, renderer, fbo: 0, tex: 0, size: (0, 0) })
+        Ok(Self { egl, display, context, surface: Some(surface), fns, renderer, depth, fbo: 0, tex: 0, size: (0, 0) })
+    }
+
+    /// Rend transparents les pixels situés hors des coins arrondis du bas (rayon `r`
+    /// en pixels physiques), ligne par ligne. Le framebuffer de la fenêtre a son
+    /// origine en bas à gauche.
+    pub fn clear_corners(&self, w: i32, h: i32, r: f32, left: bool, right: bool) {
+        if r < 1. || !(left || right) {
+            return;
+        }
+        let f = &self.fns;
+        (f.enable)(GL_SCISSOR_TEST);
+        (f.clear_color)(0., 0., 0., 0.);
+        for y in 0..(r.ceil() as i32).min(h) {
+            let dy = r - (y as f32 + 0.5);
+            let dx = (r - (r * r - dy * dy).max(0.).sqrt()).round() as i32;
+            if dx <= 0 {
+                continue;
+            }
+            if left {
+                (f.scissor)(0, y, dx, 1);
+                (f.clear)(GL_COLOR_BUFFER_BIT);
+            }
+            if right {
+                (f.scissor)(w - dx, y, dx, 1);
+                (f.clear)(GL_COLOR_BUFFER_BIT);
+            }
+        }
+        (f.disable)(GL_SCISSOR_TEST);
     }
 
     /// Présente l'image dessinée (mode Wayland direct).
@@ -231,6 +291,11 @@ impl GlContext {
             pixel_storei: load!("glPixelStorei"),
             read_pixels: load!("glReadPixels"),
             get_string: load!("glGetString"),
+            enable: load!("glEnable"),
+            disable: load!("glDisable"),
+            scissor: load!("glScissor"),
+            clear_color: load!("glClearColor"),
+            clear: load!("glClear"),
         })
     }
 
