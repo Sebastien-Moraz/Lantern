@@ -89,10 +89,28 @@ impl Icon {
     }
 
     pub const ALL: [Icon; 23] = [
-        Icon::Play, Icon::Pause, Icon::Replay, Icon::Forward, Icon::VolumeUp, Icon::VolumeDown,
-        Icon::VolumeOff, Icon::Fullscreen, Icon::FullscreenExit, Icon::Tune, Icon::Subtitles,
-        Icon::Folder, Icon::Link, Icon::Close, Icon::Minimize, Icon::Maximize, Icon::Restore,
-        Icon::ChevronRight, Icon::ChevronLeft, Icon::Check, Icon::Spinner, Icon::PlayCircle,
+        Icon::Play,
+        Icon::Pause,
+        Icon::Replay,
+        Icon::Forward,
+        Icon::VolumeUp,
+        Icon::VolumeDown,
+        Icon::VolumeOff,
+        Icon::Fullscreen,
+        Icon::FullscreenExit,
+        Icon::Tune,
+        Icon::Subtitles,
+        Icon::Folder,
+        Icon::Link,
+        Icon::Close,
+        Icon::Minimize,
+        Icon::Maximize,
+        Icon::Restore,
+        Icon::ChevronRight,
+        Icon::ChevronLeft,
+        Icon::Check,
+        Icon::Spinner,
+        Icon::PlayCircle,
         Icon::History,
     ];
 }
@@ -108,10 +126,7 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(Icon::ALL
-            .iter()
-            .find(|i| i.path().as_ref() == path)
-            .map(|i| Cow::Owned(i.svg().into_bytes())))
+        Ok(Icon::ALL.iter().find(|i| i.path().as_ref() == path).map(|i| Cow::Owned(i.svg().into_bytes())))
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {

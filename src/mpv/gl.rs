@@ -99,7 +99,9 @@ impl GlContext {
             let mut n = 0;
             if query(devices.len() as i32, devices.as_mut_ptr(), &mut n) != 0 {
                 for dev in &devices[..n.max(0) as usize] {
-                    if let Ok(d) = unsafe { egl.get_platform_display(EGL_PLATFORM_DEVICE_EXT, *dev, &[egl::ATTRIB_NONE]) } {
+                    if let Ok(d) =
+                        unsafe { egl.get_platform_display(EGL_PLATFORM_DEVICE_EXT, *dev, &[egl::ATTRIB_NONE]) }
+                    {
                         displays.push(d);
                     }
                 }
@@ -156,8 +158,17 @@ impl GlContext {
         egl.choose_config(
             display,
             &[
-                egl::RENDERABLE_TYPE, egl::OPENGL_BIT, egl::SURFACE_TYPE, egl::WINDOW_BIT,
-                egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::NONE,
+                egl::RENDERABLE_TYPE,
+                egl::OPENGL_BIT,
+                egl::SURFACE_TYPE,
+                egl::WINDOW_BIT,
+                egl::RED_SIZE,
+                8,
+                egl::GREEN_SIZE,
+                8,
+                egl::BLUE_SIZE,
+                8,
+                egl::NONE,
             ],
             &mut configs,
         )
@@ -185,9 +196,8 @@ impl GlContext {
         // eglSwapBuffers ne doit pas bloquer quand la fenêtre est cachée.
         let _ = egl.swap_interval(display, 0);
         let fns = Self::load_fns(&egl)?;
-        let renderer = unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }
-            .to_string_lossy()
-            .into_owned();
+        let renderer =
+            unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }.to_string_lossy().into_owned();
         Ok(Self { egl, display, context, surface: Some(surface), fns, renderer, depth, fbo: 0, tex: 0, size: (0, 0) })
     }
 
@@ -259,9 +269,8 @@ impl GlContext {
         egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent : {e}"))?;
 
         let fns = Self::load_fns(egl)?;
-        let renderer = unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }
-            .to_string_lossy()
-            .into_owned();
+        let renderer =
+            unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }.to_string_lossy().into_owned();
         if is_software(&renderer) {
             let _ = egl.make_current(display, None, None, None);
             let _ = egl.destroy_context(display, context);
@@ -270,6 +279,8 @@ impl GlContext {
         Ok((context, fns, renderer))
     }
 
+    // `load!` convertit vers le type du champ de `Fns`, qu'on ne peut pas écrire dans la macro.
+    #[allow(clippy::missing_transmute_annotations)]
     fn load_fns(egl: &Egl) -> Result<Fns, String> {
         macro_rules! load {
             ($name:literal) => {{
@@ -368,4 +379,3 @@ impl Drop for GlContext {
         let _ = self.egl.terminate(self.display);
     }
 }
-

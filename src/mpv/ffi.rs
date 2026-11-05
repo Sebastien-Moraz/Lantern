@@ -1,0 +1,116 @@
+//! FFI : sous-ensemble de `mpv/client.h` et `mpv/render.h` (mpv 0.41).
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+#[repr(C)]
+pub(super) struct MpvHandle {
+    pub(super) _p: [u8; 0],
+}
+#[repr(C)]
+pub(super) struct MpvRenderContext {
+    pub(super) _p: [u8; 0],
+}
+#[repr(C)]
+pub(super) struct MpvRenderParam {
+    pub(super) ty: c_int,
+    pub(super) data: *mut c_void,
+}
+
+pub(super) const MPV_FORMAT_NONE: c_int = 0;
+pub(super) const MPV_FORMAT_STRING: c_int = 1;
+pub(super) const MPV_FORMAT_FLAG: c_int = 3;
+pub(super) const MPV_FORMAT_INT64: c_int = 4;
+pub(super) const MPV_FORMAT_DOUBLE: c_int = 5;
+
+pub(super) const PARAM_INVALID: c_int = 0;
+pub(super) const PARAM_API_TYPE: c_int = 1;
+pub(super) const PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+pub(super) const PARAM_OPENGL_FBO: c_int = 3;
+pub(super) const PARAM_FLIP_Y: c_int = 4;
+pub(super) const PARAM_SW_SIZE: c_int = 17;
+pub(super) const PARAM_SW_FORMAT: c_int = 18;
+pub(super) const PARAM_SW_STRIDE: c_int = 19;
+pub(super) const PARAM_SW_POINTER: c_int = 20;
+pub(super) const UPDATE_FRAME: u64 = 1;
+
+#[repr(C)]
+pub(super) struct MpvEvent {
+    pub(super) event_id: c_int,
+    pub(super) error: c_int,
+    pub(super) reply_userdata: u64,
+    pub(super) data: *mut c_void,
+}
+#[repr(C)]
+pub(super) struct MpvEventProperty {
+    pub(super) name: *const c_char,
+    pub(super) format: c_int,
+    pub(super) data: *mut c_void,
+}
+pub(super) const EVENT_SHUTDOWN: c_int = 1;
+pub(super) const EVENT_FILE_LOADED: c_int = 8;
+pub(super) const EVENT_PLAYBACK_RESTART: c_int = 21;
+pub(super) const EVENT_PROPERTY_CHANGE: c_int = 22;
+
+#[link(name = "mpv")]
+unsafe extern "C" {
+    pub(super) fn mpv_observe_property(ctx: *mut MpvHandle, userdata: u64, name: *const c_char, format: c_int)
+    -> c_int;
+    pub(super) fn mpv_wait_event(ctx: *mut MpvHandle, timeout: f64) -> *mut MpvEvent;
+    pub(super) fn mpv_wakeup(ctx: *mut MpvHandle);
+    pub(super) fn mpv_create() -> *mut MpvHandle;
+    pub(super) fn mpv_initialize(ctx: *mut MpvHandle) -> c_int;
+    pub(super) fn mpv_terminate_destroy(ctx: *mut MpvHandle);
+    pub(super) fn mpv_error_string(error: c_int) -> *const c_char;
+    pub(super) fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
+    pub(super) fn mpv_command(ctx: *mut MpvHandle, args: *mut *const c_char) -> c_int;
+    pub(super) fn mpv_get_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void)
+    -> c_int;
+    pub(super) fn mpv_set_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void)
+    -> c_int;
+    pub(super) fn mpv_set_property_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
+    pub(super) fn mpv_get_property_string(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
+    pub(super) fn mpv_free(data: *mut c_void);
+
+    pub(super) fn mpv_render_context_create(
+        res: *mut *mut MpvRenderContext,
+        mpv: *mut MpvHandle,
+        params: *mut MpvRenderParam,
+    ) -> c_int;
+    pub(super) fn mpv_render_context_set_update_callback(
+        ctx: *mut MpvRenderContext,
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
+        callback_ctx: *mut c_void,
+    );
+    pub(super) fn mpv_render_context_update(ctx: *mut MpvRenderContext) -> u64;
+    pub(super) fn mpv_render_context_render(ctx: *mut MpvRenderContext, params: *mut MpvRenderParam) -> c_int;
+    pub(super) fn mpv_render_context_report_swap(ctx: *mut MpvRenderContext);
+    pub(super) fn mpv_render_context_free(ctx: *mut MpvRenderContext);
+}
+
+pub(super) fn err_str(code: c_int) -> String {
+    unsafe { CStr::from_ptr(mpv_error_string(code)) }.to_string_lossy().into_owned()
+}
+
+pub(super) fn check(code: c_int, what: &str) -> Result<(), String> {
+    if code < 0 { Err(format!("{what}: {}", err_str(code))) } else { Ok(()) }
+}
+
+/// Pointeur brut vers le handle mpv. L'API client de mpv est thread-safe.
+#[derive(Clone, Copy)]
+pub(super) struct Handle(pub(super) *mut MpvHandle);
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+#[repr(C)]
+pub(super) struct MpvOpenglInitParams {
+    pub(super) get_proc_address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub(super) get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+pub(super) struct MpvOpenglFbo {
+    pub(super) fbo: c_int,
+    pub(super) w: c_int,
+    pub(super) h: c_int,
+    pub(super) internal_format: c_int,
+}

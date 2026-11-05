@@ -7,10 +7,7 @@ use std::path::PathBuf;
 const MAX: usize = 12;
 
 fn file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("gpui-player/recent.txt"))
+    Some(crate::paths::state_dir()?.join("recent.txt"))
 }
 
 pub fn load() -> Vec<String> {

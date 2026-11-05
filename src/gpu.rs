@@ -134,9 +134,9 @@ unsafe fn nvml_sample(lib: &Library, dev: Device, last_ts: &mut u64) -> Option<G
 
         // Charge par processus : NVML garde un historique d'échantillons, on lit ceux
         // apparus depuis la dernière lecture et on fait la moyenne des nôtres.
-        if let Ok(proc_util) = lib.get::<extern "C" fn(Device, *mut ProcessSample, *mut u32, u64) -> i32>(
-            b"nvmlDeviceGetProcessUtilization",
-        ) {
+        if let Ok(proc_util) = lib
+            .get::<extern "C" fn(Device, *mut ProcessSample, *mut u32, u64) -> i32>(b"nvmlDeviceGetProcessUtilization")
+        {
             let mut n = 0u32;
             let r = proc_util(dev, std::ptr::null_mut(), &mut n, *last_ts);
             if (r == NVML_ERROR_INSUFFICIENT_SIZE || r == NVML_SUCCESS) && n > 0 {
@@ -149,9 +149,8 @@ unsafe fn nvml_sample(lib: &Library, dev: Device, last_ts: &mut u64) -> Option<G
                     }
                     let ours: Vec<_> = samples.iter().filter(|s| s.pid == pid).collect();
                     if !ours.is_empty() {
-                        let avg = |f: fn(&ProcessSample) -> u32| {
-                            ours.iter().map(|s| f(s)).sum::<u32>() / ours.len() as u32
-                        };
+                        let avg =
+                            |f: fn(&ProcessSample) -> u32| ours.iter().map(|s| f(s)).sum::<u32>() / ours.len() as u32;
                         out.process = Some(avg(|s| s.sm));
                     } else {
                         out.process = Some(0);
@@ -162,7 +161,8 @@ unsafe fn nvml_sample(lib: &Library, dev: Device, last_ts: &mut u64) -> Option<G
             }
         }
 
-        if let Ok(dec) = lib.get::<extern "C" fn(Device, *mut u32, *mut u32) -> i32>(b"nvmlDeviceGetDecoderUtilization") {
+        if let Ok(dec) = lib.get::<extern "C" fn(Device, *mut u32, *mut u32) -> i32>(b"nvmlDeviceGetDecoderUtilization")
+        {
             let (mut u, mut period) = (0u32, 0u32);
             if dec(dev, &mut u, &mut period) == NVML_SUCCESS {
                 out.decoder = Some(u);

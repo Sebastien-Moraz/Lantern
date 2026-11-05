@@ -38,12 +38,26 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Anime4K A (HQ)",
         desc: "Sources 1080p floues ou compressées",
-        files: &[CLAMP, "Anime4K_Restore_CNN_VL.glsl", "Anime4K_Upscale_CNN_x2_VL.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_M.glsl"],
+        files: &[
+            CLAMP,
+            "Anime4K_Restore_CNN_VL.glsl",
+            "Anime4K_Upscale_CNN_x2_VL.glsl",
+            DOWN2,
+            DOWN4,
+            "Anime4K_Upscale_CNN_x2_M.glsl",
+        ],
     },
     Preset {
         name: "Anime4K B (HQ)",
         desc: "Sources 720p, restauration douce",
-        files: &[CLAMP, "Anime4K_Restore_CNN_Soft_VL.glsl", "Anime4K_Upscale_CNN_x2_VL.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_M.glsl"],
+        files: &[
+            CLAMP,
+            "Anime4K_Restore_CNN_Soft_VL.glsl",
+            "Anime4K_Upscale_CNN_x2_VL.glsl",
+            DOWN2,
+            DOWN4,
+            "Anime4K_Upscale_CNN_x2_M.glsl",
+        ],
     },
     Preset {
         name: "Anime4K C (HQ)",
@@ -78,12 +92,26 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Anime4K A (rapide)",
         desc: "Version légère du mode A",
-        files: &[CLAMP, "Anime4K_Restore_CNN_M.glsl", "Anime4K_Upscale_CNN_x2_M.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_S.glsl"],
+        files: &[
+            CLAMP,
+            "Anime4K_Restore_CNN_M.glsl",
+            "Anime4K_Upscale_CNN_x2_M.glsl",
+            DOWN2,
+            DOWN4,
+            "Anime4K_Upscale_CNN_x2_S.glsl",
+        ],
     },
     Preset {
         name: "Anime4K B (rapide)",
         desc: "Version légère du mode B",
-        files: &[CLAMP, "Anime4K_Restore_CNN_Soft_M.glsl", "Anime4K_Upscale_CNN_x2_M.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_S.glsl"],
+        files: &[
+            CLAMP,
+            "Anime4K_Restore_CNN_Soft_M.glsl",
+            "Anime4K_Upscale_CNN_x2_M.glsl",
+            DOWN2,
+            DOWN4,
+            "Anime4K_Upscale_CNN_x2_S.glsl",
+        ],
     },
     Preset {
         name: "Anime4K C (rapide)",
@@ -128,10 +156,7 @@ include!(concat!(env!("OUT_DIR"), "/embedded_shaders.rs"));
 /// Dossier où les shaders intégrés sont extraits (mpv a besoin de vrais fichiers) :
 /// `$XDG_DATA_HOME/gpui-player/shaders`, par défaut `~/.local/share/…`.
 pub fn dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("gpui-player/shaders"))
+    Some(crate::paths::data_dir()?.join("shaders"))
 }
 
 /// Extrait les shaders intégrés au binaire (seulement ceux absents ou modifiés).
@@ -202,10 +227,7 @@ pub fn preset_name(active: &[String]) -> Option<&'static str> {
 }
 
 fn state_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("gpui-player/shaders.txt"))
+    Some(crate::paths::state_dir()?.join("shaders.txt"))
 }
 
 pub fn load_active() -> Vec<String> {
