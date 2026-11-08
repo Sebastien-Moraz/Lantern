@@ -193,12 +193,6 @@ fn prepare(
 fn load_into(m: &Mpv, item: &Item, stream: &Stream, start: f64, paused: bool) -> Result<(), String> {
     let mut opts = vec![
         format!("force-media-title={}", quoted(&display_title(item))),
-        // fin du film : retour au catalogue (pas de boucle, pas d'image figée)
-        "loop-file=no".into(),
-        "keep-open=no".into(),
-        // la reprise est gérée par Jellyfin ; l'URL (avec le jeton) n'est pas mémorisée
-        "save-position-on-quit=no".into(),
-        "resume-playback=no".into(),
         format!("pause={}", if paused { "yes" } else { "no" }),
     ];
     if start > 1. {

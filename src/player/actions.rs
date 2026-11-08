@@ -148,7 +148,6 @@ impl Player {
 
     pub(super) fn close_media(&mut self, _: &CloseMedia, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
-            m.save_position();
             let _ = m.command(&["stop"]);
         }
         self.stop_jellyfin(cx);
@@ -187,9 +186,6 @@ impl Player {
     }
 
     pub(super) fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(m) = &self.mpv {
-            m.save_position();
-        }
         cx.quit();
     }
 

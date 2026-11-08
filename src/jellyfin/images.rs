@@ -17,8 +17,11 @@ use gpui::RenderImage;
 
 use super::Client;
 
-/// Nombre d'images décodées gardées (une affiche de 240×360 ≈ 350 Ko de mémoire GPU).
-const CAPACITY: usize = 240;
+/// Mémoire maximale des images décodées (textures GPU) : une affiche de 300 px de large
+/// pèse ≈ 0,5 Mo, un grand fond de 1920 px ≈ 8 Mo ; on compte donc en octets.
+const CAPACITY_BYTES: usize = 192 << 20;
+/// Une image en échec est redemandée après ce délai (erreur réseau passagère).
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 const WORKERS: usize = 4;
 const DISK_MAX: u64 = 300 << 20;
 const DISK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 24 * 3600);
@@ -26,8 +29,9 @@ const DISK_PRUNE_EVERY: u32 = 200;
 
 enum Entry {
     Loading,
-    Ready(Arc<RenderImage>),
-    Failed,
+    /// Image et taille décodée (octets).
+    Ready(Arc<RenderImage>, usize),
+    Failed(std::time::Instant),
 }
 
 #[derive(Default)]
@@ -35,6 +39,8 @@ struct State {
     entries: HashMap<String, Entry>,
     /// Ordre d'utilisation des images prêtes (la plus ancienne devant).
     lru: VecDeque<String>,
+    /// Total des images prêtes, en octets.
+    bytes: usize,
     /// URLs à télécharger (pile : la plus récente est traitée d'abord).
     queue: Vec<String>,
     evicted: Vec<Arc<RenderImage>>,
@@ -77,7 +83,7 @@ impl ImageCache {
     pub fn get(&self, url: &str) -> Option<Arc<RenderImage>> {
         let mut st = self.0.state.lock().unwrap();
         match st.entries.get(url) {
-            Some(Entry::Ready(img)) => {
+            Some(Entry::Ready(img, _)) => {
                 let img = img.clone();
                 if let Some(pos) = st.lru.iter().position(|u| u == url) {
                     let u = st.lru.remove(pos).unwrap();
@@ -93,8 +99,8 @@ impl ImageCache {
                 }
                 None
             }
-            Some(Entry::Failed) => None,
-            None => {
+            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => None,
+            _ => {
                 st.entries.insert(url.to_string(), Entry::Loading);
                 st.queue.push(url.to_string());
                 drop(st);
@@ -138,6 +144,7 @@ fn worker(shared: Arc<Shared>) {
         };
         let client = shared.client.lock().unwrap().clone();
         let image = client.and_then(|c| fetch(&c, &url, &shared)).and_then(|bytes| decode(&bytes));
+        let size = image.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4);
         let mut st = shared.state.lock().unwrap();
         // la demande a pu être annulée entre-temps
         if !matches!(st.entries.get(&url), Some(Entry::Loading)) {
@@ -145,17 +152,19 @@ fn worker(shared: Arc<Shared>) {
         }
         match image {
             Some(img) => {
-                st.entries.insert(url.clone(), Entry::Ready(Arc::new(img)));
+                st.entries.insert(url.clone(), Entry::Ready(Arc::new(img), size));
                 st.lru.push_back(url);
-                while st.lru.len() > CAPACITY {
+                st.bytes += size;
+                while st.bytes > CAPACITY_BYTES && st.lru.len() > 1 {
                     let old = st.lru.pop_front().unwrap();
-                    if let Some(Entry::Ready(img)) = st.entries.remove(&old) {
+                    if let Some(Entry::Ready(img, n)) = st.entries.remove(&old) {
+                        st.bytes -= n;
                         st.evicted.push(img);
                     }
                 }
             }
             None => {
-                st.entries.insert(url, Entry::Failed);
+                st.entries.insert(url, Entry::Failed(std::time::Instant::now()));
             }
         }
         drop(st);

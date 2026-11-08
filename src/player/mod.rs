@@ -205,9 +205,6 @@ impl Player {
         });
         // Mémorise la position si l'appli est quittée (reprise au prochain lancement).
         cx.on_app_quit(|this, _| {
-            if let Some(m) = &this.mpv {
-                m.save_position();
-            }
             this.stop_jellyfin_blocking();
             async {}
         })
@@ -220,7 +217,6 @@ impl Player {
             }
         })
         .detach();
-        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
 
         if let Err(e) = shaders::install() {
             eprintln!("Extraction des shaders impossible : {e}");

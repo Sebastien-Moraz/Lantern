@@ -132,18 +132,26 @@ impl Mpv {
             // est disponible). Surtout pas « auto-copy » : il choisit vulkan-copy, qui
             // corrompt l'image (macroblocs) avec le pilote NVIDIA.
             ("hwdec", HWDEC_COPY),
-            ("sws-fast", "yes"),  // mise à l'échelle logicielle plus rapide
-            ("keep-open", "yes"), // ne pas décharger le fichier à la fin
-            ("loop-file", "inf"),
-            ("ytdl", "yes"), // URLs YouTube & co. via yt-dlp
-            ("ytdl-format", "bestvideo[height<=?1080]+bestaudio/best"),
-            ("idle", "yes"),                  // le lecteur reste vivant sans fichier chargé
-            ("save-position-on-quit", "yes"), // reprise là où on s'était arrêté
-            ("watch-later-options", "start,volume,mute,speed,sid,aid"),
+            ("sws-fast", "yes"), // mise à l'échelle logicielle plus rapide
+            ("idle", "yes"),     // le lecteur reste vivant sans fichier chargé
+            // fin du fichier : retour au catalogue (la reprise est gérée par Jellyfin)
+            ("keep-open", "no"),
+            ("save-position-on-quit", "no"),
+            ("resume-playback", "no"),
             ("slang", "fr,fre,fra,en,eng"),
             ("alang", "fr,fre,fra,en,eng,ja,jpn"),
-            ("sub-auto", "fuzzy"),
             ("input-default-bindings", "no"),
+            // Scripts Lua intégrés à mpv, inutiles ici (YouTube, console, statistiques à
+            // l'écran…) : 6 threads et quelques Mo de moins, et pas de yt-dlp lancé quand
+            // un flux échoue.
+            ("ytdl", "no"),
+            ("load-scripts", "no"),
+            ("load-stats-overlay", "no"),
+            ("load-console", "no"),
+            ("load-auto-profiles", "no"),
+            ("load-select", "no"),
+            ("load-commands", "no"),
+            ("load-positioning", "no"),
             // Cache : jusqu'à 3 minutes d'avance. En arrière, mpv ne sait limiter qu'en
             // octets : `limit_back_cache` convertit 30 s en octets selon le débit du fichier.
             // cache toujours actif (par défaut, seulement pour les flux réseau : un fichier
@@ -183,9 +191,8 @@ impl Mpv {
             unsafe { mpv_terminate_destroy(raw) };
             return Err(e);
         }
-        // Les messages de FFmpeg passent par mpv ; mais quand un lecteur est détruit alors
-        // qu'un autre existe (changement de qualité), FFmpeg écrit directement dans le
-        // terminal, URLs comprises (avec le jeton Jellyfin). On les coupe.
+        // Par précaution, FFmpeg n'écrit rien dans le terminal : ses messages contiennent
+        // les URLs des flux, donc le jeton Jellyfin.
         unsafe { av_log_set_level(AV_LOG_QUIET) };
 
         let shared = Arc::new(Shared {
@@ -242,7 +249,6 @@ impl Mpv {
     }
 
     pub fn load(&self, path_or_url: &str) -> Result<(), String> {
-        self.save_position();
         self.command(&["loadfile", path_or_url, "replace"])?;
         self.set_flag("pause", false);
         Ok(())
@@ -255,12 +261,6 @@ impl Mpv {
         let mode = if fast { "absolute-percent+keyframes" } else { "absolute-percent+exact" };
         let _ = self.command(&["seek", &format!("{:.3}", pct.clamp(0., 100.)), mode]);
     }
-    /// Mémorise la position du fichier en cours (reprise au prochain lancement).
-    pub fn save_position(&self) {
-        if self.get_flag("idle-active") == Some(false) {
-            let _ = self.command(&["write-watch-later-config"]);
-        }
-    }
     pub fn set_string(&self, name: &str, v: &str) {
         let (name, v) = (CString::new(name).unwrap(), CString::new(v).unwrap());
         unsafe { mpv_set_property_string(self.handle.0, name.as_ptr(), v.as_ptr()) };
@@ -272,32 +272,37 @@ impl Mpv {
         (r >= 0).then_some(v)
     }
 
-    /// Liste des pistes audio / sous-titres du fichier en cours.
+    /// Liste des pistes audio / sous-titres du fichier en cours (un seul appel à mpv :
+    /// la liste est lue en JSON, au lieu de 7 propriétés par piste).
     pub fn tracks(&self) -> Vec<Track> {
-        let n = self.get_i64("track-list/count").unwrap_or(0);
-        (0..n)
-            .filter_map(|i| {
-                let get = |k: &str| self.get_string(&format!("track-list/{i}/{k}"));
-                let kind = match get("type")?.as_str() {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            #[serde(rename = "type")]
+            kind: String,
+            id: i64,
+            title: Option<String>,
+            lang: Option<String>,
+            #[serde(default)]
+            selected: bool,
+            #[serde(rename = "external-filename")]
+            external: Option<String>,
+        }
+        let Some(json) = self.get_string("track-list") else { return Vec::new() };
+        let raw: Vec<Raw> = serde_json::from_str(&json).unwrap_or_default();
+        raw.into_iter()
+            .filter_map(|t| {
+                let kind = match t.kind.as_str() {
                     "audio" => TrackKind::Audio,
                     "sub" => TrackKind::Sub,
                     _ => return None,
                 };
-                let lang = get("lang");
-                let title = get("title");
-                let label = match (title, lang) {
-                    (Some(t), Some(l)) => format!("{t} ({l})"),
-                    (Some(t), None) => t,
+                let label = match (t.title, t.lang) {
+                    (Some(title), Some(l)) => format!("{title} ({l})"),
+                    (Some(title), None) => title,
                     (None, Some(l)) => l,
-                    (None, None) => format!("Piste {}", get("id").unwrap_or_default()),
+                    (None, None) => format!("Piste {}", t.id),
                 };
-                Some(Track {
-                    kind,
-                    id: self.get_i64(&format!("track-list/{i}/id"))?,
-                    label,
-                    selected: get("selected").as_deref() == Some("yes"),
-                    external: get("external-filename"),
-                })
+                Some(Track { kind, id: t.id, label, selected: t.selected, external: t.external })
             })
             .collect()
     }
@@ -315,9 +320,10 @@ impl Mpv {
     /// (mpv ne le limite qu'en octets). À appeler régulièrement : le débit est une estimation.
     pub fn limit_back_cache(&self) {
         // débit moyen du fichier si on le connaît, sinon le débit mesuré
+        // (un flux HLS n'a pas de taille utile : celle de sa liste de lecture, quelques Ko)
         let size = self.get_i64("file-size").unwrap_or(0) as f64;
         let duration = self.get_f64("duration").unwrap_or(0.);
-        let bits_per_s = if size > 0. && duration > 1. {
+        let bits_per_s = if size > 10_000_000. && duration > 1. {
             size * 8. / duration
         } else {
             self.get_f64("video-bitrate").unwrap_or(0.) + self.get_f64("audio-bitrate").unwrap_or(0.)
@@ -438,7 +444,6 @@ pub struct Track {
 
 impl Drop for Mpv {
     fn drop(&mut self) {
-        self.save_position();
         // 1. arrêter le thread d'événements (seul lui appelle mpv_wait_event)
         self.shared.events_stop.store(true, Ordering::Relaxed);
         unsafe { mpv_wakeup(self.handle.0) };

@@ -169,6 +169,14 @@ impl Browser {
         cx.spawn(async move |this, cx| {
             let r = cx.background_executor().spawn(async move { job(client) }).await;
             let _ = this.update(cx, |this, cx| {
+                // jeton révoqué ou expiré : retour à l'écran de connexion
+                if let Err(e) = &r
+                    && crate::jellyfin::is_unauthorized(e)
+                    && this.client.is_some()
+                {
+                    this.session_expired(cx);
+                    return;
+                }
                 if !page_bound || this.nav_gen == generation {
                     done(this, r, cx);
                     cx.notify();
@@ -300,6 +308,20 @@ impl Browser {
         self.login.busy = false;
         self.stack.clear();
         self.load_home(cx);
+        cx.notify();
+    }
+
+    /// La session n'est plus acceptée par le serveur : on se reconnecte.
+    fn session_expired(&mut self, cx: &mut Context<Self>) {
+        self.client = None;
+        self.session.token.clear();
+        self.session.save();
+        self.images.set_client(None);
+        self.home = Home::default();
+        self.stack.clear();
+        self.login.step = LoginStep::Server;
+        self.login.busy = false;
+        self.login.error = Some("Session expirée : reconnecte-toi.".into());
         cx.notify();
     }
 

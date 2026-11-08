@@ -21,8 +21,11 @@ pub use models::*;
 const CLIENT_NAME: &str = "Lecteur GPUI";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Champs demandés pour les listes (affiches, avancement).
-const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
+/// Champs demandés pour les listes (affiches, avancement) : sans les résumés, que les
+/// grilles n'affichent pas (une bibliothèque de 1 000 films pèse bien moins lourd).
+const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
+/// Les épisodes affichent leur résumé dans la liste.
+const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
 /// Champs demandés pour une fiche détaillée.
 const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview,Genres,MediaSources,OfficialRating";
 
@@ -84,12 +87,15 @@ fn random_id() -> String {
 
 /// Nom de la machine, affiché dans Jellyfin (appareils, sessions). Jamais vide :
 /// Jellyfin refuse les requêtes sans nom d'appareil (`/etc/hostname` peut être vide).
-fn device_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|h| h.trim().to_string())
-        .ok()
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "Linux".into())
+fn device_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "Linux".into())
+    })
 }
 
 /// Adresse saisie → URL de base : ajoute `http://` si absent, retire le `/` final.
@@ -108,6 +114,14 @@ struct Inner {
 pub struct Client(Arc<Inner>);
 
 pub type Result<T> = std::result::Result<T, String>;
+
+/// Texte des erreurs 401 : la session n'est plus valable (jeton révoqué ou expiré).
+pub const UNAUTHORIZED: &str = "session expirée ou révoquée";
+
+/// L'erreur signale-t-elle une session plus valable ?
+pub fn is_unauthorized(e: &str) -> bool {
+    e.contains(UNAUTHORIZED)
+}
 
 impl Client {
     pub fn new(session: Session) -> Self {
@@ -162,7 +176,7 @@ impl Client {
         let body = resp.body_mut().read_to_string().unwrap_or_default();
         let detail: String = body.chars().take(200).collect();
         Err(match code {
-            401 => format!("{what} : non autorisé (session expirée ?)"),
+            401 => format!("{what} : {UNAUTHORIZED}"),
             _ if detail.trim().is_empty() => format!("{what} : erreur HTTP {code}"),
             _ => format!("{what} : erreur HTTP {code} — {}", detail.trim()),
         })
@@ -310,7 +324,7 @@ impl Client {
     }
 
     pub fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Item>> {
-        let q = [("userId", self.user()), ("seasonId", season_id), ("fields", LIST_FIELDS)];
+        let q = [("userId", self.user()), ("seasonId", season_id), ("fields", EPISODE_FIELDS)];
         Ok(self.get_json::<ItemsResult>(&format!("/Shows/{series_id}/Episodes"), &q)?.items)
     }
 

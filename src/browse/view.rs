@@ -473,13 +473,16 @@ impl Browser {
                 if !*loading && (items.len() as u32) < *total && range.end * cols + cols * 3 >= items.len() {
                     this.load_library_page(cx);
                 }
+                // seulement les éléments des lignes visibles (pas toute la bibliothèque)
                 let Some(Page::Library { items, .. }) = this.stack.last() else { return Vec::new() };
-                let items: Vec<Item> = items.clone();
+                let first = (range.start * cols).min(items.len());
+                let last = (range.end * cols).min(items.len());
+                let visible: Vec<Item> = items[first..last].to_vec();
                 range
                     .map(|r| {
-                        let cards: Vec<_> = items
+                        let cards: Vec<_> = visible
                             .iter()
-                            .skip(r * cols)
+                            .skip(r * cols - first)
                             .take(cols)
                             .map(|i| this.poster_card(i, "lib", cx).into_any_element())
                             .collect();

@@ -71,6 +71,11 @@ pub fn flush_now() {
 
 /// Au lancement : termine côté serveur une lecture interrompue la fois précédente.
 pub fn flush_at_startup() {
+    // une seule fois par lancement : plus tard, le fichier est celui de la lecture en cours
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let Some(f) = file() else { return };
     let Some(p) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Pending>(&t).ok()) else {
         return;
