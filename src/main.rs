@@ -13,7 +13,6 @@ mod jellyfin;
 mod mpv;
 mod paths;
 mod player;
-mod recent;
 mod shaders;
 mod ui;
 
@@ -131,6 +130,8 @@ fn main() {
     }
     env_logger::init(); // messages internes de GPUI/mpv : RUST_LOG=warn cargo run
     select_vulkan_driver();
+    // après select_vulkan_driver (qui modifie l'environnement) : crée un thread
+    jellyfin::pending::install_handlers();
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("space", PlayPause, KEYS),
@@ -146,9 +147,8 @@ fn main() {
             KeyBinding::new("f11", ToggleFullscreen, KEYS),
             KeyBinding::new("escape", Escape, KEYS),
             KeyBinding::new("c", CycleSubs, KEYS),
-            KeyBinding::new("ctrl-o", OpenFile, KEYS),
-            KeyBinding::new("ctrl-v", PasteUrl, KEYS),
             KeyBinding::new("ctrl-w", CloseMedia, KEYS),
+            KeyBinding::new("backspace", CloseMedia, KEYS),
             KeyBinding::new("ctrl-q", Quit, KEYS),
             KeyBinding::new("q", Quit, KEYS),
             KeyBinding::new("i", ToggleStats, KEYS),

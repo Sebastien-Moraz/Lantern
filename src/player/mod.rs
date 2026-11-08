@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
-    ExternalPaths, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Size,
-    Transformation, Window, actions, black, canvas, div, ease_in_out, img, linear_color_stop, linear_gradient,
-    percentage, prelude::*, px, relative, rgb, transparent_black, white,
+    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, RenderImage, SharedString, Size, Transformation, Window, actions, black, canvas,
+    div, ease_in_out, img, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb,
+    transparent_black, white,
 };
 
 use crate::icons::Icon;
@@ -31,12 +31,10 @@ use crate::mpv::{Change, Mpv, Track, TrackKind};
 use crate::ui::format::*;
 use crate::ui::widgets::*;
 use crate::ui::window_frame::*;
-use crate::{desktop, gpu, recent, shaders};
+use crate::{desktop, gpu, shaders};
 
 pub use actions::*;
 
-/// Mire de test générée par ffmpeg : permet d'essayer sans fichier vidéo.
-const TEST_PATTERN: &str = "av://lavfi:testsrc2=size=1920x1080:rate=30";
 
 /// Délai pour distinguer un simple clic d'un double clic sur la vidéo
 /// (même valeur que GPUI sous Linux, sinon un double clic lent mettrait en pause).
@@ -72,6 +70,7 @@ enum Menu {
     Audio,
     Subs,
     Shaders,
+    Quality,
 }
 
 #[derive(Clone, Copy)]
@@ -101,7 +100,6 @@ pub struct Player {
     st: Status,
     tracks: Vec<Track>,
     menu: Menu,
-    recents: Vec<String>,
     show_remaining: bool,
 
     // --- auto-masquage des contrôles
@@ -140,8 +138,8 @@ pub struct Player {
     browser: Entity<crate::browse::Browser>,
     /// Lecture Jellyfin en cours (suivi envoyé au serveur).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
-    /// Afficher l'accueil des fichiers locaux plutôt que le catalogue.
-    show_local: bool,
+    /// Qualité choisie (transcodage par le serveur), `None` : originale.
+    jellyfin_quality: Option<crate::jellyfin::Quality>,
     /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
     tracks_gen: u64,
     file_gen: u64,
@@ -220,10 +218,6 @@ impl Player {
             crate::browse::BrowseEvent::Play { item, start } => {
                 this.play_jellyfin((**item).clone(), *start, window, cx)
             }
-            crate::browse::BrowseEvent::OpenLocal => {
-                this.show_local = true;
-                cx.notify();
-            }
         })
         .detach();
         cx.observe(&browser, |_, _, cx| cx.notify()).detach();
@@ -254,7 +248,6 @@ impl Player {
             st: Status { idle: true, volume: 100., speed: 1., ..Default::default() },
             tracks: Vec::new(),
             menu: Menu::Closed,
-            recents: recent::load(),
             show_remaining: false,
             last_activity: Instant::now(),
             controls_visible: true,
@@ -276,7 +269,7 @@ impl Player {
             desktop,
             browser,
             jellyfin: None,
-            show_local: false,
+            jellyfin_quality: jellyfin::load_quality(),
             tracks_gen: 0,
             file_gen: 0,
             ticks: 0,
@@ -431,9 +424,6 @@ impl Player {
             Ok(()) => {
                 self.error = None;
                 self.st.idle = false;
-                if source != TEST_PATTERN {
-                    self.recents = recent::push(source);
-                }
             }
             Err(e) => self.error = Some(e.into()),
         }

@@ -4,7 +4,6 @@ mod controls;
 mod menu;
 mod overlays;
 mod titlebar;
-mod welcome;
 
 use super::*;
 
@@ -131,8 +130,6 @@ impl Render for Player {
             .on_action(cx.listener(Self::toggle_fullscreen))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::cycle_subs))
-            .on_action(cx.listener(Self::open_file))
-            .on_action(cx.listener(Self::paste_url))
             .on_action(cx.listener(Self::close_media))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_stats))
@@ -145,13 +142,6 @@ impl Render for Player {
                     this.osd(format!("Volume {:.0} %", this.st.volume), cx);
                 }
             }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(p) = paths.paths().first() {
-                    let p = p.to_string_lossy().into_owned();
-                    this.load(&p, window, cx);
-                }
-            }))
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_2().border_color(accent()))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -161,17 +151,11 @@ impl Render for Player {
             .child(self.global_mouse_listener(cx))
             .child(self.video_layer(video_corners, cx))
             .child(self.center_overlays())
-            .when(self.st.idle, |d| {
-                // rien en lecture : catalogue Jellyfin (si connecté) ou accueil des fichiers locaux
-                if !self.show_local && self.browser.read(cx).wants_screen() {
-                    d.child(div().absolute().size_full().child(self.browser.clone()))
-                } else {
-                    d.child(self.welcome(cx).into_any_element())
-                }
-            })
+            // rien en lecture : le catalogue Jellyfin (ou la connexion)
+            .when(self.st.idle, |d| d.child(div().absolute().size_full().child(self.browser.clone())))
             .children(self.osd_view())
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
-            .when(show_ui && window.is_fullscreen() && !self.st.idle, |d| d.child(self.fullscreen_title()))
+            .when(show_ui && !self.st.idle, |d| d.child(self.top_overlay(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.bottom_controls(window, cx)))
             .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)));
 

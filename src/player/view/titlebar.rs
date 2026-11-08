@@ -1,4 +1,4 @@
-//! Barre de titre (fenêtré) et titre en plein écran.
+//! Barre de titre (fenêtré) et barre du haut pendant la lecture (retour, titre).
 
 use super::*;
 
@@ -75,22 +75,42 @@ impl Player {
     }
 
     /// En plein écran (pas de barre de titre) : le titre s'affiche en surimpression.
-    pub(super) fn fullscreen_title(&self) -> impl IntoElement {
+    /// Barre du haut pendant la lecture : retour au catalogue (quitte le film) et titre.
+    pub(super) fn top_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("fs-title")
+            .id("top-overlay")
             .occlude()
             .absolute()
             .top_0()
             .left_0()
             .w_full()
-            .h(px(80.))
-            .px_6()
-            .pt_4()
+            .h(px(84.))
+            .px_4()
+            .pt_3()
+            .flex()
+            .items_start()
+            .gap_3()
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(black().opacity(0.75), 0.),
                 linear_color_stop(transparent_black(), 1.),
             ))
-            .child(div().truncate().text_xl().font_weight(FontWeight::SEMIBOLD).child(self.st.title.clone()))
+            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                this.hovering_controls = *h;
+                cx.notify();
+            }))
+            .child(
+                icon_button("back-to-catalog", Icon::ChevronLeft, 30.)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_media(&CloseMedia, window, cx))),
+            )
+            .child(
+                div()
+                    .pt_1p5()
+                    .min_w_0()
+                    .truncate()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.st.title.clone()),
+            )
     }
 }

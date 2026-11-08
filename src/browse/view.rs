@@ -400,10 +400,6 @@ impl Browser {
             )
             .child(div().flex_1())
             .child(
-                nav_tab("tab-local", "Fichiers locaux", false)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(super::BrowseEvent::OpenLocal))),
-            )
-            .child(
                 div()
                     .text_sm()
                     .text_color(muted())
@@ -871,11 +867,7 @@ impl Browser {
                     .gap_5()
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Connexion à Jellyfin"))
                     .child(body)
-                    .children(l.error.clone().map(|e| div().text_sm().text_color(rgb(0xff6b6b)).child(e)))
-                    .child(
-                        nav_tab("login-back", "Retour", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_login(cx))),
-                    ),
+                    .children(l.error.clone().map(|e| div().text_sm().text_color(rgb(0xff6b6b)).child(e))),
             )
             .into_any_element()
     }

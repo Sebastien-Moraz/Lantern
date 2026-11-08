@@ -59,7 +59,10 @@ pub struct MediaStream {
     pub language: Option<String>,
     pub display_title: Option<String>,
     pub is_external: bool,
+    /// « External » : fichier séparé à `delivery_url` ; « Encode » : incrusté par le serveur.
+    pub delivery_method: Option<String>,
     pub delivery_url: Option<String>,
+    pub bit_rate: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -72,7 +75,72 @@ pub struct MediaSource {
     pub size: Option<u64>,
     pub bitrate: Option<u64>,
     pub media_streams: Vec<MediaStream>,
+    /// Flux HLS transcodé par le serveur (réponse de `PlaybackInfo`).
+    pub transcoding_url: Option<String>,
 }
+
+impl MediaSource {
+    pub fn video(&self) -> Option<&MediaStream> {
+        self.media_streams.iter().find(|s| s.kind == "Video")
+    }
+    /// « 1080p », « 4K »… d'après la piste vidéo.
+    pub fn resolution_label(&self) -> Option<String> {
+        let v = self.video()?;
+        Some(resolution_label(v.width.unwrap_or(0), v.height.unwrap_or(0)))
+    }
+}
+
+/// Nom usuel d'une résolution (d'après la largeur : les films larges ont une hauteur réduite).
+pub fn resolution_label(width: u32, height: u32) -> String {
+    match (width, height) {
+        (w, _) if w >= 3800 => "4K".into(),
+        (w, _) if w >= 2500 => "1440p".into(),
+        (w, _) if w >= 1900 => "1080p".into(),
+        (w, _) if w >= 1200 => "720p".into(),
+        (w, _) if w >= 800 => "576p".into(),
+        (_, h) => format!("{h}p"),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PlaybackInfo {
+    pub media_sources: Vec<MediaSource>,
+    pub play_session_id: Option<String>,
+}
+
+/// Qualité de lecture transcodée par le serveur (comme dans l'appli web Jellyfin).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quality {
+    pub width: u32,
+    pub height: u32,
+    /// Débit total maximal, en bits/s.
+    pub bitrate: u64,
+}
+
+impl Quality {
+    pub fn label(&self) -> String {
+        format!("{} · {}", resolution_label(self.width, self.height), fmt_bitrate(self.bitrate))
+    }
+}
+
+pub fn fmt_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 { format!("{:.0} Mb/s", bps as f64 / 1e6) } else { format!("{} kb/s", bps / 1000) }
+}
+
+/// Qualités proposées (de la meilleure à la plus légère).
+pub const QUALITIES: &[Quality] = &[
+    Quality { width: 3840, height: 2160, bitrate: 60_000_000 },
+    Quality { width: 3840, height: 2160, bitrate: 40_000_000 },
+    Quality { width: 1920, height: 1080, bitrate: 20_000_000 },
+    Quality { width: 1920, height: 1080, bitrate: 10_000_000 },
+    Quality { width: 1920, height: 1080, bitrate: 8_000_000 },
+    Quality { width: 1280, height: 720, bitrate: 6_000_000 },
+    Quality { width: 1280, height: 720, bitrate: 4_000_000 },
+    Quality { width: 854, height: 480, bitrate: 2_000_000 },
+    Quality { width: 640, height: 360, bitrate: 1_000_000 },
+    Quality { width: 640, height: 360, bitrate: 420_000 },
+];
 
 /// Un élément du catalogue : bibliothèque, film, série, saison, épisode, dossier…
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -145,8 +213,8 @@ pub struct ItemsResult {
 }
 
 /// Envoyé à Jellyfin pendant la lecture (début, progression, arrêt).
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
 pub struct PlaybackReport {
     pub item_id: String,
     pub media_source_id: String,

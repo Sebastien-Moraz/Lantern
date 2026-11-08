@@ -19,8 +19,6 @@ const PAGE: u32 = 120;
 pub enum BrowseEvent {
     /// Lire `item` à partir de `start` secondes.
     Play { item: Box<Item>, start: f64 },
-    /// Ouvrir un fichier local (ancien écran d'accueil).
-    OpenLocal,
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,8 +64,6 @@ pub struct Browser {
     session: Session,
     client: Option<Client>,
     login: Login,
-    /// L'utilisateur a demandé l'écran de connexion (sinon : accueil des fichiers locaux).
-    show_login: bool,
     home: Home,
     /// Pile de navigation (la page affichée est la dernière). Vide = accueil.
     stack: Vec<Page>,
@@ -138,7 +134,6 @@ impl Browser {
             session,
             client,
             login: Login { server, user, password, step: LoginStep::Server, busy: false, error: None, attempt: 0 },
-            show_login: false,
             home: Home::default(),
             stack: Vec::new(),
             nav_gen: 0,
@@ -149,16 +144,11 @@ impl Browser {
             _tasks: vec![image_task],
         };
         this.load_home(cx);
+        // pas encore connecté : le curseur est dans le champ du serveur
+        if this.client.is_none() {
+            this.login.server.read(cx).focus(window);
+        }
         this
-    }
-
-    pub fn logged_in(&self) -> bool {
-        self.client.is_some()
-    }
-
-    /// À afficher à la place de l'accueil des fichiers locaux ?
-    pub fn wants_screen(&self) -> bool {
-        self.logged_in() || self.show_login
     }
 
     fn client(&self) -> Option<Client> {
@@ -189,21 +179,6 @@ impl Browser {
     }
 
     // ------------------------------------------------------------ connexion
-
-    pub fn show_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_login = true;
-        self.login.step = LoginStep::Server;
-        self.login.error = None;
-        self.login.server.read(cx).focus(window);
-        cx.notify();
-    }
-
-    fn cancel_login(&mut self, cx: &mut Context<Self>) {
-        self.show_login = false;
-        self.login.attempt += 1;
-        self.login.busy = false;
-        cx.notify();
-    }
 
     /// Client non connecté pour l'adresse saisie.
     fn anonymous_client(&self, cx: &App) -> Client {
@@ -323,7 +298,6 @@ impl Browser {
         self.images.set_client(Some(client.clone()));
         self.client = Some(client);
         self.login.busy = false;
-        self.show_login = false;
         self.stack.clear();
         self.load_home(cx);
         cx.notify();
@@ -336,6 +310,7 @@ impl Browser {
         self.session.token.clear();
         self.session.save();
         self.images.set_client(None);
+        self.images.clear_disk();
         self.home = Home::default();
         self.stack.clear();
         cx.notify();
@@ -349,6 +324,8 @@ impl Browser {
             false,
             cx,
             |c| {
+                // lecture interrompue la dernière fois (appli tuée) : on la termine d'abord
+                crate::jellyfin::pending::flush_at_startup();
                 let views = c.views()?;
                 let resume = c.resume(20)?;
                 let next_up = c.next_up(20).unwrap_or_default();
@@ -375,10 +352,6 @@ impl Browser {
 
     /// Page précédente. Renvoie `false` si on était déjà à l'accueil.
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.show_login && !self.logged_in() {
-            self.cancel_login(cx);
-            return true;
-        }
         if self.stack.pop().is_none() {
             return false;
         }

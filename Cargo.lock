@@ -2172,6 +2172,7 @@ dependencies = [
  "gpui",
  "image",
  "khronos-egl",
+ "libc",
  "libloading",
  "raw-window-handle",
  "serde",

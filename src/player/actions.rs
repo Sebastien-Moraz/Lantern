@@ -16,8 +16,6 @@ actions!(
         ToggleFullscreen,
         Escape,
         CycleSubs,
-        OpenFile,
-        PasteUrl,
         CloseMedia,
         Quit,
         ToggleStats,
@@ -126,12 +124,7 @@ impl Player {
     pub(super) fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.st.idle && !window.is_fullscreen() {
             // catalogue : page précédente
-            if self.show_local {
-                self.show_local = false;
-                cx.notify();
-            } else {
-                self.browser.update(cx, |b, cx| b.back(cx));
-            }
+            self.browser.update(cx, |b, cx| b.back(cx));
         } else if self.menu != Menu::Closed {
             self.menu = Menu::Closed;
             cx.notify();
@@ -153,36 +146,6 @@ impl Player {
         self.osd(format!("Sous-titres : {label}"), cx);
     }
 
-    pub(super) fn open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        // Sous Wayland, passe par le portail XDG (sélecteur de fichiers du bureau).
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Ouvrir une vidéo".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.first()
-            {
-                let path = path.to_string_lossy().into_owned();
-                let _ = this.update_in(cx, |this, window, cx| this.load(&path, window, cx));
-            }
-        })
-        .detach();
-    }
-
-    /// GPUI n'a pas de champ texte prêt à l'emploi : on lit l'URL du presse-papiers.
-    pub(super) fn paste_url(&mut self, _: &PasteUrl, window: &mut Window, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-        let url = text.trim().to_string();
-        if url.is_empty() || url.contains('\n') {
-            self.osd("Copie d'abord une URL (YouTube, lien direct…)", cx);
-        } else {
-            self.load(&url, window, cx);
-        }
-    }
-
     pub(super) fn close_media(&mut self, _: &CloseMedia, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             m.save_position();
@@ -190,7 +153,6 @@ impl Player {
         }
         self.stop_jellyfin(cx);
         self.st.idle = true;
-        self.recents = recent::load();
         self.clear_frame(window, cx);
         cx.notify();
     }

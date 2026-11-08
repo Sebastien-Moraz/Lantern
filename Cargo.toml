@@ -12,6 +12,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 raw-window-handle = "0.6"
 # chargement à la demande de NVML (utilisation du GPU)
 libloading = "0.8"
+# signaux (fermeture brutale pendant une lecture Jellyfin)
+libc = "0.2"
 # Jellyfin : API HTTP/JSON
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

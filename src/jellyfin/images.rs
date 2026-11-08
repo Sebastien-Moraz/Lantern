@@ -2,6 +2,10 @@
 //! récente d'abord : utile quand on fait défiler), cache disque des fichiers JPEG
 //! (`~/.cache/gpui-player/images`) et cache mémoire limité des images décodées.
 //!
+//! Cache disque : au plus `DISK_MAX` octets ; au-delà, les images les moins récemment
+//! affichées sont supprimées, ainsi que celles non affichées depuis `DISK_MAX_AGE`.
+//! Le ménage est fait au lancement, puis après chaque `DISK_PRUNE_EVERY` téléchargements.
+//!
 //! Les images évincées du cache mémoire doivent être libérées par l'interface
 //! (`cx.drop_image`) : voir `take_evicted`.
 
@@ -16,6 +20,9 @@ use super::Client;
 /// Nombre d'images décodées gardées (une affiche de 240×360 ≈ 350 Ko de mémoire GPU).
 const CAPACITY: usize = 240;
 const WORKERS: usize = 4;
+const DISK_MAX: u64 = 300 << 20;
+const DISK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 24 * 3600);
+const DISK_PRUNE_EVERY: u32 = 200;
 
 enum Entry {
     Loading,
@@ -31,6 +38,8 @@ struct State {
     /// URLs à télécharger (pile : la plus récente est traitée d'abord).
     queue: Vec<String>,
     evicted: Vec<Arc<RenderImage>>,
+    /// Téléchargements depuis le dernier ménage du cache disque.
+    downloads: u32,
 }
 
 struct Shared {
@@ -52,6 +61,7 @@ impl ImageCache {
             client: Mutex::new(None),
             on_ready: Box::new(on_ready),
         });
+        let _ = std::thread::Builder::new().name("images-prune".into()).spawn(prune_disk);
         for i in 0..WORKERS {
             let s = shared.clone();
             let _ = std::thread::Builder::new().name(format!("images-{i}")).spawn(move || worker(s));
@@ -99,6 +109,13 @@ impl ImageCache {
         std::mem::take(&mut self.0.state.lock().unwrap().evicted)
     }
 
+    /// Vide le cache disque (déconnexion : les images appartiennent à l'ancien compte).
+    pub fn clear_disk(&self) {
+        if let Some(d) = cache_dir() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// Oublie les demandes en attente (changement de page).
     pub fn cancel_pending(&self) {
         let mut st = self.0.state.lock().unwrap();
@@ -120,7 +137,7 @@ fn worker(shared: Arc<Shared>) {
             }
         };
         let client = shared.client.lock().unwrap().clone();
-        let image = client.and_then(|c| fetch(&c, &url)).and_then(|bytes| decode(&bytes));
+        let image = client.and_then(|c| fetch(&c, &url, &shared)).and_then(|bytes| decode(&bytes));
         let mut st = shared.state.lock().unwrap();
         // la demande a pu être annulée entre-temps
         if !matches!(st.entries.get(&url), Some(Entry::Loading)) {
@@ -163,11 +180,15 @@ fn cache_name(url: &str) -> String {
 }
 
 /// Depuis le cache disque, sinon le serveur (puis mise en cache).
-fn fetch(client: &Client, url: &str) -> Option<Vec<u8>> {
+fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
     let path = cache_dir().map(|d| d.join(cache_name(url)));
     if let Some(p) = &path
         && let Ok(bytes) = std::fs::read(p)
     {
+        // date de modification = dernier affichage (pour le ménage)
+        if let Ok(f) = std::fs::File::options().write(true).open(p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
         return Some(bytes);
     }
     let bytes = client.get_bytes(url).ok()?;
@@ -175,7 +196,49 @@ fn fetch(client: &Client, url: &str) -> Option<Vec<u8>> {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
         let _ = std::fs::write(p, &bytes);
     }
+    let prune = {
+        let mut st = shared.state.lock().unwrap();
+        st.downloads += 1;
+        st.downloads % DISK_PRUNE_EVERY == 0
+    };
+    if prune {
+        prune_disk();
+    }
     Some(bytes)
+}
+
+/// Ménage du cache disque : supprime les images trop anciennes, puis les moins récemment
+/// affichées tant que le total dépasse `DISK_MAX` (on redescend à 80 %).
+fn prune_disk() {
+    let Some(dir) = cache_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        if now.duration_since(modified).unwrap_or_default() > DISK_MAX_AGE {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        files.push((modified, meta.len(), e.path()));
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= DISK_MAX {
+        return;
+    }
+    files.sort_by_key(|f| f.0); // les plus anciennes d'abord
+    for (_, len, path) in files {
+        if total <= DISK_MAX / 10 * 8 {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
 }
 
 /// JPEG/PNG/WebP → image GPUI (BGRA).

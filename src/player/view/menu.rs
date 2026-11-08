@@ -1,4 +1,5 @@
-//! Menu des réglages : statistiques, shaders, vitesse, pistes audio et sous-titres.
+//! Menu des réglages : qualité (Jellyfin), statistiques, shaders, vitesse, pistes audio
+//! et sous-titres.
 
 use super::*;
 
@@ -66,27 +67,66 @@ impl Player {
                         "Masquées (I)"
                     }))
                     .into_any_element();
-                vec![
-                    stats_row,
-                    row("m-shaders", Icon::Tune, "Shaders", self.shaders_label(), Menu::Shaders, cx),
-                    row("m-speed", Icon::PlayCircle, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
-                    row(
-                        "m-audio",
-                        Icon::VolumeUp,
-                        "Audio",
-                        current(TrackKind::Audio).unwrap_or("—".into()),
-                        Menu::Audio,
-                        cx,
-                    ),
-                    row(
-                        "m-subs",
-                        Icon::Subtitles,
-                        "Sous-titres",
-                        current(TrackKind::Sub).unwrap_or("Désactivés".into()),
-                        Menu::Subs,
-                        cx,
-                    ),
-                ]
+                let quality_row = self
+                    .jellyfin
+                    .as_ref()
+                    .map(|_| row("m-quality", Icon::Tune, "Qualité", self.quality_label(), Menu::Quality, cx));
+                quality_row
+                    .into_iter()
+                    .chain([
+                        stats_row,
+                        row("m-shaders", Icon::Tune, "Shaders", self.shaders_label(), Menu::Shaders, cx),
+                        row("m-speed", Icon::PlayCircle, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
+                        row(
+                            "m-audio",
+                            Icon::VolumeUp,
+                            "Audio",
+                            current(TrackKind::Audio).unwrap_or("—".into()),
+                            Menu::Audio,
+                            cx,
+                        ),
+                        row(
+                            "m-subs",
+                            Icon::Subtitles,
+                            "Sous-titres",
+                            current(TrackKind::Sub).unwrap_or("Désactivés".into()),
+                            Menu::Subs,
+                            cx,
+                        ),
+                    ])
+                    .collect()
+            }
+            Menu::Quality => {
+                let mut v = vec![header("Qualité de lecture", cx).into_any_element()];
+                if let Some(j) = &self.jellyfin {
+                    let note = |t: String| div().text_xs().text_color(white().opacity(0.5)).child(t);
+                    let orig = format!("Originale · {}", j.source.resolution_label().unwrap_or_default());
+                    let orig_rate = j.source.bitrate.map(crate::jellyfin::fmt_bitrate).unwrap_or_default();
+                    v.push(
+                        item("q-orig".into())
+                            .on_click(cx.listener(|this, _, w, cx| this.set_jellyfin_quality(None, w, cx)))
+                            .child(check(j.transcoded.is_none()))
+                            .child(div().flex_1().child(orig))
+                            .child(note(format!("{orig_rate} · direct")))
+                            .into_any_element(),
+                    );
+                    for (i, q) in crate::jellyfin::QUALITIES
+                        .iter()
+                        .copied()
+                        .filter(|q| jellyfin::needs_transcode(*q, &j.source))
+                        .enumerate()
+                    {
+                        v.push(
+                            item(format!("q-{i}").into())
+                                .on_click(cx.listener(move |this, _, w, cx| this.set_jellyfin_quality(Some(q), w, cx)))
+                                .child(check(j.transcoded == Some(q)))
+                                .child(div().flex_1().child(q.label()))
+                                .child(note("transcodé".into()))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                v
             }
             Menu::Speed => {
                 let mut v = vec![header("Vitesse de lecture", cx).into_any_element()];

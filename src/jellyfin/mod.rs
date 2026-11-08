@@ -7,6 +7,7 @@
 
 pub mod images;
 pub mod models;
+pub mod pending;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -368,10 +369,73 @@ impl Client {
         ))
     }
 
-    /// URL complète d'un sous-titre externe (`delivery_url` de la piste).
-    pub fn absolute_url(&self, delivery_url: &str) -> String {
-        let sep = if delivery_url.contains('?') { '&' } else { '?' };
-        format!("{}{sep}api_key={}", self.url(delivery_url), self.0.session.token)
+    /// URL complète (pour mpv) d'un chemin du serveur, avec le jeton s'il n'y est pas déjà.
+    pub fn absolute_url(&self, path: &str) -> String {
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("apikey=") || lower.contains("api_key=") {
+            return self.url(path);
+        }
+        let sep = if path.contains('?') { '&' } else { '?' };
+        format!("{}{sep}api_key={}", self.url(path), self.0.session.token)
+    }
+
+    /// Demande au serveur un flux transcodé (HLS, H.264) limité à `quality`, à partir de
+    /// `start` secondes. Les sous-titres texte sont livrés en fichiers séparés.
+    pub fn transcode_info(
+        &self,
+        item_id: &str,
+        media_source_id: &str,
+        quality: Quality,
+        start: f64,
+    ) -> Result<(MediaSource, String)> {
+        let subtitle_profiles: Vec<_> = ["srt", "subrip", "ass", "ssa", "vtt"]
+            .iter()
+            .map(|f| json!({ "Format": f, "Method": "External" }))
+            .collect();
+        let height = quality.height.to_string();
+        let width = quality.width.to_string();
+        let body = json!({
+            "UserId": self.user(),
+            "MediaSourceId": media_source_id,
+            "MaxStreamingBitrate": quality.bitrate,
+            "StartTimeTicks": (start * TICKS_PER_SEC) as i64,
+            "EnableDirectPlay": false,
+            "EnableDirectStream": false,
+            "EnableTranscoding": true,
+            "AllowVideoStreamCopy": false,
+            "AllowAudioStreamCopy": true,
+            "DeviceProfile": {
+                "MaxStreamingBitrate": quality.bitrate,
+                "DirectPlayProfiles": [],
+                "TranscodingProfiles": [{
+                    "Container": "ts", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,ac3,eac3",
+                    "Protocol": "hls", "Context": "Streaming", "MaxAudioChannels": "6",
+                    "BreakOnNonKeyFrames": true, "MinSegments": 1
+                }],
+                "CodecProfiles": [{
+                    "Type": "Video", "Codec": "h264",
+                    "Conditions": [
+                        { "Condition": "LessThanEqual", "Property": "Height", "Value": height, "IsRequired": false },
+                        { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false }
+                    ]
+                }],
+                "SubtitleProfiles": subtitle_profiles,
+            },
+        });
+        let path = format!("/Items/{item_id}/PlaybackInfo?userId={}", self.user());
+        let info: PlaybackInfo = self.post_json(&path, &body)?;
+        let source = info.media_sources.into_iter().next().ok_or("aucune source")?;
+        if source.transcoding_url.is_none() {
+            return Err("le serveur refuse de transcoder ce fichier".into());
+        }
+        Ok((source, info.play_session_id.unwrap_or_default()))
+    }
+
+    /// Arrête le transcodage en cours sur le serveur (libère le processeur du serveur).
+    pub fn stop_transcoding(&self, play_session_id: &str) {
+        let path =
+            format!("/Videos/ActiveEncodings?deviceId={}&playSessionId={play_session_id}", self.0.session.device_id);
+        let _ = self.0.agent.delete(self.url(&path)).header("Authorization", self.auth_header()).call();
     }
 
     pub fn report_start(&self, r: &PlaybackReport) -> Result<()> {
