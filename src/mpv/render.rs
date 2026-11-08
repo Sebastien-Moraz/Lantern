@@ -154,7 +154,12 @@ pub(super) fn render_loop(
         if let Backend::Direct { gl, surface } = &mut backend {
             surface.dispatch();
             let moved = surface.apply(*shared.placement.lock().unwrap());
-            if !surface.placed() || !(new_frame || moved) {
+            // lecteur caché (en préparation) : rien n'est présenté
+            if shared.hidden.load(Ordering::Relaxed) {
+                continue;
+            }
+            let redraw = shared.force_redraw.swap(false, Ordering::Relaxed);
+            if !surface.placed() || !(new_frame || moved || redraw) {
                 continue;
             }
             let (w, h) = surface.buffer_size;

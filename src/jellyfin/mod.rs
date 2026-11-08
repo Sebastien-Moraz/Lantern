@@ -387,6 +387,7 @@ impl Client {
         media_source_id: &str,
         quality: Quality,
         start: f64,
+        audio: Option<i32>,
     ) -> Result<(MediaSource, String)> {
         let subtitle_profiles: Vec<_> = ["srt", "subrip", "ass", "ssa", "vtt"]
             .iter()
@@ -394,7 +395,7 @@ impl Client {
             .collect();
         let height = quality.height.to_string();
         let width = quality.width.to_string();
-        let body = json!({
+        let mut body = json!({
             "UserId": self.user(),
             "MediaSourceId": media_source_id,
             "MaxStreamingBitrate": quality.bitrate,
@@ -422,6 +423,9 @@ impl Client {
                 "SubtitleProfiles": subtitle_profiles,
             },
         });
+        if let Some(a) = audio {
+            body["AudioStreamIndex"] = json!(a);
+        }
         let path = format!("/Items/{item_id}/PlaybackInfo?userId={}", self.user());
         let info: PlaybackInfo = self.post_json(&path, &body)?;
         let source = info.media_sources.into_iter().next().ok_or("aucune source")?;

@@ -492,15 +492,18 @@ impl Browser {
         div().size_full().flex().flex_col().pt_2().child(header).child(list).into_any_element()
     }
 
-    fn series_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn series_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Series { series, seasons, season, episodes }) = self.stack.last() else { unreachable!() };
-        let seasons_bar =
-            div().flex().flex_wrap().gap_2().px(px(SIDE)).children(seasons.iter().enumerate().map(|(i, s)| {
+        // largeur du texte des épisodes, fixée : sinon il ne revient pas à la ligne au bord
+        let text_w = (window.viewport_size().width / px(1.) - SIDE * 2. - 240. - 16. - 16.).max(200.);
+        let seasons_bar = div().flex_none().flex().flex_wrap().gap_2().px(px(SIDE)).children(
+            seasons.iter().enumerate().map(|(i, s)| {
                 nav_tab(SharedString::from(format!("season-{i}")), s.name.clone(), i == *season)
                     .on_click(cx.listener(move |this, _, _, cx| this.select_season(i, cx)))
-            }));
+            }),
+        );
         let episode_rows: Vec<AnyElement> =
-            episodes.iter().map(|e| self.episode_row(e, cx).into_any_element()).collect();
+            episodes.iter().map(|e| self.episode_row(e, text_w, cx).into_any_element()).collect();
         div()
             .id("series")
             .size_full()
@@ -509,13 +512,15 @@ impl Browser {
             .flex_col()
             .gap_6()
             .pb_12()
-            .child(self.hero(series, cx))
+            // flex_none : dans une colonne qui défile, rien ne doit rétrécir (l'en-tête
+            // disparaissait quand les épisodes arrivaient)
+            .child(div().flex_none().child(self.hero(series, cx)))
             .child(seasons_bar)
-            .child(div().flex().flex_col().gap_3().px(px(SIDE)).children(episode_rows))
+            .child(div().flex_none().flex().flex_col().gap_3().px(px(SIDE)).children(episode_rows))
             .into_any_element()
     }
 
-    fn episode_row(&self, e: &Item, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn episode_row(&self, e: &Item, text_w: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = e.clone();
         let resume = e.resume_secs();
         div()
@@ -541,8 +546,8 @@ impl Browser {
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .w(px(text_w))
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -729,8 +734,8 @@ impl Browser {
             .flex_col()
             .gap_6()
             .pb_12()
-            .child(self.hero(item, cx))
-            .child(div().px(px(SIDE)).flex().flex_col().gap_2().children(info.into_iter().map(|(k, v)| {
+            .child(div().flex_none().child(self.hero(item, cx)))
+            .child(div().flex_none().px(px(SIDE)).flex().flex_col().gap_2().children(info.into_iter().map(|(k, v)| {
                 div()
                     .flex()
                     .gap_4()
@@ -886,7 +891,7 @@ impl Render for Browser {
         let page = match self.stack.last() {
             None => self.home_page(cx),
             Some(Page::Library { .. }) => self.library_page(window, cx),
-            Some(Page::Series { .. }) => self.series_page(cx),
+            Some(Page::Series { .. }) => self.series_page(window, cx),
             Some(Page::Detail { .. }) => self.detail_page(cx),
             Some(Page::Search { .. }) => self.search_page(window, cx),
         };

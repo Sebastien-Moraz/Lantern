@@ -14,7 +14,7 @@ use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-use crate::mpv::{Mpv, PlayerState};
+use crate::mpv::{MpvSlot, PlayerState};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const BUS_NAME: &str = "org.mpris.MediaPlayer2.gpui_player";
@@ -63,36 +63,43 @@ impl Root {
 }
 
 struct Player {
-    mpv: Arc<Mpv>,
+    /// Lecteur actif (il change quand la qualité change : voir `MpvSlot`).
+    slot: MpvSlot,
+}
+
+impl Player {
+    fn mpv(&self) -> Arc<crate::mpv::Mpv> {
+        self.slot.read().unwrap().clone()
+    }
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Player {
     fn play(&self) {
-        self.mpv.set_flag("pause", false);
+        self.mpv().set_flag("pause", false);
     }
     fn pause(&self) {
-        self.mpv.set_flag("pause", true);
+        self.mpv().set_flag("pause", true);
     }
     fn play_pause(&self) {
-        self.mpv.toggle_pause();
+        self.mpv().toggle_pause();
     }
     fn stop(&self) {
-        self.mpv.set_flag("pause", true);
+        self.mpv().set_flag("pause", true);
     }
     fn next(&self) {}
     fn previous(&self) {}
     /// `offset` en microsecondes.
     fn seek(&self, offset: i64) {
-        self.mpv.seek_relative(offset as f64 / 1e6);
+        self.mpv().seek_relative(offset as f64 / 1e6);
     }
     fn set_position(&self, track: ObjectPath<'_>, position: i64) {
-        if track == track_id(&self.mpv.state()) {
-            let _ = self.mpv.command(&["seek", &format!("{:.3}", position as f64 / 1e6), "absolute"]);
+        if track == track_id(&self.mpv().state()) {
+            let _ = self.mpv().command(&["seek", &format!("{:.3}", position as f64 / 1e6), "absolute"]);
         }
     }
     fn open_uri(&self, uri: &str) {
-        let _ = self.mpv.load(uri);
+        let _ = self.mpv().load(uri);
     }
 
     #[zbus(signal)]
@@ -100,7 +107,7 @@ impl Player {
 
     #[zbus(property)]
     fn playback_status(&self) -> String {
-        let st = self.mpv.state();
+        let st = self.mpv().state();
         if st.idle {
             "Stopped"
         } else if st.paused {
@@ -116,12 +123,12 @@ impl Player {
     }
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        self.mpv.state().speed
+        self.mpv().state().speed
     }
     #[zbus(property)]
     fn set_rate(&mut self, rate: f64) {
         if rate > 0. {
-            self.mpv.set_f64("speed", rate.clamp(0.25, 4.));
+            self.mpv().set_f64("speed", rate.clamp(0.25, 4.));
         }
     }
     #[zbus(property)]
@@ -130,7 +137,7 @@ impl Player {
     }
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
-        let st = self.mpv.state();
+        let st = self.mpv().state();
         let mut m = HashMap::new();
         let mut put = |k: &str, v: Value<'_>| {
             if let Ok(v) = OwnedValue::try_from(v) {
@@ -148,18 +155,18 @@ impl Player {
     }
     #[zbus(property)]
     fn volume(&self) -> f64 {
-        let st = self.mpv.state();
+        let st = self.mpv().state();
         if st.muted { 0. } else { st.volume / 100. }
     }
     #[zbus(property)]
     fn set_volume(&mut self, v: f64) {
-        self.mpv.set_f64("volume", (v * 100.).clamp(0., 100.));
-        self.mpv.set_flag("mute", false);
+        self.mpv().set_f64("volume", (v * 100.).clamp(0., 100.));
+        self.mpv().set_flag("mute", false);
     }
     /// Lue à la demande par le bureau (pas de signal de changement, comme le veut MPRIS).
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
-        (self.mpv.state().pos * 1e6) as i64
+        (self.mpv().state().pos * 1e6) as i64
     }
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
@@ -211,7 +218,7 @@ pub struct Desktop {
 
 impl Desktop {
     /// Lance le thread. Sans bus de session, l'intégration est simplement absente.
-    pub fn start(mpv: Arc<Mpv>) -> Self {
+    pub fn start(mpv: MpvSlot) -> Self {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || {
             if let Err(e) = run(mpv, rx) {
@@ -228,19 +235,20 @@ impl Desktop {
     }
 }
 
-fn run(mpv: Arc<Mpv>, rx: Receiver<Msg>) -> zbus::Result<()> {
+fn run(slot: MpvSlot, rx: Receiver<Msg>) -> zbus::Result<()> {
+    let mpv = || slot.read().unwrap().clone();
     let conn = zbus::blocking::connection::Builder::session()?
         .name(BUS_NAME)?
         .serve_at(PATH, Root)?
-        .serve_at(PATH, Player { mpv: mpv.clone() })?
+        .serve_at(PATH, Player { slot: slot.clone() })?
         .build()?;
     let iface = conn.object_server().interface::<_, Player>(PATH)?;
     let emitter = iface.signal_emitter().clone();
 
-    let mut last = mpv.state();
+    let mut last = mpv().state();
     let mut inhibit: Option<u32> = None;
     while let Ok(msg) = rx.recv() {
-        let st = mpv.state();
+        let st = mpv().state();
         match msg {
             Msg::Seeked => {
                 let _ = zbus::block_on(Player::seeked(&emitter, (st.pos * 1e6) as i64));

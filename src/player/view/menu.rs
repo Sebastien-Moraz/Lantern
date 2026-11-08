@@ -31,7 +31,13 @@ impl Player {
         };
         let check = |on: bool| div().size(px(20.)).flex_none().children(on.then(|| icon(Icon::Check, 20.)));
 
-        let current = |kind| self.tracks.iter().find(|t| t.kind == kind && t.selected).map(|t| t.label.clone());
+        // pistes : celles de Jellyfin (noms, langues) pendant une lecture Jellyfin
+        let current = |kind| {
+            if self.jellyfin.is_some() {
+                return self.jellyfin_track_label(kind);
+            }
+            self.tracks.iter().find(|t| t.kind == kind && t.selected).map(|t| t.label.clone())
+        };
         let tracks_of = |kind| self.tracks.iter().filter(move |t| t.kind == kind).cloned().collect::<Vec<_>>();
 
         let body: Vec<AnyElement> = match self.menu {
@@ -98,6 +104,17 @@ impl Player {
             }
             Menu::Quality => {
                 let mut v = vec![header("Qualité de lecture", cx).into_any_element()];
+                if self.switch_pending() {
+                    v.push(
+                        div()
+                            .px_4()
+                            .py_1()
+                            .text_xs()
+                            .text_color(white().opacity(0.6))
+                            .child("Changement en préparation (la lecture continue)…")
+                            .into_any_element(),
+                    );
+                }
                 if let Some(j) = &self.jellyfin {
                     let note = |t: String| div().text_xs().text_color(white().opacity(0.5)).child(t);
                     let orig = format!("Originale · {}", j.source.resolution_label().unwrap_or_default());
@@ -251,6 +268,42 @@ impl Player {
                                     }),
                             )
                             .child(div().flex_1().min_w_0().truncate().child(shaders::short_name(file)))
+                            .into_any_element(),
+                    );
+                }
+                v
+            }
+            Menu::Audio | Menu::Subs if self.jellyfin.is_some() => {
+                let (kind, title) = if self.menu == Menu::Audio {
+                    (TrackKind::Audio, "Piste audio")
+                } else {
+                    (TrackKind::Sub, "Sous-titres")
+                };
+                let list = self.jellyfin_tracks(kind);
+                let mut v = vec![header(title, cx).into_any_element()];
+                if kind == TrackKind::Sub {
+                    let none = !list.iter().any(|t| t.selected);
+                    v.push(
+                        item("jf-sub-off".into())
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.select_jellyfin_track(TrackKind::Sub, None, w, cx)),
+                            )
+                            .child(check(none))
+                            .child("Désactivés")
+                            .into_any_element(),
+                    );
+                }
+                for t in list {
+                    let index = t.index;
+                    v.push(
+                        item(format!("jf-{title}-{index}").into())
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.select_jellyfin_track(kind, Some(index), w, cx)),
+                            )
+                            .when(t.note.is_some(), |d| d.text_color(white().opacity(0.45)))
+                            .child(check(t.selected))
+                            .child(div().flex_1().min_w_0().truncate().child(t.label))
+                            .children(t.note.map(|n| div().text_xs().text_color(white().opacity(0.45)).child(n)))
                             .into_any_element(),
                     );
                 }

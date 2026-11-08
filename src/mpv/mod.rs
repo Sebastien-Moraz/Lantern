@@ -84,6 +84,10 @@ struct Shared {
     placement: Mutex<Placement>,
     /// Mode direct actif (sous-surface Wayland) : pas d'image à donner à GPUI.
     direct: AtomicBool,
+    /// Lecteur caché (préparé en arrière-plan) : rien n'est présenté à l'écran.
+    hidden: AtomicBool,
+    /// Redessiner la frame courante au prochain passage (lecteur rendu visible).
+    force_redraw: AtomicBool,
     wake: Condvar,
     latest_frame: Mutex<Option<VideoFrame>>,
     stats: Mutex<RenderStats>,
@@ -96,6 +100,10 @@ struct Shared {
     /// Prévient l'interface (depuis les threads de rendu / d'événements).
     notify: Box<dyn Fn(Change) + Send + Sync>,
 }
+
+/// Référence partagée vers le lecteur actif, qui peut être remplacé (changement de
+/// qualité sans coupure : un second lecteur prend le relais).
+pub type MpvSlot = Arc<std::sync::RwLock<Arc<Mpv>>>;
 
 pub struct Mpv {
     handle: Handle,
@@ -180,12 +188,18 @@ impl Mpv {
             unsafe { mpv_terminate_destroy(raw) };
             return Err(e);
         }
+        // Les messages de FFmpeg passent par mpv ; mais quand un lecteur est détruit alors
+        // qu'un autre existe (changement de qualité), FFmpeg écrit directement dans le
+        // terminal, URLs comprises (avec le jeton Jellyfin). On les coupe.
+        unsafe { av_log_set_level(AV_LOG_QUIET) };
 
         let shared = Arc::new(Shared {
             state: Mutex::new(RenderState::default()),
             target: AtomicU64::new((1280 << 32) | 720),
             placement: Mutex::new(Placement::default()),
             direct: AtomicBool::new(false),
+            hidden: AtomicBool::new(false),
+            force_redraw: AtomicBool::new(false),
             wake: Condvar::new(),
             latest_frame: Mutex::new(None),
             stats: Mutex::new(RenderStats::default()),
@@ -279,6 +293,7 @@ impl Mpv {
                     id: self.get_i64(&format!("track-list/{i}/id"))?,
                     label,
                     selected: get("selected").as_deref() == Some("yes"),
+                    external: get("external-filename"),
                 })
             })
             .collect()
@@ -329,6 +344,20 @@ impl Mpv {
     /// La vidéo est affichée par le compositeur (sous-surface), pas par GPUI.
     pub fn is_direct(&self) -> bool {
         self.shared.direct.load(Ordering::Relaxed)
+    }
+    /// Cache le lecteur (il continue de charger, mais n'affiche rien), ou le montre :
+    /// sert à préparer un flux pendant qu'un autre lecteur joue encore.
+    pub fn set_hidden(&self, hidden: bool) {
+        self.shared.hidden.store(hidden, Ordering::Relaxed);
+        if !hidden {
+            self.shared.state.lock().unwrap().dirty = true;
+            self.shared.wake.notify_one();
+            self.shared.force_redraw.store(true, Ordering::Relaxed);
+        }
+    }
+    /// Dernière position transmise par l'interface (zone vidéo).
+    pub fn video_rect(&self) -> Placement {
+        *self.shared.placement.lock().unwrap()
     }
     pub fn toggle_pause(&self) {
         let paused = self.get_flag("pause").unwrap_or(false);
@@ -409,6 +438,8 @@ pub struct Track {
     pub id: i64,
     pub label: String,
     pub selected: bool,
+    /// Fichier (URL) d'une piste ajoutée séparément (`sub-add`), sinon `None`.
+    pub external: Option<String>,
 }
 
 impl Drop for Mpv {
@@ -428,5 +459,6 @@ impl Drop for Mpv {
         }
         // 3. détruire le lecteur
         unsafe { mpv_terminate_destroy(self.handle.0) };
+        unsafe { av_log_set_level(AV_LOG_QUIET) };
     }
 }

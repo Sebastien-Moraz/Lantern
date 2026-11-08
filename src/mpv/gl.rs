@@ -376,6 +376,8 @@ impl Drop for GlContext {
             let _ = self.egl.destroy_surface(self.display, s);
         }
         let _ = self.egl.destroy_context(self.display, self.context);
-        let _ = self.egl.terminate(self.display);
+        // Pas d'eglTerminate : l'EGLDisplay est le même pour tous les lecteurs de la
+        // fenêtre (un par connexion Wayland) ; le fermer couperait l'autre lecteur
+        // pendant un changement de qualité.
     }
 }

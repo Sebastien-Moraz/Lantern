@@ -114,3 +114,11 @@ pub(super) struct MpvOpenglFbo {
     pub(super) h: c_int,
     pub(super) internal_format: c_int,
 }
+
+#[link(name = "avutil")]
+unsafe extern "C" {
+    /// Niveau des messages de FFmpeg (bibliothèque partagée avec mpv).
+    pub(super) fn av_log_set_level(level: c_int);
+}
+/// AV_LOG_QUIET
+pub(super) const AV_LOG_QUIET: c_int = -8;
