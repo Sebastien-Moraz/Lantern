@@ -232,6 +232,15 @@ impl Mpv {
         check(unsafe { mpv_command(self.handle.0, ptrs.as_mut_ptr()) }, args[0])
     }
 
+    /// Commande exécutée en fond par mpv : la fonction rend la main tout de suite.
+    /// Pour les commandes qui peuvent être longues (`sub-add` d'un fichier distant…).
+    pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        check(unsafe { mpv_command_async(self.handle.0, 0, ptrs.as_mut_ptr()) }, args[0])
+    }
+
     pub fn load(&self, path_or_url: &str) -> Result<(), String> {
         self.save_position();
         self.command(&["loadfile", path_or_url, "replace"])?;

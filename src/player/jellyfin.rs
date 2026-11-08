@@ -58,8 +58,10 @@ pub(super) struct JellyfinPlayback {
     pub(super) transcoded: Option<Quality>,
     /// Piste audio du flux transcodé (index Jellyfin).
     transcoded_audio: Option<i32>,
-    /// Sous-titres ajoutés à mpv : index Jellyfin → URL.
+    /// Sous-titres livrés séparément : index Jellyfin → URL.
     sub_urls: HashMap<i32, String>,
+    /// Ceux déjà demandés à mpv (pour ne pas les ajouter deux fois).
+    requested_subs: std::cell::RefCell<std::collections::HashSet<i32>>,
     post_load: PostLoad,
     /// Rechargement en cours : la dernière image reste affichée jusqu'à la nouvelle.
     frozen: bool,
@@ -213,6 +215,8 @@ struct TrackMap<'a> {
     transcoded: Option<Quality>,
     transcoded_audio: Option<i32>,
     sub_urls: &'a HashMap<i32, String>,
+    /// Sous-titres séparés déjà demandés à mpv (chargement en cours ou fini).
+    requested: &'a std::cell::RefCell<std::collections::HashSet<i32>>,
 }
 
 impl TrackMap<'_> {
@@ -262,6 +266,7 @@ impl JellyfinPlayback {
             transcoded: self.transcoded,
             transcoded_audio: self.transcoded_audio,
             sub_urls: &self.sub_urls,
+            requested: &self.requested_subs,
         }
     }
     pub(super) fn current_audio(&self, tracks: &[Track]) -> Option<i32> {
@@ -270,6 +275,21 @@ impl JellyfinPlayback {
     pub(super) fn current_sub(&self, tracks: &[Track]) -> Option<i32> {
         self.map().current_sub(tracks)
     }
+}
+
+/// Ajoute à mpv un sous-titre livré séparément (`sub_urls`) et le sélectionne à son
+/// arrivée. Asynchrone : le serveur peut mettre longtemps à le fournir (extraction
+/// depuis le fichier vidéo, 25 s mesurées la première fois), l'interface n'attend pas.
+/// Renvoie `false` si ce sous-titre n'est pas disponible en fichier séparé.
+fn add_subtitle(m: &Mpv, map: &TrackMap, index: i32) -> bool {
+    let Some(url) = map.sub_urls.get(&index) else { return false };
+    if !map.requested.borrow_mut().insert(index) {
+        return true; // déjà en cours de chargement
+    }
+    let s = map.source.media_streams.iter().find(|s| s.kind == "Subtitle" && s.index == index);
+    let title = s.map(stream_label).unwrap_or_default();
+    let lang = s.and_then(|s| s.language.clone()).unwrap_or_default();
+    m.command_async(&["sub-add", url, "select", &title, &lang]).is_ok()
 }
 
 /// Pistes affichées dans les menus (d'après Jellyfin).
@@ -339,6 +359,7 @@ impl Player {
             transcoded: stream.transcoded,
             transcoded_audio: stream.audio,
             sub_urls: stream.subtitles.iter().cloned().collect(),
+            requested_subs: Default::default(),
             post_load: PostLoad { loaded_gen, done: false, audio: None, sub: SubChoice::Auto },
             frozen: false,
             reload_seq: 0,
@@ -417,6 +438,7 @@ impl Player {
             (TrackKind::Sub, None) => m.set_string("sid", "no"),
             (TrackKind::Sub, Some(i)) => match j.map().mpv_sub_id(i, &self.tracks) {
                 Some(id) => m.set_string("sid", &id.to_string()),
+                None if add_subtitle(&m, &j.map(), i) => self.osd("Chargement des sous-titres…", cx),
                 None => self.osd("Ce sous-titre n'est disponible qu'en qualité originale", cx),
             },
             (TrackKind::Audio, Some(i)) if j.transcoded.is_some() => {
@@ -446,14 +468,6 @@ impl Player {
             return post.done;
         }
         post.done = true;
-        let mut subs: Vec<(&i32, &String)> = map.sub_urls.iter().collect();
-        subs.sort();
-        for (index, url) in subs {
-            let s = map.source.media_streams.iter().find(|s| s.kind == "Subtitle" && s.index == *index);
-            let title = s.map(stream_label).unwrap_or_default();
-            let lang = s.and_then(|s| s.language.clone()).unwrap_or_default();
-            let _ = m.command(&["sub-add", url, "auto", &title, &lang]);
-        }
         let tracks = m.tracks();
         if let Some(a) = post.audio
             && let Some(id) = map.mpv_audio_id(a, &tracks)
@@ -465,6 +479,8 @@ impl Player {
             SubChoice::Off => m.set_string("sid", "no"),
             SubChoice::Track(i) => match map.mpv_sub_id(i, &tracks) {
                 Some(id) => m.set_string("sid", &id.to_string()),
+                // sous-titre séparé : chargé en fond, sélectionné à son arrivée
+                None if add_subtitle(m, map, i) => {}
                 None => m.set_string("sid", "no"),
             },
         }
@@ -553,6 +569,7 @@ impl Player {
                 j.transcoded = stream.transcoded;
                 j.transcoded_audio = stream.audio;
                 j.sub_urls = stream.subtitles.iter().cloned().collect();
+                j.requested_subs = Default::default();
                 j.post_load = PostLoad { loaded_gen, done: false, audio: stream.audio.or(audio), sub };
                 j.report.play_session_id = stream.play_session_id.clone();
                 j.report.play_method = if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into();

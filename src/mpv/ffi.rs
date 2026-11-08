@@ -62,6 +62,7 @@ unsafe extern "C" {
     pub(super) fn mpv_terminate_destroy(ctx: *mut MpvHandle);
     pub(super) fn mpv_error_string(error: c_int) -> *const c_char;
     pub(super) fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
+    pub(super) fn mpv_command_async(ctx: *mut MpvHandle, reply_userdata: u64, args: *mut *const c_char) -> c_int;
     pub(super) fn mpv_command(ctx: *mut MpvHandle, args: *mut *const c_char) -> c_int;
     pub(super) fn mpv_get_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void)
     -> c_int;
