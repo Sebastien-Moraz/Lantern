@@ -71,6 +71,10 @@ pub struct Browser {
     nav_gen: u64,
     search: Entity<TextField>,
     images: ImageCache,
+    /// Éléments dont le fichier a déjà été « réchauffé » sur le serveur (`warm`).
+    warmed: std::collections::HashSet<String>,
+    /// Carte survolée (réchauffage après un court délai).
+    hovered: Option<String>,
     /// Position de défilement des rangées de l'accueil.
     row_scroll: std::cell::RefCell<std::collections::HashMap<String, gpui::ScrollHandle>>,
     _subs: Vec<Subscription>,
@@ -140,6 +144,8 @@ impl Browser {
             search,
             images,
             row_scroll: Default::default(),
+            warmed: Default::default(),
+            hovered: None,
             _subs: subs,
             _tasks: vec![image_task],
         };
@@ -484,12 +490,59 @@ impl Browser {
             true,
             cx,
             move |c| c.item(&id),
-            |this, r, _| {
+            |this, r, cx| {
                 if let (Ok(full), Some(Page::Detail { item })) = (r, this.stack.last_mut()) {
+                    let (resume, warm) = (full.resume_secs(), full.clone());
                     *item = full;
+                    this.warm(warm.id.clone(), resume, Some(warm), cx);
                 }
             },
         );
+    }
+
+    /// Prépare la lecture : fait lire au serveur les zones du fichier utiles au démarrage
+    /// (voir `Client::warm_up`), une seule fois par élément.
+    fn warm(&mut self, id: String, at: f64, full: Option<Item>, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        if !self.warmed.insert(id.clone()) {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let item = match full {
+                    Some(i) => i,
+                    None => match client.item(&id) {
+                        Ok(i) => i,
+                        Err(_) => return,
+                    },
+                };
+                client.warm_up(&item, at);
+            })
+            .detach();
+    }
+
+    /// Survol d'une carte lisible : réchauffage si la souris y reste 0,35 s.
+    fn hover_card(&mut self, item: &Item, hovered: bool, cx: &mut Context<Self>) {
+        if !hovered {
+            if self.hovered.as_deref() == Some(item.id.as_str()) {
+                self.hovered = None;
+            }
+            return;
+        }
+        if !item.is_playable() || self.warmed.contains(&item.id) {
+            return;
+        }
+        let (id, at) = (item.id.clone(), item.resume_secs());
+        self.hovered = Some(id.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hovered.as_deref() == Some(id.as_str()) {
+                    this.warm(id, at, None, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

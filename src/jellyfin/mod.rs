@@ -383,6 +383,43 @@ impl Client {
         ))
     }
 
+    /// Fait lire au serveur, en avance, les zones du fichier dont mpv aura besoin pour
+    /// démarrer : le début (en-tête), la fin (index des MKV) et la position de reprise.
+    /// La première lecture d'un fichier sur le disque du serveur prend 5 à 6 s (mesuré) ;
+    /// une fois ces zones lues, mpv démarre en 0,1 à 0,4 s. Les trois zones sont demandées
+    /// en même temps. Bloquant : à appeler en fond.
+    pub fn warm_up(&self, item: &Item, at: f64) {
+        let Some(src) = item.media_sources.first() else { return };
+        let Some(size) = src.size.filter(|s| *s > 0) else { return };
+        let dur = item.runtime_secs().unwrap_or(0.);
+        let pos = if dur > 0. { (size as f64 * (at / dur).clamp(0., 1.)) as u64 } else { 0 };
+        const M: u64 = 1 << 20;
+        // Autour de la reprise : la position dans le fichier est estimée au débit moyen,
+        // mais le débit varie le long du film ; marge d'environ ±40 s de vidéo.
+        let per_sec = if dur > 0. { (size as f64 / dur) as u64 } else { M };
+        let margin = (per_sec * 40).clamp(8 * M, 48 * M);
+        let zones = [
+            (0, (4 * M).min(size - 1)),
+            (size.saturating_sub(16 * M), size - 1),
+            (pos.saturating_sub(margin), (pos + margin).min(size - 1)),
+        ];
+        let url = self.url(&format!("/Videos/{}/stream?static=true&mediaSourceId={}", item.id, src.id));
+        let auth = self.auth_header();
+        std::thread::scope(|s| {
+            for (a, b) in zones {
+                let (url, auth) = (&url, &auth);
+                s.spawn(move || {
+                    let req =
+                        self.0.agent.get(url).header("Authorization", auth).header("Range", format!("bytes={a}-{b}"));
+                    if let Ok(mut resp) = req.call() {
+                        let mut reader = resp.body_mut().with_config().limit(128 << 20).reader();
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                    }
+                });
+            }
+        });
+    }
+
     /// URL complète (pour mpv) d'un chemin du serveur, avec le jeton s'il n'y est pas déjà.
     pub fn absolute_url(&self, path: &str) -> String {
         let lower = path.to_ascii_lowercase();

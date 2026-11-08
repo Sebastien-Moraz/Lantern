@@ -200,6 +200,10 @@ impl Browser {
             .w(px(POSTER_W))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open(target.clone(), cx)))
+            .on_hover(cx.listener({
+                let item = item.clone();
+                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
+            }))
             .child(
                 div()
                     .relative()
@@ -243,6 +247,10 @@ impl Browser {
             .cursor_pointer()
             // clic : reprise directe (c'est le but de ces rangées)
             .on_click(cx.listener(move |this, _, _, cx| this.play(target.clone(), resume, cx)))
+            .on_hover(cx.listener({
+                let item = item.clone();
+                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
+            }))
             .child(
                 div()
                     .relative()
@@ -535,6 +543,10 @@ impl Browser {
             .cursor_pointer()
             .hover(|s| s.bg(white().opacity(0.06)))
             .on_click(cx.listener(move |this, _, _, cx| this.play(target.clone(), resume, cx)))
+            .on_hover(cx.listener({
+                let item = e.clone();
+                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
+            }))
             .child(
                 div()
                     .relative()
