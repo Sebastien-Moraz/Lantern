@@ -8,10 +8,14 @@ env_logger = { version = "0.11", default-features = false }
 futures = { version = "0.3", default-features = false }
 # Wayland uniquement : on retire le backend X11 (libX11/xcb ne sont plus chargées)
 gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 raw-window-handle = "0.6"
 # chargement à la demande de NVML (utilisation du GPU)
 libloading = "0.8"
+# Jellyfin : API HTTP/JSON
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
 # D-Bus : MPRIS (touches multimédia) et anti-veille (déjà utilisé par GPUI)
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # sous-surface Wayland pour la vidéo (mêmes versions que GPUI)

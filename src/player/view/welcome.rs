@@ -88,7 +88,16 @@ impl Player {
                     .child(
                         pill_button("pattern", Icon::PlayCircle, "Mire de test", false)
                             .on_click(cx.listener(|this, _, w, cx| this.load(TEST_PATTERN, w, cx))),
-                    ),
+                    )
+                    .child(pill_button("jellyfin", Icon::History, "Jellyfin", false).on_click(cx.listener(
+                        |this, _, w, cx| {
+                            this.show_local = false;
+                            if !this.browser.read(cx).logged_in() {
+                                this.browser.update(cx, |b, cx| b.show_login(w, cx));
+                            }
+                            cx.notify();
+                        },
+                    ))),
             )
             .children(self.error.clone().map(|e| div().text_color(rgb(0xff8a8a)).child(e)))
             .when(!self.recents.is_empty(), |d| {

@@ -161,7 +161,14 @@ impl Render for Player {
             .child(self.global_mouse_listener(cx))
             .child(self.video_layer(video_corners, cx))
             .child(self.center_overlays())
-            .when(self.st.idle, |d| d.child(self.welcome(cx)))
+            .when(self.st.idle, |d| {
+                // rien en lecture : catalogue Jellyfin (si connecté) ou accueil des fichiers locaux
+                if !self.show_local && self.browser.read(cx).wants_screen() {
+                    d.child(div().absolute().size_full().child(self.browser.clone()))
+                } else {
+                    d.child(self.welcome(cx).into_any_element())
+                }
+            })
             .children(self.osd_view())
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
             .when(show_ui && window.is_fullscreen() && !self.st.idle, |d| d.child(self.fullscreen_title()))

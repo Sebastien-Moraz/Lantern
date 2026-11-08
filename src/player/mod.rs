@@ -1,10 +1,12 @@
 //! Le lecteur : état, synchronisation avec mpv, auto-masquage des contrôles.
 //!
 //! - `actions` : commandes (clavier, souris, menus) ;
+//! - `jellyfin` : lecture depuis un serveur Jellyfin et suivi de lecture ;
 //! - `stats` : panneau de statistiques ;
 //! - `view` : l'interface.
 
 mod actions;
+mod jellyfin;
 mod stats;
 mod view;
 
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase,
+    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
     ExternalPaths, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, RenderImage, SharedString, Size,
     Transformation, Window, actions, black, canvas, div, ease_in_out, img, linear_color_stop, linear_gradient,
@@ -134,6 +136,12 @@ pub struct Player {
     gpu: Option<Option<gpu::Gpu>>,
     /// MPRIS + anti-veille.
     desktop: Option<desktop::Desktop>,
+    /// Catalogue Jellyfin, affiché quand rien n'est en lecture.
+    browser: Entity<crate::browse::Browser>,
+    /// Lecture Jellyfin en cours (suivi envoyé au serveur).
+    jellyfin: Option<jellyfin::JellyfinPlayback>,
+    /// Afficher l'accueil des fichiers locaux plutôt que le catalogue.
+    show_local: bool,
     /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
     tracks_gen: u64,
     file_gen: u64,
@@ -202,9 +210,23 @@ impl Player {
             if let Some(m) = &this.mpv {
                 m.save_position();
             }
+            this.stop_jellyfin_blocking();
             async {}
         })
         .detach();
+
+        let browser = cx.new(|cx| crate::browse::Browser::new(window, cx));
+        cx.subscribe_in(&browser, window, |this, _, e: &crate::browse::BrowseEvent, window, cx| match e {
+            crate::browse::BrowseEvent::Play { item, start } => {
+                this.play_jellyfin((**item).clone(), *start, window, cx)
+            }
+            crate::browse::BrowseEvent::OpenLocal => {
+                this.show_local = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&browser, |_, _, cx| cx.notify()).detach();
 
         if let Err(e) = shaders::install() {
             eprintln!("Extraction des shaders impossible : {e}");
@@ -252,6 +274,9 @@ impl Player {
             was_fullscreen: false,
             gpu: None,
             desktop,
+            browser,
+            jellyfin: None,
+            show_local: false,
             tracks_gen: 0,
             file_gen: 0,
             ticks: 0,
@@ -309,6 +334,7 @@ impl Player {
         let mut changed = false;
 
         changed |= self.sync_state(window, cx);
+        self.jellyfin_tick(cx);
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
             self.update_stats(window);
@@ -357,6 +383,7 @@ impl Player {
         };
         if st.idle && !self.st.idle {
             self.clear_frame(window, cx);
+            self.stop_jellyfin(cx);
         }
         if ps.tracks_gen != self.tracks_gen {
             self.tracks_gen = ps.tracks_gen;
@@ -398,6 +425,7 @@ impl Player {
 
     fn load(&mut self, source: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.mpv.clone() else { return };
+        self.stop_jellyfin(cx);
         self.clear_frame(window, cx);
         match m.load(source) {
             Ok(()) => {

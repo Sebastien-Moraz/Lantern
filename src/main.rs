@@ -5,9 +5,11 @@
 //! préchargée, menus vitesse / audio / sous-titres, reprise de lecture, récents,
 //! glisser-déposer, raccourcis clavier YouTube.
 
+mod browse;
 mod desktop;
 mod gpu;
 mod icons;
+mod jellyfin;
 mod mpv;
 mod paths;
 mod player;
@@ -38,30 +40,118 @@ fn select_vulkan_driver() {
     }
 }
 
+/// Mode ligne de commande pour Jellyfin (diagnostic) :
+/// `--jellyfin-login <serveur>` (Quick Connect) et `--jellyfin-test`.
+fn jellyfin_cli(args: &[String]) -> Option<i32> {
+    use jellyfin::{Client, Session, normalize_server};
+    match args.first().map(String::as_str)? {
+        "--jellyfin-login" => {
+            let mut session = Session::load();
+            session.server = normalize_server(args.get(1).map(String::as_str).unwrap_or(&session.server));
+            session.token.clear();
+            let client = Client::new(session);
+            let info = match client.public_info() {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("Serveur injoignable : {e}");
+                    return Some(1);
+                }
+            };
+            println!("Serveur « {} » (Jellyfin {})", info.server_name, info.version);
+            let qc = match client.quick_connect_start() {
+                Ok(q) => q,
+                Err(e) => {
+                    eprintln!("Quick Connect indisponible : {e}");
+                    return Some(1);
+                }
+            };
+            println!("Code Quick Connect : {}", qc.code);
+            println!("À valider dans Jellyfin : Paramètres (profil) → Quick Connect. En attente…");
+            for _ in 0..300 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if client.quick_connect_check(&qc.secret).unwrap_or(false) {
+                    match client.quick_connect_finish(&qc.secret) {
+                        Ok(auth) => {
+                            let c = client.with_auth(&auth, &info.server_name);
+                            c.session().save();
+                            println!("Connecté en tant que {}.", auth.user.name);
+                            return Some(0);
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return Some(1);
+                        }
+                    }
+                }
+            }
+            eprintln!("Délai dépassé.");
+            Some(1)
+        }
+        "--jellyfin-test" => {
+            let client = Client::new(Session::load());
+            let show = |title: &str, r: Result<Vec<jellyfin::Item>, String>| match r {
+                Ok(items) => {
+                    println!("== {title} ({})", items.len());
+                    for i in items.iter().take(8) {
+                        println!(
+                            "   {:<10} {:<45} {} {}",
+                            i.kind,
+                            i.series_name.as_ref().map_or(i.name.clone(), |s| format!("{s} — {}", i.name)),
+                            i.collection_type.clone().unwrap_or_default(),
+                            i.progress().map_or(String::new(), |p| format!("{:.0} %", p * 100.))
+                        );
+                    }
+                }
+                Err(e) => println!("== {title} : ERREUR {e}"),
+            };
+            let views = client.views();
+            show("Bibliothèques", views.clone());
+            show("Reprendre", client.resume(12));
+            show("À suivre", client.next_up(12));
+            for v in views.unwrap_or_default() {
+                show(&format!("Récents : {}", v.name), client.latest(&v.id, 8));
+                match client.library(&v, 0, 5) {
+                    Ok(r) => println!("   → {} éléments au total", r.total_record_count),
+                    Err(e) => println!("   → ERREUR {e}"),
+                }
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Les raccourcis du lecteur sont inactifs pendant la saisie dans un champ de texte.
+const KEYS: Option<&str> = Some("!TextInput");
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = jellyfin_cli(&args) {
+        std::process::exit(code);
+    }
     env_logger::init(); // messages internes de GPUI/mpv : RUST_LOG=warn cargo run
     select_vulkan_driver();
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         cx.bind_keys([
-            KeyBinding::new("space", PlayPause, None),
-            KeyBinding::new("k", PlayPause, None),
-            KeyBinding::new("left", SeekBack5, None),
-            KeyBinding::new("right", SeekFwd5, None),
-            KeyBinding::new("j", SeekBack10, None),
-            KeyBinding::new("l", SeekFwd10, None),
-            KeyBinding::new("up", VolumeUp, None),
-            KeyBinding::new("down", VolumeDown, None),
-            KeyBinding::new("m", ToggleMute, None),
-            KeyBinding::new("f", ToggleFullscreen, None),
-            KeyBinding::new("f11", ToggleFullscreen, None),
-            KeyBinding::new("escape", Escape, None),
-            KeyBinding::new("c", CycleSubs, None),
-            KeyBinding::new("ctrl-o", OpenFile, None),
-            KeyBinding::new("ctrl-v", PasteUrl, None),
-            KeyBinding::new("ctrl-w", CloseMedia, None),
-            KeyBinding::new("ctrl-q", Quit, None),
-            KeyBinding::new("q", Quit, None),
-            KeyBinding::new("i", ToggleStats, None),
+            KeyBinding::new("space", PlayPause, KEYS),
+            KeyBinding::new("k", PlayPause, KEYS),
+            KeyBinding::new("left", SeekBack5, KEYS),
+            KeyBinding::new("right", SeekFwd5, KEYS),
+            KeyBinding::new("j", SeekBack10, KEYS),
+            KeyBinding::new("l", SeekFwd10, KEYS),
+            KeyBinding::new("up", VolumeUp, KEYS),
+            KeyBinding::new("down", VolumeDown, KEYS),
+            KeyBinding::new("m", ToggleMute, KEYS),
+            KeyBinding::new("f", ToggleFullscreen, KEYS),
+            KeyBinding::new("f11", ToggleFullscreen, KEYS),
+            KeyBinding::new("escape", Escape, KEYS),
+            KeyBinding::new("c", CycleSubs, KEYS),
+            KeyBinding::new("ctrl-o", OpenFile, KEYS),
+            KeyBinding::new("ctrl-v", PasteUrl, KEYS),
+            KeyBinding::new("ctrl-w", CloseMedia, KEYS),
+            KeyBinding::new("ctrl-q", Quit, KEYS),
+            KeyBinding::new("q", Quit, KEYS),
+            KeyBinding::new("i", ToggleStats, KEYS),
         ]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

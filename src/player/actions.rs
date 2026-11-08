@@ -124,7 +124,15 @@ impl Player {
     }
 
     pub(super) fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu != Menu::Closed {
+        if self.st.idle && !window.is_fullscreen() {
+            // catalogue : page précédente
+            if self.show_local {
+                self.show_local = false;
+                cx.notify();
+            } else {
+                self.browser.update(cx, |b, cx| b.back(cx));
+            }
+        } else if self.menu != Menu::Closed {
             self.menu = Menu::Closed;
             cx.notify();
         } else if window.is_fullscreen() {
@@ -180,6 +188,7 @@ impl Player {
             m.save_position();
             let _ = m.command(&["stop"]);
         }
+        self.stop_jellyfin(cx);
         self.st.idle = true;
         self.recents = recent::load();
         self.clear_frame(window, cx);

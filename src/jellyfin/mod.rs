@@ -1,0 +1,390 @@
+//! Client Jellyfin : connexion (Quick Connect ou mot de passe), catalogue, images,
+//! lecture (flux direct) et suivi de lecture (reprise, « vu »).
+//!
+//! Toutes les fonctions sont bloquantes : à appeler depuis un thread de fond.
+//! La session (serveur, utilisateur, jeton) est gardée dans
+//! `~/.local/state/gpui-player/jellyfin.json`, lisible seulement par l'utilisateur.
+
+pub mod images;
+pub mod models;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub use images::ImageCache;
+pub use models::*;
+
+const CLIENT_NAME: &str = "Lecteur GPUI";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Champs demandés pour les listes (affiches, avancement).
+const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
+/// Champs demandés pour une fiche détaillée.
+const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview,Genres,MediaSources,OfficialRating";
+
+/// Ce qui est mémorisé entre deux lancements.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Session {
+    pub server: String,
+    pub server_name: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub token: String,
+    pub device_id: String,
+}
+
+impl Session {
+    fn file() -> Option<std::path::PathBuf> {
+        Some(crate::paths::state_dir()?.join("jellyfin.json"))
+    }
+
+    /// Session enregistrée (même sans jeton : garde le serveur et l'identifiant d'appareil).
+    pub fn load() -> Session {
+        let mut s: Session = Self::file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        if s.device_id.is_empty() {
+            s.device_id = random_id();
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(f) = Self::file() else { return };
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        // le jeton donne accès au compte : fichier lisible par l'utilisateur seul
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&f);
+        if let Ok(mut file) = file {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+
+    pub fn logged_in(&self) -> bool {
+        !self.token.is_empty() && !self.server.is_empty()
+    }
+}
+
+/// Identifiant aléatoire (128 bits en hexadécimal).
+fn random_id() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Nom de la machine, affiché dans Jellyfin (appareils, sessions). Jamais vide :
+/// Jellyfin refuse les requêtes sans nom d'appareil (`/etc/hostname` peut être vide).
+fn device_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "Linux".into())
+}
+
+/// Adresse saisie → URL de base : ajoute `http://` si absent, retire le `/` final.
+pub fn normalize_server(input: &str) -> String {
+    let s = input.trim().trim_end_matches('/');
+    if s.contains("://") { s.to_string() } else { format!("http://{s}") }
+}
+
+struct Inner {
+    agent: ureq::Agent,
+    session: Session,
+}
+
+/// Client HTTP partageable entre threads (connexions réutilisées).
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+pub type Result<T> = std::result::Result<T, String>;
+
+impl Client {
+    pub fn new(session: Session) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+            .build()
+            .into();
+        Self(Arc::new(Inner { agent, session }))
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.0.session
+    }
+
+    /// Le même client, connecté avec ce résultat d'authentification.
+    pub fn with_auth(&self, auth: &AuthResult, server_name: &str) -> Self {
+        let mut s = self.0.session.clone();
+        s.user_id = auth.user.id.clone();
+        s.user_name = auth.user.name.clone();
+        s.token = auth.access_token.clone();
+        s.server_name = server_name.to_string();
+        Self::new(s)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.0.session.server)
+    }
+
+    /// En-tête d'identification Jellyfin (client, appareil, jeton).
+    fn auth_header(&self) -> String {
+        let s = &self.0.session;
+        let device = device_name();
+        let mut h = format!(
+            r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{}", Version="{CLIENT_VERSION}""#,
+            s.device_id
+        );
+        if !s.token.is_empty() {
+            h.push_str(&format!(r#", Token="{}""#, s.token));
+        }
+        h
+    }
+
+    /// Erreur HTTP → message, avec le début de la réponse du serveur.
+    fn check(resp: &mut ureq::http::Response<ureq::Body>, what: &str) -> Result<()> {
+        let code = resp.status().as_u16();
+        if (200..300).contains(&code) {
+            return Ok(());
+        }
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        let detail: String = body.chars().take(200).collect();
+        Err(match code {
+            401 => format!("{what} : non autorisé (session expirée ?)"),
+            _ if detail.trim().is_empty() => format!("{what} : erreur HTTP {code}"),
+            _ => format!("{what} : erreur HTTP {code} — {}", detail.trim()),
+        })
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let mut req = self.0.agent.get(self.url(path)).header("Authorization", self.auth_header());
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        let mut resp = req.call().map_err(|e| format!("{path} : {e}"))?;
+        Self::check(&mut resp, path)?;
+        resp.body_mut().read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
+    }
+
+    fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
+        let mut resp = self
+            .0
+            .agent
+            .post(self.url(path))
+            .header("Authorization", self.auth_header())
+            .send_json(body)
+            .map_err(|e| format!("{path} : {e}"))?;
+        Self::check(&mut resp, path)?;
+        resp.body_mut().read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
+    }
+
+    /// POST sans réponse attendue.
+    fn post(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
+        let req = self.0.agent.post(self.url(path)).header("Authorization", self.auth_header());
+        let mut resp = match body {
+            Some(b) => req.send_json(b),
+            None => req.send_empty(),
+        }
+        .map_err(|e| format!("{path} : {e}"))?;
+        Self::check(&mut resp, path)
+    }
+
+    /// Octets bruts (images).
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let mut resp =
+            self.0.agent.get(url).header("Authorization", self.auth_header()).call().map_err(|e| e.to_string())?;
+        Self::check(&mut resp, "image")?;
+        resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())
+    }
+
+    // ------------------------------------------------------------ connexion
+
+    pub fn public_info(&self) -> Result<PublicInfo> {
+        self.get_json("/System/Info/Public", &[])
+    }
+
+    pub fn quick_connect_enabled(&self) -> bool {
+        self.get_json::<bool>("/QuickConnect/Enabled", &[]).unwrap_or(false)
+    }
+
+    /// Démarre Quick Connect : le code est à valider dans Jellyfin
+    /// (Paramètres → Quick Connect) depuis un appareil déjà connecté.
+    pub fn quick_connect_start(&self) -> Result<QuickConnect> {
+        self.post_json("/QuickConnect/Initiate", &json!({}))
+    }
+
+    /// `true` quand le code a été validé.
+    pub fn quick_connect_check(&self, secret: &str) -> Result<bool> {
+        Ok(self.get_json::<QuickConnect>("/QuickConnect/Connect", &[("secret", secret)])?.authenticated)
+    }
+
+    pub fn quick_connect_finish(&self, secret: &str) -> Result<AuthResult> {
+        self.post_json("/Users/AuthenticateWithQuickConnect", &json!({ "Secret": secret }))
+    }
+
+    pub fn login_password(&self, user: &str, password: &str) -> Result<AuthResult> {
+        self.post_json("/Users/AuthenticateByName", &json!({ "Username": user, "Pw": password }))
+    }
+
+    /// Déconnexion côté serveur (le jeton n'est plus valable).
+    pub fn logout(&self) {
+        let _ = self.post("/Sessions/Logout", None);
+    }
+
+    // ------------------------------------------------------------ catalogue
+
+    fn user(&self) -> &str {
+        &self.0.session.user_id
+    }
+
+    /// Bibliothèques de l'utilisateur (Films, Séries…).
+    pub fn views(&self) -> Result<Vec<Item>> {
+        Ok(self.get_json::<ItemsResult>("/UserViews", &[("userId", self.user())])?.items)
+    }
+
+    /// En cours de visionnage (« Reprendre »).
+    pub fn resume(&self, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [("userId", self.user()), ("limit", &limit), ("fields", LIST_FIELDS), ("mediaTypes", "Video")];
+        Ok(self.get_json::<ItemsResult>("/UserItems/Resume", &q)?.items)
+    }
+
+    /// Prochains épisodes des séries en cours (« À suivre »).
+    pub fn next_up(&self, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [("userId", self.user()), ("limit", &limit), ("fields", LIST_FIELDS), ("enableResumable", "false")];
+        Ok(self.get_json::<ItemsResult>("/Shows/NextUp", &q)?.items)
+    }
+
+    /// Derniers ajouts d'une bibliothèque.
+    pub fn latest(&self, library_id: &str, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [("userId", self.user()), ("parentId", library_id), ("limit", &limit), ("fields", LIST_FIELDS)];
+        self.get_json("/Items/Latest", &q)
+    }
+
+    /// Contenu d'une bibliothèque : films ou séries, triés par nom.
+    pub fn library(&self, library: &Item, start: u32, limit: u32) -> Result<ItemsResult> {
+        let types = match library.collection_type.as_deref() {
+            Some("movies") => "Movie",
+            Some("tvshows") => "Series",
+            Some("boxsets") => "BoxSet",
+            _ => "Movie,Series,Video,Folder,BoxSet",
+        };
+        let (start, limit) = (start.to_string(), limit.to_string());
+        let q = [
+            ("userId", self.user()),
+            ("parentId", library.id.as_str()),
+            ("includeItemTypes", types),
+            ("recursive", "true"),
+            ("sortBy", "SortName"),
+            ("sortOrder", "Ascending"),
+            ("fields", LIST_FIELDS),
+            ("startIndex", &start),
+            ("limit", &limit),
+            ("enableTotalRecordCount", "true"),
+        ];
+        self.get_json("/Items", &q)
+    }
+
+    /// Fiche complète d'un élément (avec les fichiers et pistes).
+    pub fn item(&self, id: &str) -> Result<Item> {
+        self.get_json(&format!("/Items/{id}"), &[("userId", self.user()), ("fields", DETAIL_FIELDS)])
+    }
+
+    pub fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
+        let q = [("userId", self.user()), ("fields", LIST_FIELDS)];
+        Ok(self.get_json::<ItemsResult>(&format!("/Shows/{series_id}/Seasons"), &q)?.items)
+    }
+
+    pub fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Item>> {
+        let q = [("userId", self.user()), ("seasonId", season_id), ("fields", LIST_FIELDS)];
+        Ok(self.get_json::<ItemsResult>(&format!("/Shows/{series_id}/Episodes"), &q)?.items)
+    }
+
+    /// Recherche de films, séries et épisodes.
+    pub fn search(&self, term: &str, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [
+            ("userId", self.user()),
+            ("searchTerm", term),
+            ("includeItemTypes", "Movie,Series,Episode"),
+            ("recursive", "true"),
+            ("limit", &limit),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
+    }
+
+    pub fn set_played(&self, item_id: &str, played: bool) -> Result<()> {
+        let path = format!("/UserPlayedItems/{item_id}?userId={}", self.user());
+        if played {
+            self.post(&path, None)
+        } else {
+            let mut resp = self
+                .0
+                .agent
+                .delete(self.url(&path))
+                .header("Authorization", self.auth_header())
+                .call()
+                .map_err(|e| e.to_string())?;
+            Self::check(&mut resp, "non vu")
+        }
+    }
+
+    // ------------------------------------------------------------ images
+
+    /// URL d'une image (`kind` : « Primary », « Backdrop », « Thumb »…), au format JPEG,
+    /// réduite à `max_width` pixels de large.
+    pub fn image_url(&self, item_id: &str, kind: &str, tag: Option<&str>, max_width: u32) -> String {
+        let mut u = self.url(&format!("/Items/{item_id}/Images/{kind}?maxWidth={max_width}&quality=90&format=Jpg"));
+        if let Some(t) = tag {
+            u.push_str(&format!("&tag={t}"));
+        }
+        u
+    }
+
+    // ------------------------------------------------------------ lecture
+
+    /// URL du flux direct (fichier d'origine, sans transcodage) : lue par mpv.
+    /// Le jeton est dans l'URL : mpv ne transmet pas nos en-têtes.
+    pub fn stream_url(&self, item_id: &str, media_source_id: &str, play_session_id: &str) -> String {
+        let s = &self.0.session;
+        self.url(&format!(
+            "/Videos/{item_id}/stream?static=true&mediaSourceId={media_source_id}&playSessionId={play_session_id}\
+             &deviceId={}&api_key={}",
+            s.device_id, s.token
+        ))
+    }
+
+    /// URL complète d'un sous-titre externe (`delivery_url` de la piste).
+    pub fn absolute_url(&self, delivery_url: &str) -> String {
+        let sep = if delivery_url.contains('?') { '&' } else { '?' };
+        format!("{}{sep}api_key={}", self.url(delivery_url), self.0.session.token)
+    }
+
+    pub fn report_start(&self, r: &PlaybackReport) -> Result<()> {
+        self.post("/Sessions/Playing", Some(&serde_json::to_value(r).unwrap()))
+    }
+    pub fn report_progress(&self, r: &PlaybackReport) -> Result<()> {
+        self.post("/Sessions/Playing/Progress", Some(&serde_json::to_value(r).unwrap()))
+    }
+    pub fn report_stopped(&self, r: &PlaybackReport) -> Result<()> {
+        self.post("/Sessions/Playing/Stopped", Some(&serde_json::to_value(r).unwrap()))
+    }
+
+    pub fn new_play_session_id() -> String {
+        random_id()
+    }
+}
