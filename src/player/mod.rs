@@ -137,13 +137,6 @@ pub struct Player {
     browser: Entity<crate::browse::Browser>,
     /// Lecture Jellyfin en cours (suivi envoyé au serveur).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
-    /// Changement de qualité ou de piste en préparation dans un second lecteur caché.
-    switch: Option<jellyfin::Switch>,
-    /// Lecteur actif partagé avec MPRIS (remplacé lors d'un changement sans coupure).
-    mpv_slot: Option<crate::mpv::MpvSlot>,
-    /// Pour créer un second lecteur : canal de notifications et fenêtre Wayland.
-    notify_tx: futures::channel::mpsc::UnboundedSender<Change>,
-    wayland: Option<crate::mpv::WaylandWindow>,
     /// Qualité choisie (transcodage par le serveur), `None` : originale.
     jellyfin_quality: Option<crate::jellyfin::Quality>,
     /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
@@ -160,7 +153,6 @@ impl Player {
 
         // mpv signale les nouvelles images et les changements d'état depuis ses threads.
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
-        let notify_tx = tx.clone();
         let wayland = wayland_window(window);
         let (mpv, error) = match Mpv::new(
             move |c| {
@@ -172,8 +164,7 @@ impl Player {
             Err(e) => (None, Some(format!("Impossible de démarrer mpv : {e}").into())),
         };
 
-        let mpv_slot: Option<crate::mpv::MpvSlot> = mpv.clone().map(|m| Arc::new(std::sync::RwLock::new(m)));
-        let desktop = mpv_slot.clone().map(desktop::Desktop::start);
+        let desktop = mpv.clone().map(desktop::Desktop::start);
         let frames = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
                 // on regroupe les notifications en attente
@@ -278,10 +269,6 @@ impl Player {
             desktop,
             browser,
             jellyfin: None,
-            switch: None,
-            mpv_slot,
-            notify_tx,
-            wayland,
             jellyfin_quality: jellyfin::load_quality(),
             tracks_gen: 0,
             file_gen: 0,

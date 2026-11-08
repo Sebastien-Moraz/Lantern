@@ -154,13 +154,16 @@ pub(super) fn render_loop(
         if let Backend::Direct { gl, surface } = &mut backend {
             surface.dispatch();
             let moved = surface.apply(*shared.placement.lock().unwrap());
-            // lecteur caché (en préparation) : rien n'est présenté
-            if shared.hidden.load(Ordering::Relaxed) {
+            if !surface.placed() || !(new_frame || moved) {
                 continue;
             }
-            let redraw = shared.force_redraw.swap(false, Ordering::Relaxed);
-            if !surface.placed() || !(new_frame || moved || redraw) {
-                continue;
+            // rechargement en cours : pas d'écran noir, la dernière image reste affichée
+            if shared.freeze.load(Ordering::Relaxed) {
+                let mut dw = 0i64;
+                unsafe { mpv_get_property(handle.0, w_name.as_ptr(), MPV_FORMAT_INT64, &mut dw as *mut _ as _) };
+                if dw <= 0 {
+                    continue;
+                }
             }
             let (w, h) = surface.buffer_size;
             let t0 = std::time::Instant::now();

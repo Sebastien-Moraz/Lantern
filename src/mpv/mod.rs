@@ -84,10 +84,9 @@ struct Shared {
     placement: Mutex<Placement>,
     /// Mode direct actif (sous-surface Wayland) : pas d'image à donner à GPUI.
     direct: AtomicBool,
-    /// Lecteur caché (préparé en arrière-plan) : rien n'est présenté à l'écran.
-    hidden: AtomicBool,
-    /// Redessiner la frame courante au prochain passage (lecteur rendu visible).
-    force_redraw: AtomicBool,
+    /// Garder la dernière image à l'écran tant qu'aucune vidéo n'est chargée
+    /// (rechargement du flux, p.ex. changement de qualité) plutôt qu'un écran noir.
+    freeze: AtomicBool,
     wake: Condvar,
     latest_frame: Mutex<Option<VideoFrame>>,
     stats: Mutex<RenderStats>,
@@ -100,10 +99,6 @@ struct Shared {
     /// Prévient l'interface (depuis les threads de rendu / d'événements).
     notify: Box<dyn Fn(Change) + Send + Sync>,
 }
-
-/// Référence partagée vers le lecteur actif, qui peut être remplacé (changement de
-/// qualité sans coupure : un second lecteur prend le relais).
-pub type MpvSlot = Arc<std::sync::RwLock<Arc<Mpv>>>;
 
 pub struct Mpv {
     handle: Handle,
@@ -198,8 +193,7 @@ impl Mpv {
             target: AtomicU64::new((1280 << 32) | 720),
             placement: Mutex::new(Placement::default()),
             direct: AtomicBool::new(false),
-            hidden: AtomicBool::new(false),
-            force_redraw: AtomicBool::new(false),
+            freeze: AtomicBool::new(false),
             wake: Condvar::new(),
             latest_frame: Mutex::new(None),
             stats: Mutex::new(RenderStats::default()),
@@ -345,19 +339,10 @@ impl Mpv {
     pub fn is_direct(&self) -> bool {
         self.shared.direct.load(Ordering::Relaxed)
     }
-    /// Cache le lecteur (il continue de charger, mais n'affiche rien), ou le montre :
-    /// sert à préparer un flux pendant qu'un autre lecteur joue encore.
-    pub fn set_hidden(&self, hidden: bool) {
-        self.shared.hidden.store(hidden, Ordering::Relaxed);
-        if !hidden {
-            self.shared.state.lock().unwrap().dirty = true;
-            self.shared.wake.notify_one();
-            self.shared.force_redraw.store(true, Ordering::Relaxed);
-        }
-    }
-    /// Dernière position transmise par l'interface (zone vidéo).
-    pub fn video_rect(&self) -> Placement {
-        *self.shared.placement.lock().unwrap()
+    /// Pendant un rechargement du flux : garder la dernière image affichée (mode direct)
+    /// jusqu'à la première image du nouveau flux.
+    pub fn set_freeze(&self, freeze: bool) {
+        self.shared.freeze.store(freeze, Ordering::Relaxed);
     }
     pub fn toggle_pause(&self) {
         let paused = self.get_flag("pause").unwrap_or(false);

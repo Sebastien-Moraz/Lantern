@@ -104,17 +104,6 @@ impl Player {
             }
             Menu::Quality => {
                 let mut v = vec![header("Qualité de lecture", cx).into_any_element()];
-                if self.switch_pending() {
-                    v.push(
-                        div()
-                            .px_4()
-                            .py_1()
-                            .text_xs()
-                            .text_color(white().opacity(0.6))
-                            .child("Changement en préparation (la lecture continue)…")
-                            .into_any_element(),
-                    );
-                }
                 if let Some(j) = &self.jellyfin {
                     let note = |t: String| div().text_xs().text_color(white().opacity(0.5)).child(t);
                     let orig = format!("Originale · {}", j.source.resolution_label().unwrap_or_default());

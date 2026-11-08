@@ -2,9 +2,12 @@
 //! serveur à la qualité choisie, pistes audio et sous-titres (noms et langues de Jellyfin),
 //! reprise, et suivi de lecture envoyé au serveur (début, progression, arrêt).
 //!
-//! Changement de qualité ou de piste audio transcodée **sans coupure** : un second
-//! lecteur, caché, ouvre le nouveau flux `LEAD` secondes plus loin pendant que le premier
-//! continue de jouer ; quand la lecture atteint ce point, on bascule de l'un à l'autre.
+//! Changement de qualité (ou de piste audio d'un flux transcodé) : le flux HLS standard
+//! de Jellyfin est rouvert **tout de suite, à la position actuelle**. C'est la seule
+//! méthode mesurée comme exacte à l'image près : une liste de segments raccourcie s'ouvre
+//! plus vite mais se décale de plusieurs secondes (le serveur repart du point clé suivant
+//! sans corriger ses horodatages). Le délai restant (≈ 2 à 5 s) est le temps du serveur
+//! pour démarrer le transcodage ; la dernière image reste affichée pendant ce temps.
 
 use std::collections::HashMap;
 
@@ -14,10 +17,8 @@ use crate::mpv::Track;
 
 /// Intervalle d'envoi de la progression au serveur.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
-/// Avance prise pour préparer le nouveau flux pendant que l'ancien joue encore.
-const LEAD: f64 = 10.;
-/// Abandon d'un changement qui ne se prépare pas.
-const SWITCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// Segments HLS de 2 s (3 s par défaut) : le serveur livre le premier plus vite.
+const SEGMENT_LENGTH: &str = "&SegmentLength=2";
 
 /// Sous-titre voulu : laisser mpv choisir (langues préférées), désactivé, ou une piste.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -60,24 +61,14 @@ pub(super) struct JellyfinPlayback {
     /// Sous-titres ajoutés à mpv : index Jellyfin → URL.
     sub_urls: HashMap<i32, String>,
     post_load: PostLoad,
+    /// Rechargement en cours : la dernière image reste affichée jusqu'à la nouvelle.
+    frozen: bool,
+    /// Numéro du dernier rechargement demandé (une réponse plus ancienne est ignorée).
+    reload_seq: u64,
     pub(super) report: PlaybackReport,
     last_report: Instant,
     /// Dernière position connue (la position de mpv retombe à 0 à l'arrêt).
     pub(super) last_pos: f64,
-}
-
-/// Changement en préparation dans un second lecteur caché.
-pub(super) struct Switch {
-    mpv: Arc<Mpv>,
-    stream: Stream,
-    /// Sous-titres du nouveau flux : index Jellyfin → URL.
-    sub_urls: HashMap<i32, String>,
-    post_load: PostLoad,
-    /// Position où le nouveau flux commence (et où l'on bascule).
-    target: f64,
-    started: Instant,
-    /// Libellé annoncé à la bascule.
-    label: String,
 }
 
 /// Valeur d'option mpv protégée (`%longueur%texte`) : virgules et `=` autorisés.
@@ -167,7 +158,7 @@ fn prepare(
             .filter(|s| s.kind == "Subtitle" && s.delivery_method.as_deref() == Some("External"))
             .filter_map(|s| Some((s.index, client.absolute_url(s.delivery_url.as_deref()?))))
             .collect();
-        let url = client.absolute_url(t.transcoding_url.as_deref().unwrap_or_default());
+        let url = client.absolute_url(t.transcoding_url.as_deref().unwrap_or_default()) + SEGMENT_LENGTH;
         let audio = audio.or_else(|| streams(source, "Audio").first().map(|s| s.index));
         return Ok(Stream { url, subtitles, play_session_id: session, transcoded: Some(q), audio });
     }
@@ -295,7 +286,6 @@ impl Player {
     /// est relue d'abord (fichier, pistes), puis le flux est préparé (transcodage éventuel).
     pub(super) fn play_jellyfin(&mut self, item: Item, start: f64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
-        self.cancel_switch();
         self.osd(format!("Chargement de « {} »…", item.name), cx);
         let quality = self.jellyfin_quality;
         let c = client.clone();
@@ -350,6 +340,8 @@ impl Player {
             transcoded_audio: stream.audio,
             sub_urls: stream.subtitles.iter().cloned().collect(),
             post_load: PostLoad { loaded_gen, done: false, audio: None, sub: SubChoice::Auto },
+            frozen: false,
+            reload_seq: 0,
             report,
             last_report: Instant::now(),
             last_pos: start,
@@ -430,7 +422,9 @@ impl Player {
             (TrackKind::Audio, Some(i)) if j.transcoded.is_some() => {
                 if j.transcoded_audio != Some(i) {
                     let q = j.transcoded;
-                    self.begin_switch(q, Some(i), window, cx);
+                    let label =
+                        self.jellyfin_tracks(TrackKind::Audio).into_iter().find(|t| t.index == i).map(|t| t.label);
+                    self.reload_jellyfin(q, Some(i), label.unwrap_or_default(), window, cx);
                 }
             }
             (TrackKind::Audio, Some(i)) => {
@@ -479,175 +473,99 @@ impl Player {
 
     // ------------------------------------------------------------ qualité
 
-    /// Change la qualité : préparée dans un second lecteur, sans couper la lecture.
+    /// Change la qualité : le flux est rouvert à la position actuelle.
     pub(super) fn set_jellyfin_quality(&mut self, q: Option<Quality>, window: &mut Window, cx: &mut Context<Self>) {
         self.jellyfin_quality = q;
         save_quality(q);
         self.menu = Menu::Closed;
         let Some(j) = &self.jellyfin else { return };
         let want = q.filter(|q| needs_transcode(*q, &j.source));
-        if want == j.transcoded && self.switch.is_none() {
+        if want == j.transcoded {
             return; // déjà à cette qualité
         }
+        let label = match want {
+            Some(q) => q.label(),
+            None => format!("Originale · {}", j.source.resolution_label().unwrap_or_default()),
+        };
         let audio = j.current_audio(&self.tracks);
-        self.begin_switch(q, audio, window, cx);
+        self.reload_jellyfin(want, audio, label, window, cx);
     }
 
-    /// Prépare le nouveau flux (qualité `q`, piste audio `audio`) dans un lecteur caché,
-    /// `LEAD` secondes plus loin ; la bascule se fait dans `switch_tick`.
-    fn begin_switch(&mut self, q: Option<Quality>, audio: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_switch();
-        let Some(j) = &self.jellyfin else { return };
-        let Some(current) = self.mpv.clone() else { return };
-        let (client, item) = (j.client.clone(), j.item.clone());
+    /// Rouvre l'élément en cours (qualité `q`, piste audio `audio`) à la position actuelle,
+    /// en gardant pause, sous-titres et piste audio. La dernière image reste affichée.
+    fn reload_jellyfin(
+        &mut self,
+        q: Option<Quality>,
+        audio: Option<i32>,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(j), Some(m)) = (&mut self.jellyfin, self.mpv.clone()) else { return };
         let sub = match j.current_sub(&self.tracks) {
             Some(i) => SubChoice::Track(i),
             None if self.tracks.iter().any(|t| t.kind == TrackKind::Sub) => SubChoice::Off,
             None => SubChoice::Auto,
         };
-        let pos = self.st.pos.max(0.);
-        let end = if self.st.duration > 0. { self.st.duration - 2. } else { f64::MAX };
-        // en pause : bascule dès que prêt, au même endroit
-        let target = if self.st.paused { pos } else { (pos + LEAD).min(end).max(pos) };
-        let label = match q.filter(|q| needs_transcode(*q, &j.source)) {
-            Some(q) => q.label(),
-            None => format!("Originale · {}", j.source.resolution_label().unwrap_or_default()),
-        };
-        self.osd(format!("Préparation : {label}…"), cx);
-        let shaders = self.active_shaders.clone();
-        let (volume, muted, speed) = (self.st.volume, self.st.muted, self.st.speed);
-        let (tx, wayland, rect) = (self.notify_tx.clone(), self.wayland, current.video_rect());
+        let pos = if self.st.pos > 0. { self.st.pos } else { j.last_pos };
+        let paused = self.st.paused;
+        j.reload_seq += 1;
+        let seq = j.reload_seq;
+        let (client, item) = (j.client.clone(), j.item.clone());
+        m.set_freeze(true);
+        j.frozen = true;
+        self.osd(format!("Passage en {label}…"), cx);
         cx.spawn_in(window, async move |this, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move {
-                    let stream = prepare(&client, &item, q, target, audio)?;
-                    let m = Mpv::new(
-                        move |c| {
-                            let _ = tx.unbounded_send(c);
-                        },
-                        wayland,
-                    )?;
-                    m.set_hidden(true);
-                    m.set_video_rect(rect);
-                    if m.supports_shaders() {
-                        m.set_shaders(&shaders);
-                    }
-                    m.set_f64("volume", volume);
-                    m.set_flag("mute", muted);
-                    m.set_f64("speed", speed);
-                    let loaded_gen = m.state().file_gen;
-                    load_into(&m, &item, &stream, target, true)?;
-                    Ok::<_, String>((Arc::new(m), stream, loaded_gen))
-                })
-                .await;
-            let _ = this.update_in(cx, |this, _, cx| match r {
-                Ok((m, stream, loaded_gen)) => {
-                    this.switch = Some(Switch {
-                        mpv: m,
-                        sub_urls: stream.subtitles.iter().cloned().collect(),
-                        post_load: PostLoad { loaded_gen, done: false, audio: stream.audio, sub },
-                        stream,
-                        target,
-                        started: Instant::now(),
-                        label,
-                    });
+            let c = client.clone();
+            let it = item.clone();
+            let r = cx.background_executor().spawn(async move { prepare(&c, &it, q, pos, audio) }).await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let (Some(j), Some(m)) = (&mut this.jellyfin, this.mpv.clone()) else { return };
+                if j.reload_seq != seq {
+                    return; // un autre changement a été demandé entre-temps
                 }
-                Err(e) => this.osd(format!("Changement impossible : {e}"), cx),
+                let stream = match r {
+                    Ok(s) => s,
+                    Err(e) => {
+                        m.set_freeze(false);
+                        j.frozen = false;
+                        this.osd(format!("Changement impossible : {e}"), cx);
+                        return;
+                    }
+                };
+                // fin de l'ancienne session côté serveur
+                let mut old = j.report.clone();
+                old.position_ticks = (pos * TICKS_PER_SEC) as i64;
+                let (oc, was_transcoded) = (j.client.clone(), j.transcoded.is_some());
+                std::thread::spawn(move || {
+                    let _ = oc.report_stopped(&old);
+                    if was_transcoded {
+                        oc.stop_transcoding(&old.play_session_id);
+                    }
+                });
+                let loaded_gen = m.state().file_gen;
+                if let Err(e) = load_into(&m, &item, &stream, pos, paused) {
+                    m.set_freeze(false);
+                    j.frozen = false;
+                    this.osd(format!("mpv : {e}"), cx);
+                    return;
+                }
+                j.transcoded = stream.transcoded;
+                j.transcoded_audio = stream.audio;
+                j.sub_urls = stream.subtitles.iter().cloned().collect();
+                j.post_load = PostLoad { loaded_gen, done: false, audio: stream.audio.or(audio), sub };
+                j.report.play_session_id = stream.play_session_id.clone();
+                j.report.play_method = if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into();
+                j.report.audio_stream_index = stream.audio;
+                j.report.position_ticks = (pos * TICKS_PER_SEC) as i64;
+                j.last_pos = pos;
+                j.last_report = Instant::now();
+                let (c, r) = (j.client.clone(), j.report.clone());
+                this.send_start(&c, &r, cx);
+                this.osd(label, cx);
             });
         })
         .detach();
-    }
-
-    /// Abandonne un changement en préparation (le lecteur caché est détruit en fond).
-    fn cancel_switch(&mut self) {
-        let Some(sw) = self.switch.take() else { return };
-        let client = self.jellyfin.as_ref().map(|j| j.client.clone());
-        std::thread::spawn(move || {
-            if let (Some(c), Some(_)) = (client, sw.stream.transcoded) {
-                c.stop_transcoding(&sw.stream.play_session_id);
-            }
-            drop(sw);
-        });
-    }
-
-    /// Surveille le changement en préparation : bascule quand le nouveau flux est prêt et
-    /// que la lecture atteint le point de départ préparé.
-    pub(super) fn switch_tick(&mut self, cx: &mut Context<Self>) {
-        let (Some(sw), Some(j)) = (&mut self.switch, &self.jellyfin) else { return };
-        let b = sw.mpv.state();
-        let map = TrackMap {
-            source: &j.source,
-            transcoded: sw.stream.transcoded,
-            transcoded_audio: sw.stream.audio,
-            sub_urls: &sw.sub_urls,
-        };
-        let loaded = Self::apply_post_load(&sw.mpv, &map, &mut sw.post_load);
-        let ready = loaded && b.video_ready && !b.seeking && !b.idle;
-        let pos = self.st.pos;
-        let (target, started) = (sw.target, sw.started);
-        if b.idle && b.file_gen > sw.post_load.loaded_gen || started.elapsed() > SWITCH_TIMEOUT {
-            self.cancel_switch();
-            self.osd("Le nouveau flux n'a pas pu être préparé", cx);
-            return;
-        }
-        // l'utilisateur a sauté ailleurs : la préparation ne sert plus
-        if pos < target - LEAD - 3. || pos > target + 30. {
-            self.cancel_switch();
-            self.osd("Changement annulé (saut dans la vidéo)", cx);
-            return;
-        }
-        if ready && (self.st.paused || pos >= target - 0.1) {
-            self.complete_switch(cx);
-        }
-    }
-
-    /// Bascule sur le lecteur préparé : il devient visible et joue, l'ancien est détruit.
-    fn complete_switch(&mut self, cx: &mut Context<Self>) {
-        let Some(sw) = self.switch.take() else { return };
-        let Some(old) = self.mpv.replace(sw.mpv.clone()) else { return };
-        let b = &sw.mpv;
-        b.set_f64("volume", self.st.volume);
-        b.set_flag("mute", self.st.muted);
-        b.set_hidden(false);
-        b.set_flag("pause", self.st.paused);
-        old.set_flag("pause", true);
-        if let Some(slot) = &self.mpv_slot {
-            *slot.write().unwrap() = sw.mpv.clone();
-        }
-        // anciens réglages relus depuis le nouveau lecteur
-        self.tracks = b.tracks();
-        self.tracks_gen = u64::MAX;
-        self.file_gen = u64::MAX;
-
-        let pos = self.st.pos.max(sw.target);
-        if let Some(j) = &mut self.jellyfin {
-            // fin de l'ancienne session côté serveur, début de la nouvelle
-            let mut old_report = j.report.clone();
-            old_report.position_ticks = (pos * TICKS_PER_SEC) as i64;
-            let (c, was_transcoded) = (j.client.clone(), j.transcoded.is_some());
-            std::thread::spawn(move || {
-                let _ = c.report_stopped(&old_report);
-                if was_transcoded {
-                    c.stop_transcoding(&old_report.play_session_id);
-                }
-                drop(old); // destruction de l'ancien lecteur, hors de l'interface
-            });
-            j.transcoded = sw.stream.transcoded;
-            j.transcoded_audio = sw.stream.audio;
-            j.sub_urls = sw.sub_urls;
-            j.post_load = PostLoad { loaded_gen: 0, done: true, audio: None, sub: SubChoice::Auto };
-            j.report.play_session_id = sw.stream.play_session_id.clone();
-            j.report.play_method = if sw.stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into();
-            j.report.audio_stream_index = sw.stream.audio;
-            j.report.position_ticks = (pos * TICKS_PER_SEC) as i64;
-            j.last_pos = pos;
-            j.last_report = Instant::now();
-            let (c, r) = (j.client.clone(), j.report.clone());
-            self.send_start(&c, &r, cx);
-        }
-        self.osd(sw.label, cx);
-        cx.notify();
     }
 
     // ------------------------------------------------------------ suivi
@@ -667,7 +585,15 @@ impl Player {
             }
             j.post_load = post;
         }
-        self.switch_tick(cx);
+        // nouvelle image arrivée : fin du gel de l'image
+        if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
+            && j.frozen
+            && j.post_load.done
+            && self.st.video_ready
+        {
+            m.set_freeze(false);
+            j.frozen = false;
+        }
 
         let (paused, muted, volume, pos, idle) =
             (self.st.paused, self.st.muted, self.st.volume, self.st.pos, self.st.idle);
@@ -695,7 +621,9 @@ impl Player {
     /// Fin de lecture : position finale envoyée au serveur (il marque « vu » au-delà
     /// de 90 %), transcodage arrêté, puis l'accueil du catalogue est rafraîchi.
     pub(super) fn stop_jellyfin(&mut self, cx: &mut Context<Self>) {
-        self.cancel_switch();
+        if let Some(m) = &self.mpv {
+            m.set_freeze(false);
+        }
         let Some(mut j) = self.jellyfin.take() else { return };
         j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
         let transcoded = j.transcoded.is_some();
@@ -720,11 +648,6 @@ impl Player {
 
     /// À la fermeture de l'appli : envoi bloquant (le processus va s'arrêter).
     pub(super) fn stop_jellyfin_blocking(&mut self) {
-        if let Some(sw) = self.switch.take()
-            && let (Some(j), Some(_)) = (&self.jellyfin, sw.stream.transcoded)
-        {
-            j.client.stop_transcoding(&sw.stream.play_session_id);
-        }
         if let Some(mut j) = self.jellyfin.take() {
             j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
             if j.client.report_stopped(&j.report).is_ok() {
@@ -745,10 +668,5 @@ impl Player {
             },
             None => "—".into(),
         }
-    }
-
-    /// Changement en préparation (pour le menu).
-    pub(super) fn switch_pending(&self) -> bool {
-        self.switch.is_some()
     }
 }
