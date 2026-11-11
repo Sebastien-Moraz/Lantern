@@ -504,8 +504,10 @@ impl Client {
         format!("{}{sep}api_key={}", self.url(path), self.0.session.token)
     }
 
-    /// Demande au serveur un flux transcodé (HLS, H.264) limité à `quality`, à partir de
-    /// `start` secondes. Les sous-titres texte sont livrés en fichiers séparés.
+    /// Demande au serveur un flux transcodé (HLS, H.264, SDR) limité à `quality`, à partir
+    /// de `start` secondes. Les sous-titres texte sont livrés en fichiers séparés. Un film HDR
+    /// est converti en SDR par le serveur (« tone mapping », à activer dans Jellyfin) ; la
+    /// qualité originale, elle, garde le HDR (converti par mpv à l'affichage).
     pub fn transcode_info(
         &self,
         item_id: &str,
@@ -542,7 +544,9 @@ impl Client {
                     "Type": "Video", "Codec": "h264",
                     "Conditions": [
                         { "Condition": "LessThanEqual", "Property": "Height", "Value": height, "IsRequired": false },
-                        { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false }
+                        { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false },
+                        // flux transcodé toujours en SDR : le serveur convertit le HDR (tone mapping)
+                        { "Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": false }
                     ]
                 }],
                 "SubtitleProfiles": subtitle_profiles,
