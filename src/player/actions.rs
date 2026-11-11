@@ -168,6 +168,9 @@ impl Player {
     }
 
     pub(super) fn shaders_label(&self) -> String {
+        if !self.active_shaders.is_empty() && !self.mpv.as_ref().is_some_and(|m| m.supports_shaders()) {
+            return "désactivés (rendu logiciel)".into();
+        }
         match (self.active_shaders.len(), shaders::preset_name(&self.active_shaders)) {
             (0, _) => "aucun".into(),
             (_, Some(name)) => name.into(),

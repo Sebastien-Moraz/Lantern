@@ -166,6 +166,7 @@ impl Render for Player {
             .flex_col()
             .bg(video_bg)
             .when(!fullscreen, |d| d.child(self.titlebar(window, cx)))
+            .children(self.degraded_banner(cx))
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element();
 

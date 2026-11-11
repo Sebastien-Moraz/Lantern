@@ -164,7 +164,8 @@ impl Mpv {
             // sinon le cache arrière récupère la place libre du cache avant et ignore sa limite
             ("demuxer-donate-buffer", "no"),
             // Mise à l'échelle de qualité en rendu GPU (équivalent de profile=gpu-hq)
-            ("profile", "high-quality"),
+            // rendu logiciel (pilote GPU indisponible) : réglages légers
+            ("profile", if crate::system::degraded().is_some() { "fast" } else { "high-quality" }),
             // tramage adapté à la profondeur de la sortie (8 bits : évite les bandes)
             ("dither-depth", "auto"),
             ("terminal", "no"),
@@ -402,7 +403,7 @@ impl Mpv {
     }
     /// Les shaders GLSL ne fonctionnent qu'avec le rendu GPU.
     pub fn supports_shaders(&self) -> bool {
-        self.backend().starts_with("GPU")
+        self.backend().starts_with("GPU") && crate::system::degraded().is_none()
     }
     /// Remplace la chaîne de shaders GLSL (chemins, `~~/` = dossier de config mpv).
     pub fn set_shaders(&self, paths: &[String]) {

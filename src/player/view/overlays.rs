@@ -108,3 +108,29 @@ impl Player {
         )
     }
 }
+
+impl Player {
+    /// Bandeau sous la barre de titre quand le GPU est indisponible (rendu logiciel).
+    pub(super) fn degraded_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let msg = crate::system::degraded()?;
+        if self.banner_closed {
+            return None;
+        }
+        Some(
+            div()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(rgb(0x5c3a00))
+                .text_sm()
+                .child(div().flex_1().child(msg))
+                .child(icon_button("close-banner", Icon::Close, 16.).on_click(cx.listener(|this, _, _, cx| {
+                    this.banner_closed = true;
+                    cx.notify();
+                }))),
+        )
+    }
+}

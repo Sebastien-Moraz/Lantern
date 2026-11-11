@@ -142,6 +142,8 @@ pub struct Player {
     /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
     tracks_gen: u64,
     file_gen: u64,
+    /// Bandeau « rendu logiciel » fermé par l'utilisateur.
+    banner_closed: bool,
     ticks: u32,
     _tasks: Vec<gpui::Task<()>>,
 }
@@ -268,6 +270,7 @@ impl Player {
             jellyfin_quality: jellyfin::load_quality(),
             tracks_gen: 0,
             file_gen: 0,
+            banner_closed: false,
             ticks: 0,
             _tasks: vec![frames, ticker],
         };

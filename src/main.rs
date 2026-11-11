@@ -14,6 +14,7 @@ mod mpv;
 mod paths;
 mod player;
 mod shaders;
+mod system;
 mod ui;
 
 use gpui::{
@@ -23,21 +24,6 @@ use gpui::{
 
 use icons::Assets;
 use player::*;
-
-/// Le chargeur Vulkan charge tous les pilotes installés, dont plusieurs tirent
-/// libLLVM (~25 Mo). Avec une carte NVIDIA, on ne garde que son pilote.
-fn select_vulkan_driver() {
-    let var = "VK_LOADER_DRIVERS_SELECT";
-    if std::env::var_os(var).is_none() && std::path::Path::new("/proc/driver/nvidia/version").exists() {
-        // SAFETY : appelé au tout début de main, avant la création de tout thread.
-        unsafe { std::env::set_var(var, "*nvidia*") };
-        // Idem pour EGL : sinon libglvnd charge aussi Mesa, qui tire libLLVM (~27 Mo).
-        let egl = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
-        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() && std::path::Path::new(egl).exists() {
-            unsafe { std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", egl) };
-        }
-    }
-}
 
 /// Mode ligne de commande pour Jellyfin (diagnostic) :
 /// `--jellyfin-login <serveur>` (Quick Connect) et `--jellyfin-test`.
@@ -129,8 +115,8 @@ fn main() {
         std::process::exit(code);
     }
     env_logger::init(); // messages internes de GPUI/mpv : RUST_LOG=warn cargo run
-    select_vulkan_driver();
-    // après select_vulkan_driver (qui modifie l'environnement) : crée un thread
+    system::select_graphics_driver();
+    // après select_graphics_driver (qui modifie l'environnement) : crée un thread
     jellyfin::pending::install_handlers();
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         cx.bind_keys([
