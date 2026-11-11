@@ -24,18 +24,7 @@ fn library_icon(lib: &Item) -> Icon {
     }
 }
 
-/// Nombre avec espace fine des milliers (« 1 248 »).
-pub(super) fn thousands(n: u32) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('\u{202F}');
-        }
-        out.push(ch);
-    }
-    out
-}
+pub(super) use crate::ui::format::thousands;
 
 /// Entrée de navigation (40 px) : icône, libellé, compteur facultatif.
 fn nav_item(

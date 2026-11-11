@@ -16,3 +16,16 @@ pub fn fmt_speed(s: f64) -> String {
 pub fn fmt_rate(bits_per_s: f64) -> String {
     if bits_per_s >= 1e6 { format!("{:.1} Mb/s", bits_per_s / 1e6) } else { format!("{:.0} kb/s", bits_per_s / 1e3) }
 }
+
+/// Nombre avec espace fine des milliers (« 1 248 »).
+pub fn thousands(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{202F}');
+        }
+        out.push(ch);
+    }
+    out
+}

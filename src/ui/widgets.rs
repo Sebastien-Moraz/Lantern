@@ -219,28 +219,7 @@ pub fn mini_spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
     )
 }
 
-// ------------------------------------------------------------ anciens composants
-// (gardés le temps de la refonte des écrans)
-
-/// Bouton rond avec une icône.
-pub fn round_icon_button(id: impl Into<gpui::ElementId>, i: Icon, sz: f32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(sz + 16.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .hover(|s| s.bg(white().opacity(0.12)))
-        .active(|s| s.bg(white().opacity(0.2)))
-        .child(icon(i, sz))
-}
-
-pub fn skip_button(id: &'static str, i: Icon) -> Stateful<Div> {
-    round_icon_button(id, i, 24.)
-}
+// ------------------------------------------------------------ fenêtre
 
 /// Bouton de la barre de titre (44 × 38). On stoppe la propagation du clic souris
 /// pour que la barre de titre ne lance pas un déplacement de fenêtre.

@@ -10,26 +10,42 @@ impl Player {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
+                .gap(px(10.))
+                .min_h(px(44.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
                 .cursor_pointer()
-                .hover(|s| s.bg(white().opacity(0.1)))
+                .hover(|s| s.bg(white().opacity(0.08)))
+        };
+        let value = |t: String| {
+            div().ml_auto().max_w(px(150.)).truncate().text_size(px(13.)).text_color(theme::c(theme::T2)).child(t)
         };
         let header = |title: &'static str, cx: &mut Context<Self>| {
-            item("menu-back".into())
+            div()
+                .id("menu-back")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(2.))
+                .pt(px(2.))
+                .pb_2()
+                .mb(px(6.))
                 .border_b_1()
-                .border_color(white().opacity(0.12))
-                .mb_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.menu = Menu::Main;
-                    cx.notify();
-                }))
-                .child(icon(Icon::ChevronLeft, 20.))
+                .border_color(theme::c(theme::LINE))
+                .text_size(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .child(icon_button("menu-back-btn", Icon::ChevronLeft, false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.menu = Menu::Main;
+                        cx.notify();
+                    },
+                )))
                 .child(title)
         };
-        let check = |on: bool| div().size(px(20.)).flex_none().children(on.then(|| icon(Icon::Check, 20.)));
+        let check = |on: bool| {
+            div().size(px(20.)).flex_none().children(on.then(|| icon(Icon::Check, 20.).text_color(accent())))
+        };
 
         // pistes : celles de Jellyfin (noms, langues) pendant une lecture Jellyfin
         let current = |kind| {
@@ -46,7 +62,7 @@ impl Player {
                 let row = |id: &'static str,
                            i: Icon,
                            label: &'static str,
-                           value: String,
+                           value_text: String,
                            to: Menu,
                            cx: &mut Context<Self>| {
                     item(id.into())
@@ -55,9 +71,9 @@ impl Player {
                             cx.notify();
                         }))
                         .child(icon(i, 20.))
-                        .child(div().flex_1().child(label))
-                        .child(div().text_sm().text_color(white().opacity(0.6)).max_w(px(110.)).truncate().child(value))
-                        .child(icon(Icon::ChevronRight, 18.).text_color(white().opacity(0.6)))
+                        .child(div().flex_none().child(label))
+                        .child(value(value_text))
+                        .child(icon(Icon::ChevronRight, 16.).text_color(theme::c(theme::T2)))
                         .into_any_element()
                 };
                 let stats_row = item("m-stats".into())
@@ -65,27 +81,21 @@ impl Player {
                         this.menu = Menu::Closed;
                         this.toggle_stats(&ToggleStats, w, cx);
                     }))
-                    .child(icon(Icon::Settings, 20.))
-                    .child(div().flex_1().child("Statistiques"))
-                    .child(div().text_sm().text_color(white().opacity(0.6)).child(if self.show_stats {
-                        "Affichées (I)"
-                    } else {
-                        "Masquées (I)"
-                    }))
+                    .child(icon(Icon::Stats, 20.))
+                    .child(div().flex_none().child("Statistiques"))
+                    .child(value(if self.show_stats { "Affichées".into() } else { "Masquées".into() }))
                     .into_any_element();
                 let quality_row = self
                     .jellyfin
                     .as_ref()
-                    .map(|_| row("m-quality", Icon::Settings, "Qualité", self.quality_label(), Menu::Quality, cx));
+                    .map(|_| row("m-quality", Icon::Hd, "Qualité", self.quality_label(), Menu::Quality, cx));
+                // ordre de la maquette : qualité, audio, sous-titres, vitesse, shaders, statistiques
                 quality_row
                     .into_iter()
                     .chain([
-                        stats_row,
-                        row("m-shaders", Icon::Settings, "Shaders", self.shaders_label(), Menu::Shaders, cx),
-                        row("m-speed", Icon::Play, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
                         row(
                             "m-audio",
-                            Icon::Volume,
+                            Icon::Audio,
                             "Audio",
                             current(TrackKind::Audio).unwrap_or("—".into()),
                             Menu::Audio,
@@ -99,13 +109,16 @@ impl Player {
                             Menu::Subs,
                             cx,
                         ),
+                        row("m-speed", Icon::Speed, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
+                        row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
+                        stats_row,
                     ])
                     .collect()
             }
             Menu::Quality => {
                 let mut v = vec![header("Qualité de lecture", cx).into_any_element()];
                 if let Some(j) = &self.jellyfin {
-                    let note = |t: String| div().text_xs().text_color(white().opacity(0.5)).child(t);
+                    let note = |t: String| div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(t);
                     let orig = format!("Originale · {}", j.source.resolution_label().unwrap_or_default());
                     let orig_rate = j.source.bitrate.map(crate::jellyfin::fmt_bitrate).unwrap_or_default();
                     v.push(
@@ -158,13 +171,13 @@ impl Player {
             Menu::Shaders => {
                 let section = |t: &'static str| {
                     div()
-                        .px_4()
-                        .pt_2()
+                        .px(px(10.))
+                        .pt(px(10.))
                         .pb_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(white().opacity(0.45))
-                        .child(t)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::c(theme::T3))
+                        .child(t.to_uppercase())
                         .into_any_element()
                 };
                 let mut v = vec![header("Shaders", cx).into_any_element()];
@@ -192,12 +205,14 @@ impl Player {
                     let el = div()
                         .id(SharedString::from(format!("sh-preset-{i}")))
                         .flex()
-                        .gap_3()
-                        .px_4()
-                        .py_2()
+                        .gap(px(10.))
+                        .min_h(px(44.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(8.))
                         .child(check(on))
                         .child(div().flex_1().min_w_0().flex().flex_col().child(p.name).child(
-                            div().text_xs().text_color(white().opacity(0.5)).child(if missing.is_empty() {
+                            div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(if missing.is_empty() {
                                 p.desc.to_string()
                             } else {
                                 format!("Fichiers manquants : {}", missing.join(", "))
@@ -205,7 +220,7 @@ impl Player {
                         ));
                     v.push(if missing.is_empty() {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(white().opacity(0.1)))
+                            .hover(|s| s.bg(white().opacity(0.08)))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.apply_shaders(shaders::PRESETS[i].paths(), cx)),
                             )
@@ -220,7 +235,7 @@ impl Player {
                         div()
                             .px_4()
                             .py_2()
-                            .text_color(white().opacity(0.5))
+                            .text_color(theme::c(theme::T3))
                             .child("Aucun shader intégré (dossier shaders/ du projet vide)")
                             .into_any_element(),
                     );
@@ -242,18 +257,21 @@ impl Player {
                             // case à cocher numérotée : l'ordre d'application compte
                             .child(
                                 div()
-                                    .size(px(20.))
+                                    .size(px(22.))
                                     .flex_none()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(white().opacity(0.4))
+                                    .rounded(px(6.))
+                                    .border(px(1.5))
+                                    .border_color(theme::c(theme::T3))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
                                     .when_some(pos, |d, p| {
-                                        d.bg(accent()).border_color(accent()).child((p + 1).to_string())
+                                        d.bg(accent())
+                                            .border_color(accent())
+                                            .text_color(theme::on_accent())
+                                            .child((p + 1).to_string())
                                     }),
                             )
                             .child(div().flex_1().min_w_0().truncate().child(shaders::short_name(file)))
@@ -289,10 +307,10 @@ impl Player {
                             .on_click(
                                 cx.listener(move |this, _, w, cx| this.select_jellyfin_track(kind, Some(index), w, cx)),
                             )
-                            .when(t.note.is_some(), |d| d.text_color(white().opacity(0.45)))
+                            .when(t.note.is_some(), |d| d.text_color(theme::c(theme::T3)))
                             .child(check(t.selected))
                             .child(div().flex_1().min_w_0().truncate().child(t.label))
-                            .children(t.note.map(|n| div().text_xs().text_color(white().opacity(0.45)).child(n)))
+                            .children(t.note.map(|n| div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(n)))
                             .into_any_element(),
                     );
                 }
@@ -325,7 +343,7 @@ impl Player {
                 }
                 if list.is_empty() && kind == TrackKind::Audio {
                     v.push(
-                        div().px_4().py_2().text_color(white().opacity(0.5)).child("Aucune piste").into_any_element(),
+                        div().px_4().py_2().text_color(theme::c(theme::T3)).child("Aucune piste").into_any_element(),
                     );
                 }
                 for t in list {
@@ -353,18 +371,16 @@ impl Player {
             .id("menu")
             .occlude()
             .absolute()
-            .bottom(px(76.))
-            .right(px(16.))
-            .w(px(if self.menu == Menu::Shaders { 380. } else { 300. }))
-            .max_h(px(if self.menu == Menu::Shaders { 520. } else { 380. }))
+            .bottom(px(112.))
+            .right(px(24.))
+            .w(px(if self.menu == Menu::Shaders { 360. } else { 328. }))
+            .max_h(px(if self.menu == Menu::Shaders { 520. } else { 420. }))
             .overflow_y_scroll()
-            .py_2()
-            .rounded_xl()
-            .bg(Hsla::from(rgb(0x1c1c1f)).opacity(0.96))
+            .p_2()
+            .rounded(px(12.))
+            .bg(theme::c(theme::S1).opacity(0.97))
             .border_1()
-            .border_color(white().opacity(0.08))
-            .shadow_lg()
-            .text_sm()
+            .border_color(theme::c(theme::LINE))
             .on_hover(cx.listener(|this, h: &bool, _, cx| {
                 this.hovering_controls = *h;
                 cx.notify();

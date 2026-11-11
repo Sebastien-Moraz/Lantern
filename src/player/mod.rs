@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
-    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, RenderImage, SharedString, Size, Transformation, Window, actions, black, canvas,
-    div, ease_in_out, img, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb,
-    transparent_black, white,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, RenderImage, SharedString, Size, Transformation, Window, actions, black, canvas, div, img,
+    linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
 };
 
 use crate::icons::Icon;
@@ -63,6 +62,13 @@ struct Status {
     cache_end: f64,
 }
 
+/// Lecture à relancer après une erreur.
+#[derive(Clone)]
+enum Retry {
+    Jellyfin(crate::jellyfin::Item, f64),
+    Local(String),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Closed,
@@ -97,6 +103,8 @@ pub struct Player {
     redraws: u64,
     mpv: Option<Arc<Mpv>>,
     error: Option<SharedString>,
+    /// Ce qui a échoué en dernier (bouton « Réessayer » du dialogue d'erreur).
+    retry: Option<Retry>,
     frame: Option<Arc<RenderImage>>,
     st: Status,
     tracks: Vec<Track>,
@@ -259,6 +267,7 @@ impl Player {
             redraws: 0,
             mpv,
             error,
+            retry: None,
             frame: None,
             st: Status { idle: true, volume: 100., speed: 1., ..Default::default() },
             tracks: Vec::new(),
@@ -356,6 +365,27 @@ impl Player {
         let mut changed = false;
 
         changed |= self.sync_state(window, cx);
+        // PLAYER_UI (captures de vérification) : menu, statistiques, survol de la barre
+        if !self.st.idle && self.ticks == 20 {
+            if debug_ui("menu") {
+                self.menu = Menu::Main;
+            }
+            if debug_ui("stats") && !self.show_stats {
+                self.show_stats = true;
+            }
+            changed = true;
+        }
+        if let Some(f) = std::env::var("PLAYER_UI")
+            .ok()
+            .and_then(|v| v.split(',').find_map(|p| p.strip_prefix("seek:").and_then(|f| f.parse::<f32>().ok())))
+            && !self.st.idle
+        {
+            let b = self.seek_bounds.get();
+            if b.size.width > px(0.) {
+                self.seek_hover_x = Some(b.origin.x + b.size.width * f);
+                changed = true;
+            }
+        }
         self.jellyfin_tick(cx);
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
@@ -428,7 +458,8 @@ impl Player {
     }
 
     fn wants_controls(&self) -> bool {
-        self.st.idle
+        debug_ui("controls")
+            || self.st.idle
             || self.st.paused && !self.mouse_outside
             || self.menu != Menu::Closed
             || self.scrubbing.is_some()
@@ -452,14 +483,24 @@ impl Player {
         match m.load(source) {
             Ok(()) => {
                 self.error = None;
+                self.retry = None;
                 self.st.idle = false;
             }
-            Err(e) => self.error = Some(e.into()),
+            Err(e) => {
+                self.error = Some(e.into());
+                self.retry = Some(Retry::Local(source.to_string()));
+            }
         }
         self.menu = Menu::Closed;
         self.poke(cx);
         cx.notify();
     }
+}
+
+/// `PLAYER_UI=controls,menu,stats,seek:0.4` : états d'interface forcés, pour vérifier
+/// le rendu par des captures d'écran (sans souris).
+fn debug_ui(flag: &str) -> bool {
+    std::env::var("PLAYER_UI").is_ok_and(|v| v.split(',').any(|p| p == flag))
 }
 
 /// Pointeurs Wayland de la fenêtre GPUI, pour y attacher la sous-surface vidéo.

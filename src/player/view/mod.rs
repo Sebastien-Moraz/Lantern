@@ -165,7 +165,8 @@ impl Render for Player {
             .when(show_ui && !self.st.idle, |d| d.child(self.top_overlay(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.bottom_controls(window, cx)))
             .children(self.skip_button(show_ui, cx))
-            .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)));
+            .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)))
+            .children(self.error_dialog(cx));
 
         let fullscreen = window.is_fullscreen();
         let content = div()

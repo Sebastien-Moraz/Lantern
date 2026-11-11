@@ -352,6 +352,15 @@ impl Client {
         Ok(self.get_json::<QueryFilters>("/Items/Filters", &q)?.genres)
     }
 
+    /// Épisode qui suit `episode` dans la série (saison suivante comprise).
+    pub fn next_episode(&self, episode: &Item) -> Result<Option<Item>> {
+        let Some(series) = episode.series_id.as_deref() else { return Ok(None) };
+        let q = [("userId", self.user()), ("adjacentTo", episode.id.as_str()), ("fields", LIST_FIELDS)];
+        let items = self.get_json::<ItemsResult>(&format!("/Shows/{series}/Episodes"), &q)?.items;
+        let pos = items.iter().position(|i| i.id == episode.id);
+        Ok(pos.and_then(|p| items.into_iter().nth(p + 1)))
+    }
+
     /// Prochain épisode à voir d'une série (« Reprendre S01E06 »).
     pub fn series_next_up(&self, series_id: &str) -> Result<Option<Item>> {
         let q = [("userId", self.user()), ("seriesId", series_id), ("limit", "1"), ("fields", LIST_FIELDS)];

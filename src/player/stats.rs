@@ -6,7 +6,6 @@ use super::*;
 pub(super) struct StatSample {
     at: Instant,
     mpv_frames: u64,
-    ui_frames: u64,
     redraws: u64,
     cpu_ticks: u64,
 }
@@ -52,13 +51,8 @@ impl Player {
         let now = Instant::now();
         let rs = m.render_stats();
         let (rss, cpu_ticks, threads) = proc_self();
-        let prev = self.stat_sample.replace(StatSample {
-            at: now,
-            mpv_frames: rs.frames,
-            ui_frames: self.ui_frames,
-            redraws: self.redraws,
-            cpu_ticks,
-        });
+        let prev =
+            self.stat_sample.replace(StatSample { at: now, mpv_frames: rs.frames, redraws: self.redraws, cpu_ticks });
         let Some(prev) = prev else { return };
         let dt = (now - prev.at).as_secs_f64().max(1e-3);
         let per_s = |a: u64, b: u64| a.saturating_sub(b) as f64 / dt;
@@ -96,102 +90,100 @@ impl Player {
                 parts.join(" · ")
             }
         };
-        let vp = window.viewport_size();
-        let sf = window.scale_factor();
+        let _ = window;
+
+        // Lecture : directe / transcodée / fichier local (jamais l'URL : elle contient le jeton)
+        let playback = match &self.jellyfin {
+            Some(j) => match j.transcoded {
+                Some(q) => format!("Transcodée par le serveur · {}", q.label()),
+                None => "Directe, sans transcodage".into(),
+            },
+            None if self.st.title.is_empty() => "Fichier local".into(),
+            None => format!("Fichier local · {}", gs("filename")),
+        };
+        let fps = |f: f64| format!("{f:.3}").trim_end_matches('0').trim_end_matches('.').replace('.', ",");
+        let video = format!(
+            "{} · {}×{} · {} i/s",
+            gs("video-format").to_uppercase(),
+            gi("video-params/w"),
+            gi("video-params/h"),
+            fps(gf("container-fps").unwrap_or(0.))
+        );
+        let output = format!("{}×{} · {}", rs.width, rs.height, self.shaders_label());
+        let audio_track = if self.jellyfin.is_some() {
+            self.jellyfin_track_label(TrackKind::Audio)
+        } else {
+            self.tracks.iter().find(|t| t.kind == TrackKind::Audio && t.selected).map(|t| t.label.clone())
+        };
+        let audio = format!(
+            "{} → {}",
+            audio_track.unwrap_or_else(|| format!(
+                "{} {} canaux",
+                gs("audio-codec-name"),
+                gi("audio-params/channel-count")
+            )),
+            match gs("current-ao").as_str() {
+                "pipewire" => "PipeWire".to_string(),
+                "pulse" => "PulseAudio".to_string(),
+                "alsa" => "ALSA".to_string(),
+                other => other.to_string(),
+            }
+        );
+        let frames = gi("estimated-frame-number").max(rs.frames as i64);
+        let dropped = gi("frame-drop-count") + gi("decoder-frame-drop-count");
+        let rate = gf("video-bitrate").unwrap_or(0.) + gf("audio-bitrate").unwrap_or(0.);
+        let decoding = if hw == "no" || hw == "—" {
+            "décodage logiciel".to_string()
+        } else {
+            format!("décodage {}", hw.trim_end_matches("-copy").to_uppercase())
+        };
+        let gpu = format!("{gpu_line} · {decoding}");
 
         let mut v: Vec<(&'static str, String)> = vec![
-            ("Fichier", format!("{} ({})", gs("filename"), gs("file-format"))),
-            (
-                "Vidéo",
-                format!(
-                    "{} · {}×{} · {}",
-                    gs("video-format"),
-                    gi("video-params/w"),
-                    gi("video-params/h"),
-                    gs("video-params/pixelformat")
-                ),
-            ),
-            (
-                "Images/s",
-                format!(
-                    "source {:.2} · affichées {:.1}",
-                    gf("container-fps").unwrap_or(0.),
-                    gf("estimated-vf-fps").unwrap_or(0.)
-                ),
-            ),
-            ("Moteur", format!("{} · shaders : {}", m.backend(), self.shaders_label())),
-            ("Décodage", if hw == "no" || hw == "—" { "logiciel (CPU)".into() } else { format!("matériel ({hw})") }),
-            (
-                "Images perdues",
-                format!("{} affichage · {} décodeur", gi("frame-drop-count"), gi("decoder-frame-drop-count")),
-            ),
-            (
-                "Débit",
-                format!(
-                    "vidéo {} · audio {}",
-                    gf("video-bitrate").map(fmt_rate).unwrap_or("—".into()),
-                    gf("audio-bitrate").map(fmt_rate).unwrap_or("—".into())
-                ),
-            ),
-            (
-                "Audio",
-                format!(
-                    "{} · {} Hz · {} canaux",
-                    gs("audio-codec-name"),
-                    gi("audio-params/samplerate"),
-                    gi("audio-params/channel-count")
-                ),
-            ),
-            ("Sync A/V", format!("{:+.1} ms", gf("avsync").unwrap_or(0.) * 1000.)),
+            ("Lecture", playback),
+            ("Vidéo", video),
+            ("Sortie", output),
+            ("Audio", audio),
+            ("Images perdues", format!("{dropped} sur {}", thousands(frames.max(0) as u32))),
+            ("Débit", if rate > 0. { fmt_rate(rate) } else { "—".into() }),
             (
                 "Cache",
                 format!(
-                    "{:.0} s en avance · {:.0} s en arrière · {:.0} Mo · {}",
+                    "{:.0} s en avance · {:.0} s en arrière",
                     gf("demuxer-cache-duration").unwrap_or(0.),
-                    cache_behind(m),
-                    m.get_string("demuxer-cache-state").and_then(|s| json_number(&s, "total-bytes")).unwrap_or(0.)
-                        / 1048576.,
-                    fmt_rate(gf("cache-speed").unwrap_or(0.) * 8.)
+                    cache_behind(m)
                 ),
             ),
+            ("GPU", gpu),
             (
-                "Rendu mpv",
+                "RAM / CPU",
                 format!(
-                    "{}×{} · rendu+synchro {:.1} ms · {} {:.1} ms · {:.1} img/s",
-                    rs.width,
-                    rs.height,
-                    rs.render_ms,
-                    if m.is_direct() { "présentation" } else { "copie" },
-                    rs.copy_ms,
-                    per_s(rs.frames, prev.mpv_frames)
-                ),
-            ),
-            ("GPU", gpu_line),
-            (
-                "Interface",
-                format!(
-                    "{:.0}×{:.0} (×{sf}) · {:.1} img vidéo/s · {:.1} redessins/s",
-                    vp.width / px(1.),
-                    vp.height / px(1.),
-                    per_s(self.ui_frames, prev.ui_frames),
-                    per_s(self.redraws, prev.redraws)
-                ),
-            ),
-            (
-                "Processus",
-                format!(
-                    "RAM {:.0} Mo · CPU {:.0} % · {} threads",
+                    "{:.0} Mo · {:.0} % · {} threads",
                     rss as f64 / 1048576.,
                     per_s(cpu_ticks, prev.cpu_ticks) / clk * 100.,
                     threads
                 ),
             ),
         ];
+        if self.log_stats {
+            // détails techniques en plus, dans le terminal seulement
+            v.push(("Moteur", m.backend()));
+            v.push((
+                "Rendu mpv",
+                format!(
+                    "rendu+synchro {:.1} ms · présentation {:.1} ms · {:.1} img/s · interface {:.1} redessins/s",
+                    rs.render_ms,
+                    rs.copy_ms,
+                    per_s(rs.frames, prev.mpv_frames),
+                    per_s(self.redraws, prev.redraws)
+                ),
+            ));
+        }
         if cfg!(debug_assertions) {
             v.push(("Build", "debug (lent : utilise --release)".into()));
         }
         if self.log_stats {
-            let keys = ["Moteur", "Images perdues", "Cache", "Interface", "Processus"];
+            let keys = ["Lecture", "Moteur", "Images perdues", "GPU", "RAM / CPU", "Rendu mpv"];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
             eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));

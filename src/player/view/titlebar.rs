@@ -96,15 +96,15 @@ impl Player {
             .top_0()
             .left_0()
             .w_full()
-            .h(px(84.))
-            .px_4()
-            .pt_3()
+            .h(px(120.))
+            .px_5()
+            .pt(px(14.))
             .flex()
             .items_start()
-            .gap_3()
+            .gap(px(10.))
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(black().opacity(0.75), 0.),
+                linear_color_stop(black().opacity(0.8), 0.),
                 linear_color_stop(transparent_black(), 1.),
             ))
             .on_hover(cx.listener(|this, h: &bool, _, cx| {
@@ -112,16 +112,16 @@ impl Player {
                 cx.notify();
             }))
             .child(
-                round_icon_button("back-to-catalog", Icon::ChevronLeft, 30.)
+                icon_button("back-to-catalog", Icon::ArrowLeft, true)
                     .on_click(cx.listener(|this, _, window, cx| this.close_media(&CloseMedia, window, cx))),
             )
             .child(
                 div()
-                    .pt_1p5()
                     .min_w_0()
                     .truncate()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(44.))
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::BOLD)
                     .child(self.st.title.clone()),
             )
     }

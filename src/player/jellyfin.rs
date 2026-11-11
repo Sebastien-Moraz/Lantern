@@ -40,6 +40,8 @@ struct Stream {
     audio: Option<i32>,
     /// Intro, générique, résumé (renseignés à la première ouverture seulement).
     segments: Vec<MediaSegment>,
+    /// Épisode suivant (bouton « Épisode suivant »).
+    next_episode: Option<Item>,
 }
 
 /// Réglages à appliquer une fois le fichier ouvert par mpv.
@@ -80,6 +82,8 @@ pub(super) struct JellyfinPlayback {
     pub(super) trickplay: Option<Trickplay>,
     /// Intro, générique, résumé repérés par le serveur.
     pub(super) segments: Vec<MediaSegment>,
+    /// Épisode suivant de la série, s'il y en a un.
+    pub(super) next_episode: Option<Item>,
     _trickplay_task: Option<gpui::Task<()>>,
 }
 
@@ -179,6 +183,7 @@ fn prepare(
             transcoded: Some(q),
             audio,
             segments: Vec::new(),
+            next_episode: None,
         });
     }
     let session = Client::new_play_session_id();
@@ -204,6 +209,7 @@ fn prepare(
         transcoded: None,
         audio: None,
         segments: Vec::new(),
+        next_episode: None,
     })
 }
 
@@ -320,6 +326,7 @@ impl Player {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
         self.osd(format!("Chargement de « {} »…", item.name), cx);
         let quality = self.jellyfin_quality;
+        let retry_item = item.clone();
         let c = client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let r = cx
@@ -329,14 +336,16 @@ impl Player {
                     let mut stream = prepare(&c, &full, quality, start, None)?;
                     // facultatif : sans plugin de détection, pas de segments
                     stream.segments = c.media_segments(&full.id).unwrap_or_default();
+                    stream.next_episode = c.next_episode(&full).ok().flatten();
                     Ok::<_, String>((full, stream))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match r {
                 Ok((full, stream)) => this.start_stream(client, full, stream, start, window, cx),
                 Err(e) => {
-                    this.error = Some(format!("Jellyfin : {e}").into());
-                    this.osd(format!("Lecture impossible : {e}"), cx);
+                    this.error = Some(e.into());
+                    this.retry = Some(Retry::Jellyfin(retry_item, start));
+                    cx.notify();
                 }
             });
         })
@@ -363,6 +372,7 @@ impl Player {
             return;
         }
         self.error = None;
+        self.retry = None;
         self.st.idle = false;
         let report = self.new_report(&item, &source, &stream, start);
         self.send_start(&client, &report, cx);
@@ -383,6 +393,7 @@ impl Player {
             last_pos: start,
             trickplay,
             segments: std::mem::take(&mut stream.segments),
+            next_episode: stream.next_episode.take(),
             shown_segment: None,
             _trickplay_task: trickplay_task,
         });
