@@ -16,6 +16,7 @@ actions!(
         ToggleFullscreen,
         Escape,
         CycleSubs,
+        SkipSegment,
         CloseMedia,
         Quit,
         ToggleStats,

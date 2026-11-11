@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 
+use super::trickplay::Trickplay;
 use super::*;
-use crate::jellyfin::{Client, Item, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC};
+use crate::jellyfin::{Client, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC};
 use crate::mpv::Track;
 
 /// Intervalle d'envoi de la progression au serveur.
@@ -37,6 +38,8 @@ struct Stream {
     transcoded: Option<Quality>,
     /// Piste audio transcodée (une seule piste dans le flux), index Jellyfin.
     audio: Option<i32>,
+    /// Intro, générique, résumé (renseignés à la première ouverture seulement).
+    segments: Vec<MediaSegment>,
 }
 
 /// Réglages à appliquer une fois le fichier ouvert par mpv.
@@ -71,6 +74,13 @@ pub(super) struct JellyfinPlayback {
     last_report: Instant,
     /// Dernière position connue (la position de mpv retombe à 0 à l'arrêt).
     pub(super) last_pos: f64,
+    /// Début (ticks) du segment dont le bouton « Passer » est affiché.
+    shown_segment: Option<i64>,
+    /// Aperçus de la barre de progression (si le serveur en a générés).
+    pub(super) trickplay: Option<Trickplay>,
+    /// Intro, générique, résumé repérés par le serveur.
+    pub(super) segments: Vec<MediaSegment>,
+    _trickplay_task: Option<gpui::Task<()>>,
 }
 
 /// Valeur d'option mpv protégée (`%longueur%texte`) : virgules et `=` autorisés.
@@ -162,7 +172,14 @@ fn prepare(
             .collect();
         let url = client.absolute_url(t.transcoding_url.as_deref().unwrap_or_default()) + SEGMENT_LENGTH;
         let audio = audio.or_else(|| streams(source, "Audio").first().map(|s| s.index));
-        return Ok(Stream { url, subtitles, play_session_id: session, transcoded: Some(q), audio });
+        return Ok(Stream {
+            url,
+            subtitles,
+            play_session_id: session,
+            transcoded: Some(q),
+            audio,
+            segments: Vec::new(),
+        });
     }
     let session = Client::new_play_session_id();
     let subtitles = source
@@ -186,6 +203,7 @@ fn prepare(
         play_session_id: session,
         transcoded: None,
         audio: None,
+        segments: Vec::new(),
     })
 }
 
@@ -308,7 +326,9 @@ impl Player {
                 .background_executor()
                 .spawn(async move {
                     let full = c.item(&item.id)?;
-                    let stream = prepare(&c, &full, quality, start, None)?;
+                    let mut stream = prepare(&c, &full, quality, start, None)?;
+                    // facultatif : sans plugin de détection, pas de segments
+                    stream.segments = c.media_segments(&full.id).unwrap_or_default();
                     Ok::<_, String>((full, stream))
                 })
                 .await;
@@ -327,7 +347,7 @@ impl Player {
         &mut self,
         client: Client,
         item: Item,
-        stream: Stream,
+        mut stream: Stream,
         start: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -346,6 +366,7 @@ impl Player {
         self.st.idle = false;
         let report = self.new_report(&item, &source, &stream, start);
         self.send_start(&client, &report, cx);
+        let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
         self.jellyfin = Some(JellyfinPlayback {
             client,
             item,
@@ -360,10 +381,50 @@ impl Player {
             report,
             last_report: Instant::now(),
             last_pos: start,
+            trickplay,
+            segments: std::mem::take(&mut stream.segments),
+            shown_segment: None,
+            _trickplay_task: trickplay_task,
         });
         self.menu = Menu::Closed;
         self.poke(cx);
         cx.notify();
+    }
+
+    /// Lance le chargement des aperçus ; la tâche rafraîchit la barre quand une vignette
+    /// est prête et libère celles sorties du cache.
+    fn start_trickplay(
+        &self,
+        client: &Client,
+        item: &Item,
+        source: &MediaSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<Trickplay>, Option<gpui::Task<()>>) {
+        let Some(info) = item.trickplay_for(&source.id) else { return (None, None) };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let tp = Trickplay::new(client.clone(), item.id.clone(), source.id.clone(), info, move || {
+            let _ = tx.unbounded_send(());
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            while rx.next().await.is_some() {
+                while rx.try_recv().is_ok() {}
+                let r = this.update_in(cx, |this, window, cx| {
+                    if let Some(t) = this.jellyfin.as_ref().and_then(|j| j.trickplay.as_ref()) {
+                        for img in t.take_evicted() {
+                            cx.drop_image(img, Some(window));
+                        }
+                    }
+                    if this.seek_hover_x.is_some() {
+                        cx.notify();
+                    }
+                });
+                if r.is_err() {
+                    break;
+                }
+            }
+        });
+        (Some(tp), Some(task))
     }
 
     fn new_report(&self, item: &Item, source: &MediaSource, stream: &Stream, start: f64) -> PlaybackReport {
@@ -606,6 +667,16 @@ impl Player {
             j.frozen = false;
         }
 
+        // entrée / sortie d'un segment : affiche ou retire le bouton « Passer »
+        // (même contrôles masqués, quand l'interface ne se redessine pas)
+        let segment = self.current_segment().map(|s| s.start_ticks);
+        if let Some(j) = &mut self.jellyfin
+            && j.shown_segment != segment
+        {
+            j.shown_segment = segment;
+            cx.notify();
+        }
+
         let (paused, muted, volume, pos, idle) =
             (self.st.paused, self.st.muted, self.st.volume, self.st.pos, self.st.idle);
         let Some(j) = &mut self.jellyfin else { return };
@@ -629,6 +700,57 @@ impl Player {
         cx.background_executor().spawn(async move { c.report_progress(&r) }).detach();
     }
 
+    // ------------------------------------------------------------ intro / générique
+
+    /// Segment en cours qu'on peut passer (intro, résumé, générique).
+    pub(super) fn current_segment(&self) -> Option<&MediaSegment> {
+        let j = self.jellyfin.as_ref()?;
+        let pos = self.st.pos;
+        if self.st.idle {
+            return None;
+        }
+        j.segments
+            .iter()
+            .find(|s| matches!(s.kind.as_str(), "Intro" | "Outro" | "Recap") && pos >= s.start() && pos < s.end() - 1.)
+    }
+
+    /// Le générique va jusqu'à la fin du fichier : le passer termine la lecture.
+    pub(super) fn segment_ends_file(&self, s: &MediaSegment) -> bool {
+        s.kind == "Outro" && self.st.duration > 0. && s.end() >= self.st.duration - 3.
+    }
+
+    pub(super) fn segment_label(&self, s: &MediaSegment) -> &'static str {
+        match s.kind.as_str() {
+            "Intro" => "Passer l'intro",
+            "Recap" => "Passer le résumé",
+            _ if self.segment_ends_file(s) => "Passer le générique (terminer)",
+            _ => "Passer le générique",
+        }
+    }
+
+    /// Saute à la fin du segment en cours (bouton « Passer… » ou touche S).
+    pub(super) fn skip_segment(&mut self, _: &SkipSegment, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(seg) = self.current_segment().cloned() else { return };
+        if self.segment_ends_file(&seg) {
+            // fin de l'élément : le serveur le marque « vu » et on revient au catalogue
+            let duration = self.st.duration;
+            if let Some(j) = &mut self.jellyfin {
+                j.last_pos = duration;
+            }
+            self.close_media(&CloseMedia, window, cx);
+            return;
+        }
+        if let Some(m) = &self.mpv {
+            let _ = m.command(&["seek", &format!("{:.3}", seg.end()), "absolute"]);
+        }
+        let done = match seg.kind.as_str() {
+            "Intro" => "Intro passée",
+            "Recap" => "Résumé passé",
+            _ => "Générique passé",
+        };
+        self.osd(done, cx);
+    }
+
     /// Fin de lecture : position finale envoyée au serveur (il marque « vu » au-delà
     /// de 90 %), transcodage arrêté, puis l'accueil du catalogue est rafraîchi.
     pub(super) fn stop_jellyfin(&mut self, cx: &mut Context<Self>) {
@@ -636,6 +758,9 @@ impl Player {
             m.set_freeze(false);
         }
         let Some(mut j) = self.jellyfin.take() else { return };
+        if let Some(t) = j.trickplay.take() {
+            self.images_to_drop.extend(t.take_all());
+        }
         j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
         let transcoded = j.transcoded.is_some();
         let browser = self.browser.downgrade();

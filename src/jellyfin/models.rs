@@ -177,9 +177,59 @@ pub struct Item {
     pub primary_image_aspect_ratio: Option<f64>,
     pub user_data: Option<UserData>,
     pub media_sources: Vec<MediaSource>,
+    /// Aperçus de la barre de progression : id du fichier → largeur → planches.
+    pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
+}
+
+/// Planches d'aperçus (« trickplay ») : des JPEG de `tile_width` × `tile_height`
+/// vignettes de `width` × `height` pixels, une toutes les `interval` ms.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TrickplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    /// Intervalle entre deux vignettes, en millisecondes.
+    pub interval: u32,
+}
+
+/// Passage repéré dans la vidéo (plugin « Intro Skipper » ou chapitres côté serveur).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaSegment {
+    /// « Intro », « Outro », « Recap », « Preview », « Commercial », « Unknown ».
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub start_ticks: i64,
+    pub end_ticks: i64,
+}
+
+impl MediaSegment {
+    pub fn start(&self) -> f64 {
+        self.start_ticks as f64 / TICKS_PER_SEC
+    }
+    pub fn end(&self) -> f64 {
+        self.end_ticks as f64 / TICKS_PER_SEC
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaSegments {
+    pub items: Vec<MediaSegment>,
 }
 
 impl Item {
+    /// Aperçus du fichier `source_id`, dans la plus petite largeur d'au moins 240 px.
+    pub fn trickplay_for(&self, source_id: &str) -> Option<TrickplayInfo> {
+        let by_width = self.trickplay.as_ref()?.get(source_id)?;
+        let mut v: Vec<TrickplayInfo> = by_width.values().copied().filter(|t| t.thumbnail_count > 0).collect();
+        v.sort_by_key(|t| t.width);
+        v.iter().find(|t| t.width >= 240).or(v.last()).copied()
+    }
+
     pub fn is_playable(&self) -> bool {
         matches!(self.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo")
     }

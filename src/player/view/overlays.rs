@@ -134,3 +134,31 @@ impl Player {
         )
     }
 }
+
+impl Player {
+    /// Bouton « Passer l'intro / le générique / le résumé », en bas à droite, visible
+    /// pendant tout le segment (au-dessus des contrôles quand ils sont affichés).
+    pub(super) fn skip_button(&self, controls_shown: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let seg = self.current_segment()?;
+        let label = self.segment_label(seg);
+        Some(
+            div()
+                .id("skip-segment")
+                .absolute()
+                .right(px(28.))
+                .bottom(px(if controls_shown { 112. } else { 40. }))
+                .px_5()
+                .py_2p5()
+                .rounded_md()
+                .bg(black().opacity(0.6))
+                .border_1()
+                .border_color(white().opacity(0.6))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|s| s.bg(white()).text_color(black()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.skip_segment(&SkipSegment, window, cx)))
+                .child(label),
+        )
+    }
+}

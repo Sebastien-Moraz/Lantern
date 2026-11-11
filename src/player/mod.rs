@@ -8,6 +8,7 @@
 mod actions;
 mod jellyfin;
 mod stats;
+mod trickplay;
 mod view;
 
 use stats::StatSample;
@@ -144,6 +145,8 @@ pub struct Player {
     file_gen: u64,
     /// Bandeau « rendu logiciel » fermé par l'utilisateur.
     banner_closed: bool,
+    /// Images à retirer de l'atlas de GPUI au prochain `tick` (qui a accès à la fenêtre).
+    images_to_drop: Vec<Arc<RenderImage>>,
     ticks: u32,
     _tasks: Vec<gpui::Task<()>>,
 }
@@ -271,12 +274,22 @@ impl Player {
             tracks_gen: 0,
             file_gen: 0,
             banner_closed: false,
+            images_to_drop: Vec::new(),
             ticks: 0,
             _tasks: vec![frames, ticker],
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|a| a == "--fullscreen" || a == "-f") {
             window.toggle_fullscreen();
+        }
+        // --jellyfin-play <id> [secondes] : lit directement un élément du serveur
+        if let Some(i) = args.iter().position(|a| a == "--jellyfin-play")
+            && let Some(id) = args.get(i + 1)
+        {
+            let start = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(0.);
+            let item = crate::jellyfin::Item { id: id.clone(), ..Default::default() };
+            this.play_jellyfin(item, start, window, cx);
+            return this;
         }
         if let Some(arg) = args.into_iter().find(|a| !a.starts_with('-')) {
             let source = std::fs::canonicalize(&arg).map(|p| p.to_string_lossy().into_owned()).unwrap_or(arg);
@@ -311,6 +324,9 @@ impl Player {
     /// Appelé toutes les 150 ms : relit l'état de mpv, gère l'auto-masquage.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ticks = self.ticks.wrapping_add(1);
+        for img in std::mem::take(&mut self.images_to_drop) {
+            cx.drop_image(img, Some(window));
+        }
         let fullscreen = window.is_fullscreen();
         if fullscreen != self.was_fullscreen {
             self.was_fullscreen = fullscreen;

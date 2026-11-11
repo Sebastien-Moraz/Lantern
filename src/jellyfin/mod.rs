@@ -27,7 +27,7 @@ const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
 /// Les épisodes affichent leur résumé dans la liste.
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
 /// Champs demandés pour une fiche détaillée.
-const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview,Genres,MediaSources,OfficialRating";
+const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview,Genres,MediaSources,OfficialRating,Trickplay";
 
 /// Ce qui est mémorisé entre deux lancements.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -311,6 +311,19 @@ impl Client {
             ("enableTotalRecordCount", "true"),
         ];
         self.get_json("/Items", &q)
+    }
+
+    /// Intro, générique, résumé… repérés par le serveur, triés par début.
+    pub fn media_segments(&self, item_id: &str) -> Result<Vec<MediaSegment>> {
+        let q = [("includeSegmentTypes", "Intro"), ("includeSegmentTypes", "Outro"), ("includeSegmentTypes", "Recap")];
+        let mut v = self.get_json::<MediaSegments>(&format!("/MediaSegments/{item_id}"), &q)?.items;
+        v.sort_by_key(|s| s.start_ticks);
+        Ok(v)
+    }
+
+    /// Planche d'aperçus n° `index` (JPEG).
+    pub fn trickplay_sheet(&self, item_id: &str, source_id: &str, width: u32, index: u32) -> Result<Vec<u8>> {
+        self.get_bytes(&self.url(&format!("/Videos/{item_id}/Trickplay/{width}/{index}.jpg?mediaSourceId={source_id}")))
     }
 
     /// Fiche complète d'un élément (avec les fichiers et pistes).

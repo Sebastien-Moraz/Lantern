@@ -72,6 +72,47 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
             eprintln!("Délai dépassé.");
             Some(1)
         }
+        "--jellyfin-probe" => {
+            // aperçus et segments d'un élément, tels que lus par le lecteur
+            let client = Client::new(Session::load());
+            let Some(id) = args.get(1) else {
+                eprintln!("usage : --jellyfin-probe <id>");
+                return Some(2);
+            };
+            let item = match client.item(id) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Some(1);
+                }
+            };
+            println!("{} ({})", item.name, item.kind);
+            let source = item.media_sources.first().map(|s| s.id.clone()).unwrap_or_default();
+            match item.trickplay_for(&source) {
+                Some(t) => {
+                    println!(
+                        "aperçus : {}×{} px, planches de {}×{}, {} vignettes, une toutes les {} ms",
+                        t.width, t.height, t.tile_width, t.tile_height, t.thumbnail_count, t.interval
+                    );
+                    match client.trickplay_sheet(&item.id, &source, t.width, 0).map(|b| image::load_from_memory(&b)) {
+                        Ok(Ok(img)) => println!("planche 0 : {}×{} px", img.width(), img.height()),
+                        Ok(Err(e)) => println!("planche 0 illisible : {e}"),
+                        Err(e) => println!("planche 0 : {e}"),
+                    }
+                }
+                None => println!("aperçus : aucun"),
+            }
+            match client.media_segments(&item.id) {
+                Ok(v) if v.is_empty() => println!("segments : aucun"),
+                Ok(v) => {
+                    for s in v {
+                        println!("segment {:<6} {:>7.1} s → {:>7.1} s", s.kind, s.start(), s.end());
+                    }
+                }
+                Err(e) => println!("segments : {e}"),
+            }
+            Some(0)
+        }
         "--jellyfin-test" => {
             let client = Client::new(Session::load());
             let show = |title: &str, r: Result<Vec<jellyfin::Item>, String>| match r {
@@ -133,6 +174,7 @@ fn main() {
             KeyBinding::new("f11", ToggleFullscreen, KEYS),
             KeyBinding::new("escape", Escape, KEYS),
             KeyBinding::new("c", CycleSubs, KEYS),
+            KeyBinding::new("s", SkipSegment, KEYS),
             KeyBinding::new("ctrl-w", CloseMedia, KEYS),
             KeyBinding::new("backspace", CloseMedia, KEYS),
             KeyBinding::new("ctrl-q", Quit, KEYS),

@@ -130,6 +130,7 @@ impl Render for Player {
             .on_action(cx.listener(Self::toggle_fullscreen))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::cycle_subs))
+            .on_action(cx.listener(Self::skip_segment))
             .on_action(cx.listener(Self::close_media))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_stats))
@@ -157,6 +158,7 @@ impl Render for Player {
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.top_overlay(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.bottom_controls(window, cx)))
+            .children(self.skip_button(show_ui, cx))
             .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)));
 
         let fullscreen = window.is_fullscreen();

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Largeur de l'aperçu d'image au survol de la barre.
+const PREVIEW_W: f32 = 240.;
+
 impl Player {
     pub(super) fn seek_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let st = &self.st;
@@ -12,20 +15,49 @@ impl Player {
         let bounds = self.seek_bounds.get();
         let record = self.seek_bounds.clone();
 
+        // aperçus d'image (Jellyfin) au-dessus du temps, si le serveur en fournit
+        let preview = self.jellyfin.as_ref().and_then(|j| j.trickplay.as_ref());
         let tooltip = self.seek_hover_x.filter(|_| st.duration > 0.).map(|x| {
             let f = Self::fraction_at(bounds, x);
+            let secs = f as f64 * st.duration;
+            let (w, h) = match preview {
+                Some(t) => (PREVIEW_W, PREVIEW_W * t.info.height as f32 / t.info.width.max(1) as f32),
+                None => (64., 0.),
+            };
             // garde la bulle dans la fenêtre
-            let left = (x - bounds.origin.x - px(32.)).max(px(0.)).min(bounds.size.width - px(64.));
-            div().absolute().bottom(px(22.)).left(left).w(px(64.)).flex().justify_center().child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(black().opacity(0.85))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(fmt_time(f as f64 * st.duration)),
-            )
+            let left = (x - bounds.origin.x - px(w / 2.)).max(px(0.)).min(bounds.size.width - px(w));
+            div()
+                .absolute()
+                .bottom(px(22.))
+                .left(left)
+                .w(px(w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .when_some(preview, |d, t| {
+                    d.child(
+                        div()
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(white())
+                            .bg(black())
+                            .children(t.thumb(secs).map(|i| img(i).size_full().object_fit(ObjectFit::Cover))),
+                    )
+                })
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(black().opacity(0.85))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(fmt_time(secs)),
+                )
         });
 
         div()
