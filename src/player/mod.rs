@@ -384,6 +384,14 @@ impl Player {
             if debug_ui("stats") && !self.show_stats {
                 self.show_stats = true;
             }
+            // pauseat:<s> : pause sur une image précise (comparaison de rendus)
+            if let Some(t) = std::env::var("PLAYER_UI").ok().and_then(|v| {
+                v.split(',').find_map(|p| p.strip_prefix("pauseat:").and_then(|t| t.parse::<f64>().ok()))
+            }) && let Some(m) = &self.mpv
+            {
+                m.set_flag("pause", true);
+                let _ = m.command(&["seek", &format!("{t}"), "absolute+exact"]);
+            }
             changed = true;
         }
         if let Some(f) = std::env::var("PLAYER_UI")
