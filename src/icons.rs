@@ -1,8 +1,9 @@
-//! Icônes SVG embarquées dans le binaire (tracés Material Icons, licence Apache-2.0).
+//! Icônes de l'interface (jeu « Lantern » : tracés de 1,8 px sur une grille de 24, extrémités
+//! arrondies), embarquées dans le binaire.
 //!
-//! GPUI ne sait pas afficher les emojis comme icônes : on lui fournit des SVG via
-//! un `AssetSource`. Il les rastérise en masque alpha et les colorie avec
-//! `text_color`, la couleur de remplissage dans le SVG n'a donc pas d'importance.
+//! GPUI rastérise les SVG en masque alpha et les colorie avec `text_color` : la couleur
+//! dans le SVG n'a pas d'importance. Il n'affiche pas le texte des SVG : le « 10 » des
+//! boutons ±10 s est dessiné en tracés.
 
 use std::borrow::Cow;
 
@@ -10,29 +11,46 @@ use gpui::{AssetSource, SharedString};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
+    Home,
+    Logo,
+    Search,
+    Film,
+    Tv,
+    Star,
+    Folder,
     Play,
     Pause,
-    Replay,
-    Forward,
-    VolumeUp,
-    VolumeDown,
-    VolumeOff,
+    Back10,
+    Fwd10,
+    Volume,
+    Mute,
+    Subtitles,
+    Settings,
     Fullscreen,
     FullscreenExit,
-    Tune,
-    Subtitles,
-    Folder,
-    Link,
-    Close,
     Minimize,
     Maximize,
-    Restore,
-    ChevronRight,
+    Close,
+    ArrowLeft,
     ChevronLeft,
+    ChevronRight,
     Check,
+    Warning,
+    ServerOff,
+    Next,
+    Link,
+    File,
+    Drop,
+    Sort,
+    Stats,
+    Eye,
+    Retry,
+    Bolt,
+    Audio,
+    Speed,
+    Wand,
+    Hd,
     Spinner,
-    PlayCircle,
-    History,
 }
 
 impl Icon {
@@ -42,84 +60,124 @@ impl Icon {
 
     fn svg(self) -> String {
         let body = match self {
-            Icon::Play => path("M8 5v14l11-7z"),
-            Icon::Pause => path("M6 19h4V5H6v14zm8-14v14h4V5h-4z"),
-            Icon::Replay => path(REPLAY),
-            // même flèche, en miroir
-            Icon::Forward => format!(r#"<g transform="translate(24 0) scale(-1 1)">{}</g>"#, path(REPLAY)),
-            Icon::VolumeUp => path(
-                "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
-            ),
-            Icon::VolumeDown => path("M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z"),
-            Icon::VolumeOff => path(
-                "M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z",
-            ),
-            Icon::Fullscreen => path("M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"),
-            Icon::FullscreenExit => path("M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"),
-            Icon::Tune => path(
-                "M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z",
-            ),
-            Icon::Subtitles => path(
-                "M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM4 12h4v2H4v-2zm10 6H4v-2h10v2zm6 0h-4v-2h4v2zm0-4H10v-2h10v2z",
-            ),
-            Icon::Folder => path("M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"),
-            Icon::Link => path(
-                "M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z",
-            ),
-            Icon::Close => path(
-                "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
-            ),
-            Icon::Minimize => path("M6 11h12v2H6z"),
-            Icon::Maximize => path("M18 4H6c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H6V6h12v12z"),
-            Icon::Restore => path(
-                "M3 5H1v16c0 1.1.9 2 2 2h16v-2H3V5zm18-4H7c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V3c0-1.1-.9-2-2-2zm0 16H7V3h14v14z",
-            ),
-            Icon::ChevronRight => path("M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"),
-            Icon::ChevronLeft => path("M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"),
-            Icon::Check => path("M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"),
-            Icon::Spinner => r##"<circle cx="12" cy="12" r="9" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="38 100"/>"##.into(),
-            Icon::PlayCircle => path(
-                "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z",
-            ),
-            Icon::History => path(
-                "M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z",
-            ),
+            Icon::Home => r##"<path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/>"##,
+            Icon::Logo => {
+                r##"<path d="M9.5 6a2.5 2.5 0 0 1 5 0"/><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M8.5 20h7"/><path d="M10.4 9.4v5.2l4.5-2.6z" fill="#fff" stroke="none"/>"##
+            }
+            Icon::Search => r##"<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>"##,
+            Icon::Film => {
+                r##"<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M8 4.5v15M16 4.5v15M3.5 9.5H8M3.5 14.5H8M16 9.5h4.5M16 14.5h4.5"/>"##
+            }
+            Icon::Tv => r##"<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>"##,
+            Icon::Star => r##"<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.5 9.7l5.9-.8z"/>"##,
+            Icon::Folder => {
+                r##"<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"##
+            }
+            Icon::Play => {
+                r##"<path d="M8 5.2v13.6a.6.6 0 0 0 .9.5l11-6.8a.6.6 0 0 0 0-1L8.9 4.7a.6.6 0 0 0-.9.5z" fill="#fff" stroke="none"/>"##
+            }
+            Icon::Pause => {
+                r##"<rect x="6" y="5" width="4.2" height="14" rx="1" fill="#fff" stroke="none"/><rect x="13.8" y="5" width="4.2" height="14" rx="1" fill="#fff" stroke="none"/>"##
+            }
+            Icon::Back10 => {
+                r##"<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5"/><path d="M4 4v4.5h4.5"/><path d="M9.6 11.3l1.1-.8v5" stroke-width="1.4"/><ellipse cx="13.9" cy="12.9" rx="1.45" ry="2.35" stroke-width="1.4"/>"##
+            }
+            Icon::Fwd10 => {
+                r##"<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M20 4v4.5h-4.5"/><path d="M9.6 11.3l1.1-.8v5" stroke-width="1.4"/><ellipse cx="13.9" cy="12.9" rx="1.45" ry="2.35" stroke-width="1.4"/>"##
+            }
+            Icon::Volume => {
+                r##"<path d="M4 9.5v5h3.5l4.5 4v-13l-4.5 4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>"##
+            }
+            Icon::Mute => r##"<path d="M4 9.5v5h3.5l4.5 4v-13l-4.5 4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>"##,
+            Icon::Subtitles => {
+                r##"<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 15h4M13.5 15H17M7 11.5h2.5M12 11.5h5"/>"##
+            }
+            Icon::Settings => {
+                r##"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>"##
+            }
+            Icon::Fullscreen => r##"<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>"##,
+            Icon::FullscreenExit => r##"<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>"##,
+            Icon::Minimize => r##"<path d="M6 12h12"/>"##,
+            Icon::Maximize => r##"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"##,
+            Icon::Close => r##"<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>"##,
+            Icon::ArrowLeft => r##"<path d="M19 12H5M11 6l-6 6 6 6"/>"##,
+            Icon::ChevronLeft => r##"<path d="M14.5 6l-6 6 6 6"/>"##,
+            Icon::ChevronRight => r##"<path d="M9.5 6l6 6-6 6"/>"##,
+            Icon::Check => r##"<path d="M5 12.5l4.5 4.5L19 7.5"/>"##,
+            Icon::Warning => r##"<path d="M12 4l9 15.5H3z"/><path d="M12 10v4.5M12 17.2v.3"/>"##,
+            Icon::ServerOff => {
+                r##"<rect x="4" y="4.5" width="16" height="6" rx="1.5"/><rect x="4" y="13.5" width="16" height="6" rx="1.5"/><path d="M7.5 7.5h.01M7.5 16.5h.01M3 3l18 18"/>"##
+            }
+            Icon::Next => r##"<path d="M6 5.5v13l9-6.5z" fill="#fff" stroke="none"/><path d="M18 5.5v13"/>"##,
+            Icon::Link => {
+                r##"<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>"##
+            }
+            Icon::File => {
+                r##"<path d="M7 3.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9.5A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M10.5 11v5l4-2.5z"/>"##
+            }
+            Icon::Drop => r##"<path d="M12 4v10M7.5 10l4.5 4.5 4.5-4.5M4.5 18.5h15"/>"##,
+            Icon::Sort => r##"<path d="M7 5v14M3.5 15.5L7 19l3.5-3.5M17 19V5M13.5 8.5L17 5l3.5 3.5"/>"##,
+            Icon::Stats => r##"<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>"##,
+            Icon::Eye => {
+                r##"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>"##
+            }
+            Icon::Retry => r##"<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M20 4v4.5h-4.5"/>"##,
+            Icon::Bolt => r##"<path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/>"##,
+            Icon::Audio => r##"<path d="M5 10v4M9 6v12M13 9v6M17 4v16M21 10v4"/>"##,
+            Icon::Speed => r##"<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13l4-5"/>"##,
+            Icon::Wand => r##"<path d="M5 19L16 8M14 6l4 4M18 14v4M16 16h4M7 4v3M5.5 5.5h3"/>"##,
+            Icon::Hd => {
+                r##"<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 9.5v5M10.5 9.5v5M7 12h3.5M13.5 9.5v5h1.5a2.5 2.5 0 0 0 0-5z"/>"##
+            }
+            Icon::Spinner => r##"<circle cx="12" cy="12" r="9" stroke-width="2.5" stroke-dasharray="38 100"/>"##,
         };
-        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">{body}</svg>"#)
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##
+        )
     }
 
-    pub const ALL: [Icon; 23] = [
+    pub const ALL: [Icon; 40] = [
+        Icon::Home,
+        Icon::Logo,
+        Icon::Search,
+        Icon::Film,
+        Icon::Tv,
+        Icon::Star,
+        Icon::Folder,
         Icon::Play,
         Icon::Pause,
-        Icon::Replay,
-        Icon::Forward,
-        Icon::VolumeUp,
-        Icon::VolumeDown,
-        Icon::VolumeOff,
+        Icon::Back10,
+        Icon::Fwd10,
+        Icon::Volume,
+        Icon::Mute,
+        Icon::Subtitles,
+        Icon::Settings,
         Icon::Fullscreen,
         Icon::FullscreenExit,
-        Icon::Tune,
-        Icon::Subtitles,
-        Icon::Folder,
-        Icon::Link,
-        Icon::Close,
         Icon::Minimize,
         Icon::Maximize,
-        Icon::Restore,
-        Icon::ChevronRight,
+        Icon::Close,
+        Icon::ArrowLeft,
         Icon::ChevronLeft,
+        Icon::ChevronRight,
         Icon::Check,
+        Icon::Warning,
+        Icon::ServerOff,
+        Icon::Next,
+        Icon::Link,
+        Icon::File,
+        Icon::Drop,
+        Icon::Sort,
+        Icon::Stats,
+        Icon::Eye,
+        Icon::Retry,
+        Icon::Bolt,
+        Icon::Audio,
+        Icon::Speed,
+        Icon::Wand,
+        Icon::Hd,
         Icon::Spinner,
-        Icon::PlayCircle,
-        Icon::History,
     ];
-}
-
-const REPLAY: &str =
-    "M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z";
-
-fn path(d: &str) -> String {
-    format!(r##"<path fill="#fff" d="{d}"/>"##)
 }
 
 pub struct Assets;

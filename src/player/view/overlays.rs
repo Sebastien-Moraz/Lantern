@@ -12,8 +12,8 @@ impl Player {
             let i = match kind {
                 Flash::Play => Icon::Play,
                 Flash::Pause => Icon::Pause,
-                Flash::Back => Icon::Replay,
-                Flash::Fwd => Icon::Forward,
+                Flash::Back => Icon::Back10,
+                Flash::Fwd => Icon::Fwd10,
             };
             div()
                 .size(px(76.))
@@ -127,7 +127,7 @@ impl Player {
                 .bg(rgb(0x5c3a00))
                 .text_sm()
                 .child(div().flex_1().child(msg))
-                .child(icon_button("close-banner", Icon::Close, 16.).on_click(cx.listener(|this, _, _, cx| {
+                .child(round_icon_button("close-banner", Icon::Close, 16.).on_click(cx.listener(|this, _, _, cx| {
                     this.banner_closed = true;
                     cx.notify();
                 }))),

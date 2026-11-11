@@ -599,6 +599,20 @@ impl Browser {
         self.images.get(&url?)
     }
 
+    /// Titre de la page affichée (barre de titre de la fenêtre).
+    pub fn page_title(&self) -> String {
+        if self.client.is_none() {
+            return "Connexion".into();
+        }
+        match self.stack.last() {
+            None => "Accueil".into(),
+            Some(Page::Library { lib, .. }) => lib.name.clone(),
+            Some(Page::Series { series, .. }) => series.name.clone(),
+            Some(Page::Detail { item }) => item.name.clone(),
+            Some(Page::Search { .. }) => "Rechercher".into(),
+        }
+    }
+
     pub fn client_for_playback(&self) -> Option<Client> {
         self.client.clone()
     }

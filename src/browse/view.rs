@@ -688,7 +688,7 @@ impl Browser {
             .child(
                 pill_button(
                     "play",
-                    if resume > 5. { Icon::Replay } else { Icon::Play },
+                    if resume > 5. { Icon::Back10 } else { Icon::Play },
                     if resume > 5. { "Depuis le début" } else { "Lire" },
                     resume <= 5.,
                 )

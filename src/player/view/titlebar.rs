@@ -7,23 +7,25 @@ impl Player {
     /// double-clic pour maximiser, clic droit pour le menu du compositeur.
     pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controls = window.window_controls();
-        let title =
-            if self.st.idle || self.st.title.is_empty() { "Lecteur".to_string() } else { self.st.title.clone() };
+        // titre centré : le média en lecture, sinon la page affichée
+        let title = if self.st.idle || self.st.title.is_empty() {
+            self.browser.read(cx).page_title()
+        } else {
+            self.st.title.clone()
+        };
 
         div()
             .id("titlebar")
+            .relative()
             .h(px(38.))
             .flex_none()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_4()
-            .pl_4()
-            .pr_2()
-            .bg(rgb(0x18181b))
+            .gap_2()
+            .pl_3()
+            .bg(theme::c(theme::S0))
             .border_b_1()
-            .border_color(rgb(0x2c2c31))
-            .text_color(white())
+            .border_color(theme::c(theme::LINE))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.should_move = true))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.should_move = false))
             .on_mouse_down_out(cx.listener(|this, _, _, _| this.should_move = false))
@@ -40,37 +42,47 @@ impl Player {
                     window.zoom_window();
                 }
             })
+            .child(icon(Icon::Logo, 20.).text_color(theme::c(theme::LANTERN)))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::EXTRA_BOLD).child("Lantern"))
+            // titre centré sur toute la largeur (sous les boutons)
             .child(
                 div()
+                    .absolute()
+                    .left(px(140.))
+                    .right(px(140.))
+                    .top_0()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(icon(Icon::PlayCircle, 16.).text_color(accent()))
-                    .child(div().truncate().text_sm().text_color(white().opacity(0.7)).child(title)),
+                    .justify_center()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::c(theme::T2))
+                            .child(title),
+                    ),
             )
             .child(
                 div()
+                    .ml_auto()
+                    .h_full()
                     .flex()
                     .flex_none()
-                    .gap_1()
                     .when(controls.fullscreen, |d| {
                         d.child(
-                            window_button("w-fullscreen", Icon::Fullscreen, None)
+                            window_button("w-fullscreen", Icon::Fullscreen, false)
                                 .on_click(|_, w, _| w.toggle_fullscreen()),
                         )
                     })
                     .when(controls.minimize, |d| {
-                        d.child(window_button("w-min", Icon::Minimize, None).on_click(|_, w, _| w.minimize_window()))
+                        d.child(window_button("w-min", Icon::Minimize, false).on_click(|_, w, _| w.minimize_window()))
                     })
                     .when(controls.maximize, |d| {
-                        let i = if window.is_maximized() { Icon::Restore } else { Icon::Maximize };
-                        d.child(window_button("w-max", i, None).on_click(|_, w, _| w.zoom_window()))
+                        d.child(window_button("w-max", Icon::Maximize, false).on_click(|_, w, _| w.zoom_window()))
                     })
-                    .child(
-                        window_button("w-close", Icon::Close, Some(rgb(0xe5484d).into()))
-                            .on_click(|_, w, _| w.remove_window()),
-                    ),
+                    .child(window_button("w-close", Icon::Close, true).on_click(|_, w, _| w.remove_window())),
             )
     }
 
@@ -100,7 +112,7 @@ impl Player {
                 cx.notify();
             }))
             .child(
-                icon_button("back-to-catalog", Icon::ChevronLeft, 30.)
+                round_icon_button("back-to-catalog", Icon::ChevronLeft, 30.)
                     .on_click(cx.listener(|this, _, window, cx| this.close_media(&CloseMedia, window, cx))),
             )
             .child(

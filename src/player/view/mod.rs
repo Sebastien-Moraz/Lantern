@@ -104,7 +104,13 @@ impl Render for Player {
         self.redraws += 1;
         // Mode direct : la vidéo est sous la fenêtre, GPUI laisse la zone transparente.
         let see_through = !self.st.idle && self.mpv.as_ref().is_some_and(|m| m.is_direct());
-        let video_bg = if see_through { transparent_black() } else { black() };
+        let video_bg = if see_through {
+            transparent_black()
+        } else if self.st.idle {
+            theme::c(theme::BG)
+        } else {
+            black()
+        };
         // coins arrondis du bas de la fenêtre, que la vidéo doit suivre (rayon intérieur,
         // dans la bordure de 1 px)
         let video_corners = match window.window_decorations() {
@@ -166,6 +172,9 @@ impl Render for Player {
             .size_full()
             .flex()
             .flex_col()
+            .font(theme::font())
+            .text_size(px(14.))
+            .text_color(theme::c(theme::T1))
             .bg(video_bg)
             .when(!fullscreen, |d| d.child(self.titlebar(window, cx)))
             .children(self.degraded_banner(cx))

@@ -30,6 +30,7 @@ use gpui::{
 use crate::icons::Icon;
 use crate::mpv::{Change, Mpv, Track, TrackKind};
 use crate::ui::format::*;
+use crate::ui::theme;
 use crate::ui::widgets::*;
 use crate::ui::window_frame::*;
 use crate::{desktop, gpu, shaders};

@@ -65,7 +65,7 @@ impl Player {
                         this.menu = Menu::Closed;
                         this.toggle_stats(&ToggleStats, w, cx);
                     }))
-                    .child(icon(Icon::Tune, 20.))
+                    .child(icon(Icon::Settings, 20.))
                     .child(div().flex_1().child("Statistiques"))
                     .child(div().text_sm().text_color(white().opacity(0.6)).child(if self.show_stats {
                         "Affichées (I)"
@@ -76,16 +76,16 @@ impl Player {
                 let quality_row = self
                     .jellyfin
                     .as_ref()
-                    .map(|_| row("m-quality", Icon::Tune, "Qualité", self.quality_label(), Menu::Quality, cx));
+                    .map(|_| row("m-quality", Icon::Settings, "Qualité", self.quality_label(), Menu::Quality, cx));
                 quality_row
                     .into_iter()
                     .chain([
                         stats_row,
-                        row("m-shaders", Icon::Tune, "Shaders", self.shaders_label(), Menu::Shaders, cx),
-                        row("m-speed", Icon::PlayCircle, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
+                        row("m-shaders", Icon::Settings, "Shaders", self.shaders_label(), Menu::Shaders, cx),
+                        row("m-speed", Icon::Play, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
                         row(
                             "m-audio",
-                            Icon::VolumeUp,
+                            Icon::Volume,
                             "Audio",
                             current(TrackKind::Audio).unwrap_or("—".into()),
                             Menu::Audio,

@@ -125,16 +125,16 @@ impl Player {
     pub(super) fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let v = if self.st.muted { 0. } else { (self.st.volume / 100.).clamp(0., 1.) as f32 };
         let vol_icon = match v {
-            0.0 => Icon::VolumeOff,
-            v if v < 0.5 => Icon::VolumeDown,
-            _ => Icon::VolumeUp,
+            0.0 => Icon::Mute,
+            v if v < 0.5 => Icon::Volume,
+            _ => Icon::Volume,
         };
         let record = self.vol_bounds.clone();
         div()
             .flex()
             .items_center()
             .child(
-                icon_button("mute", vol_icon, 24.)
+                round_icon_button("mute", vol_icon, 24.)
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_mute(&ToggleMute, w, cx))),
             )
             .child(
@@ -214,15 +214,15 @@ impl Player {
                     .items_center()
                     .gap_1()
                     .child(
-                        icon_button("play", if st.paused { Icon::Play } else { Icon::Pause }, 30.)
+                        round_icon_button("play", if st.paused { Icon::Play } else { Icon::Pause }, 30.)
                             .on_click(cx.listener(|this, _, w, cx| this.play_pause(&PlayPause, w, cx))),
                     )
                     .child(
-                        skip_button("back10", Icon::Replay)
+                        skip_button("back10", Icon::Back10)
                             .on_click(cx.listener(|this, _, w, cx| this.seek_back10(&SeekBack10, w, cx))),
                     )
                     .child(
-                        skip_button("fwd10", Icon::Forward)
+                        skip_button("fwd10", Icon::Fwd10)
                             .on_click(cx.listener(|this, _, w, cx| this.seek_fwd10(&SeekFwd10, w, cx))),
                     )
                     .child(self.volume_control(cx))
@@ -244,7 +244,7 @@ impl Player {
                     .child(div().flex_1())
                     .when(has_subs, |d| {
                         d.child(
-                            icon_button("subs", Icon::Subtitles, 24.)
+                            round_icon_button("subs", Icon::Subtitles, 24.)
                                 .relative()
                                 .when(subs_on, |b| {
                                     b.child(
@@ -261,19 +261,21 @@ impl Player {
                                 .on_click(cx.listener(|this, _, w, cx| this.cycle_subs(&CycleSubs, w, cx))),
                         )
                     })
-                    .child(icon_button("settings", Icon::Tune, 24.).on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = if this.menu == Menu::Closed { Menu::Main } else { Menu::Closed };
-                        this.available_shaders = shaders::available();
-                        if let Some(m) = &this.mpv {
-                            this.tracks = m.tracks();
-                        }
-                        cx.notify();
-                    })))
+                    .child(round_icon_button("settings", Icon::Settings, 24.).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.menu = if this.menu == Menu::Closed { Menu::Main } else { Menu::Closed };
+                            this.available_shaders = shaders::available();
+                            if let Some(m) = &this.mpv {
+                                this.tracks = m.tracks();
+                            }
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         icon_button(
                             "fullscreen",
                             if window.is_fullscreen() { Icon::FullscreenExit } else { Icon::Fullscreen },
-                            26.,
+                            true,
                         )
                         .on_click(|_, w, _| w.toggle_fullscreen()),
                     ),

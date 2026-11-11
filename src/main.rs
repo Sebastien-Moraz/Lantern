@@ -160,6 +160,7 @@ fn main() {
     // après select_graphics_driver (qui modifie l'environnement) : crée un thread
     jellyfin::pending::install_handlers();
     Application::new().with_assets(Assets).run(|cx: &mut App| {
+        ui::theme::load_fonts(cx);
         cx.bind_keys([
             KeyBinding::new("space", PlayPause, KEYS),
             KeyBinding::new("k", PlayPause, KEYS),

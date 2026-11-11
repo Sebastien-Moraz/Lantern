@@ -107,7 +107,10 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
-                if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
+                // PATCH gpui-demo : sans couleur propre, l'icône prend celle du texte de son
+                // parent (p.ex. la couleur de survol d'un bouton).
+                let color = style.text.color.or_else(|| Some(window.text_style().color));
+                if let Some((path, color)) = self.path.as_ref().zip(color) {
                     let transformation = self
                         .transformation
                         .as_ref()
