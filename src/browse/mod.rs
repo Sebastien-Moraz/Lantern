@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, RenderImage, Subscription, Window};
 
-use crate::jellyfin::{Client, ImageCache, Item, Session, normalize_server};
+use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Session, normalize_server};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 /// Taille d'une page de bibliothèque chargée d'un coup.
@@ -19,6 +19,19 @@ const PAGE: u32 = 120;
 pub enum BrowseEvent {
     /// Lire `item` à partir de `start` secondes.
     Play { item: Box<Item>, start: f64 },
+    /// Lire un fichier local ou une URL (page « Fichiers locaux »).
+    PlayLocal(String),
+}
+
+/// Entrée de la navigation latérale.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Nav {
+    Home,
+    Search,
+    /// Bibliothèque (son id).
+    Library(String),
+    Local,
+    Prefs,
 }
 
 #[derive(Clone, PartialEq)]
@@ -49,15 +62,19 @@ struct Home {
     next_up: Vec<Item>,
     /// Ajouts récents, par bibliothèque.
     latest: Vec<(Item, Vec<Item>)>,
+    /// Nombre de titres par bibliothèque (navigation latérale).
+    counts: std::collections::HashMap<String, u32>,
     loaded: bool,
     error: Option<String>,
 }
 
 enum Page {
-    Library { lib: Item, items: Vec<Item>, total: u32, loading: bool },
-    Series { series: Item, seasons: Vec<Item>, season: usize, episodes: Vec<Item> },
+    Library { lib: Item, items: Vec<Item>, total: u32, loading: bool, query: LibraryQuery, genres: Vec<String> },
+    Series { series: Item, seasons: Vec<Item>, season: usize, episodes: Vec<Item>, next_up: Option<Item> },
     Detail { item: Item },
     Search { results: Vec<Item>, loading: bool },
+    Local,
+    Prefs,
 }
 
 pub struct Browser {
@@ -75,6 +92,18 @@ pub struct Browser {
     warmed: std::collections::HashSet<String>,
     /// Carte survolée (réchauffage après un court délai).
     hovered: Option<String>,
+    /// Sans serveur : seulement les fichiers locaux (choisi depuis l'écran de connexion).
+    local_only: bool,
+    /// Fichiers locaux récents (relus à l'ouverture de la page).
+    recents: Vec<crate::recent::Recent>,
+    /// Numéro de la dernière frappe dans la recherche (recherche lancée après une pause).
+    search_seq: u64,
+    /// Serveur injoignable : prochain essai automatique.
+    retry_at: Option<std::time::Instant>,
+    /// Un fichier est glissé au-dessus de la page « Fichiers locaux ».
+    pub(crate) drag_over: bool,
+    /// Largeur réelle de la zone des pages (mesurée au rendu précédent).
+    pub(crate) main_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Position de défilement des rangées de l'accueil.
     row_scroll: std::cell::RefCell<std::collections::HashMap<String, gpui::ScrollHandle>>,
     _subs: Vec<Subscription>,
@@ -114,7 +143,7 @@ impl Browser {
         let server = cx.new(|cx| TextField::new("Adresse du serveur (ex. jellyfin.local:8096)", default_server, cx));
         let user = cx.new(|cx| TextField::new("Nom d'utilisateur", &session.user_name, cx));
         let password = cx.new(|cx| TextField::new("Mot de passe", "", cx).secret());
-        let search = cx.new(|cx| TextField::new("Rechercher un film, une série…", "", cx));
+        let search = cx.new(|cx| TextField::new("Rechercher un film, une série, un épisode…", "", cx).bare());
 
         let subs = vec![
             cx.subscribe(&server, |this, _, e: &TextFieldEvent, cx| {
@@ -127,10 +156,10 @@ impl Browser {
                     this.login_password(cx);
                 }
             }),
-            cx.subscribe(&search, |this, _, e: &TextFieldEvent, cx| {
-                if matches!(e, TextFieldEvent::Submit) {
-                    this.run_search(cx);
-                }
+            // recherche au fil de la frappe, après une courte pause
+            cx.subscribe(&search, |this, _, e: &TextFieldEvent, cx| match e {
+                TextFieldEvent::Submit => this.run_search(cx),
+                TextFieldEvent::Changed => this.search_soon(cx),
             }),
         ];
 
@@ -144,6 +173,12 @@ impl Browser {
             search,
             images,
             row_scroll: Default::default(),
+            main_width: Default::default(),
+            local_only: false,
+            recents: Vec::new(),
+            search_seq: 0,
+            retry_at: None,
+            drag_over: false,
             warmed: Default::default(),
             hovered: None,
             _subs: subs,
@@ -362,11 +397,19 @@ impl Browser {
                     .filter(|v| matches!(v.collection_type.as_deref(), Some("movies" | "tvshows") | None))
                     .filter_map(|v| Some((v.clone(), c.latest(&v.id, 20).ok()?)))
                     .collect();
-                Ok(Home { views, resume, next_up, latest, loaded: true, error: None })
+                let counts = views.iter().filter_map(|v| Some((v.id.clone(), c.library_count(v).ok()?))).collect();
+                Ok(Home { views, resume, next_up, latest, counts, loaded: true, error: None })
             },
-            |this, r, _| match r {
-                Ok(h) => this.home = h,
-                Err(e) => this.home.error = Some(e),
+            |this, r, cx| match r {
+                Ok(h) => {
+                    this.home = h;
+                    this.retry_at = None;
+                    this.open_start_page(cx);
+                }
+                Err(e) => {
+                    this.home.error = Some(e);
+                    this.schedule_retry(cx);
+                }
             },
         );
     }
@@ -389,29 +432,55 @@ impl Browser {
         true
     }
 
-    fn go_home(&mut self, cx: &mut Context<Self>) {
-        self.stack.clear();
-        self.nav_gen += 1;
-        self.load_home(cx);
-        cx.notify();
+    fn open_library(&mut self, lib: Item, cx: &mut Context<Self>) {
+        let id = lib.clone();
+        self.push(
+            Page::Library {
+                lib,
+                items: Vec::new(),
+                total: 0,
+                loading: true,
+                query: LibraryQuery::default(),
+                genres: Vec::new(),
+            },
+            cx,
+        );
+        self.load_library_page(cx);
+        self.fetch(
+            true,
+            cx,
+            move |c| c.library_genres(&id),
+            |this, r, _| {
+                if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
+                    *genres = g;
+                }
+            },
+        );
     }
 
-    fn open_library(&mut self, lib: Item, cx: &mut Context<Self>) {
-        self.push(Page::Library { lib: lib.clone(), items: Vec::new(), total: 0, loading: true }, cx);
+    /// Change le tri ou les filtres de la bibliothèque affichée et la recharge.
+    fn set_library_query(&mut self, change: impl FnOnce(&mut LibraryQuery), cx: &mut Context<Self>) {
+        let Some(Page::Library { items, total, query, .. }) = self.stack.last_mut() else { return };
+        change(query);
+        items.clear();
+        *total = 0;
+        self.nav_gen += 1; // ignore les pages encore en route pour l'ancienne requête
+        self.images.cancel_pending();
         self.load_library_page(cx);
+        cx.notify();
     }
 
     /// Charge la page suivante de la bibliothèque affichée.
     fn load_library_page(&mut self, cx: &mut Context<Self>) {
-        let Some(Page::Library { lib, items, .. }) = self.stack.last_mut() else { return };
-        let (lib, start) = (lib.clone(), items.len() as u32);
+        let Some(Page::Library { lib, items, query, .. }) = self.stack.last_mut() else { return };
+        let (lib, start, query) = (lib.clone(), items.len() as u32, query.clone());
         if let Some(Page::Library { loading, .. }) = self.stack.last_mut() {
             *loading = true;
         }
         self.fetch(
             true,
             cx,
-            move |c| c.library(&lib, start, PAGE),
+            move |c| c.library(&lib, &query, start, PAGE),
             |this, r, _| {
                 if let Some(Page::Library { items, total, loading, .. }) = this.stack.last_mut() {
                     *loading = false;
@@ -441,18 +510,23 @@ impl Browser {
 
     fn open_series(&mut self, series: Item, cx: &mut Context<Self>) {
         let id = series.id.clone();
-        self.push(Page::Series { series, seasons: Vec::new(), season: 0, episodes: Vec::new() }, cx);
+        self.push(Page::Series { series, seasons: Vec::new(), season: 0, episodes: Vec::new(), next_up: None }, cx);
         self.fetch(
             true,
             cx,
-            move |c| Ok((c.item(&id)?, c.seasons(&id)?)),
+            move |c| Ok((c.item(&id)?, c.seasons(&id)?, c.series_next_up(&id).ok().flatten())),
             |this, r, cx| {
-                let Ok((full, seasons)) = r else { return };
-                if let Some(Page::Series { series, seasons: s, season, .. }) = this.stack.last_mut() {
+                let Ok((full, seasons, next)) = r else { return };
+                if let Some(Page::Series { series, seasons: s, season, next_up, .. }) = this.stack.last_mut() {
                     *series = full;
-                    // première saison pas entièrement vue
-                    *season = seasons.iter().position(|s| !s.played()).unwrap_or(0);
+                    // saison du prochain épisode, sinon la première pas entièrement vue
+                    *season = next
+                        .as_ref()
+                        .and_then(|n| seasons.iter().position(|s| Some(&s.id) == n.season_id.as_ref()))
+                        .or_else(|| seasons.iter().position(|s| !s.played()))
+                        .unwrap_or(0);
                     *s = seasons;
+                    *next_up = next;
                 }
                 this.load_episodes(cx);
             },
@@ -545,16 +619,39 @@ impl Browser {
         .detach();
     }
 
-    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.stack.last(), Some(Page::Search { .. })) {
-            self.push(Page::Search { results: Vec::new(), loading: false }, cx);
+    /// Lance la recherche 250 ms après la dernière frappe.
+    fn search_soon(&mut self, cx: &mut Context<Self>) {
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_seq == seq {
+                    this.run_search(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |f, cx| f.set_text("", cx));
+        if let Some(Page::Search { results, loading }) = self.stack.last_mut() {
+            results.clear();
+            *loading = false;
         }
         self.search.read(cx).focus(window);
+        cx.notify();
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let term = self.search.read(cx).text.trim().to_string();
         if term.is_empty() {
+            if let Some(Page::Search { results, loading }) = self.stack.last_mut() {
+                results.clear();
+                *loading = false;
+            }
+            cx.notify();
             return;
         }
         if let Some(Page::Search { loading, .. }) = self.stack.last_mut() {
@@ -594,6 +691,190 @@ impl Browser {
         );
     }
 
+    // ------------------------------------------------------------ navigation latérale
+
+    /// Entrée de la navigation correspondant à la page affichée (la racine de la pile).
+    pub fn nav(&self) -> Nav {
+        match self.stack.first() {
+            None if self.local_only => Nav::Local,
+            None => Nav::Home,
+            Some(Page::Search { .. }) => Nav::Search,
+            Some(Page::Library { lib, .. }) => Nav::Library(lib.id.clone()),
+            Some(Page::Local) => Nav::Local,
+            Some(Page::Prefs) => Nav::Prefs,
+            // fiche ouverte depuis l'accueil
+            Some(_) => Nav::Home,
+        }
+    }
+
+    /// Ouvre une entrée de la navigation latérale (repart de sa racine).
+    pub fn navigate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
+        self.stack.clear();
+        self.nav_gen += 1;
+        self.images.cancel_pending();
+        match nav {
+            Nav::Home => self.load_home(cx),
+            Nav::Search => {
+                self.stack.push(Page::Search { results: Vec::new(), loading: false });
+                self.run_search(cx);
+                self.search.read(cx).focus(window);
+            }
+            Nav::Library(id) => {
+                if let Some(lib) = self.home.views.iter().find(|v| v.id == id).cloned() {
+                    self.open_library(lib, cx);
+                }
+            }
+            Nav::Local => {
+                self.recents = crate::recent::load();
+                self.stack.push(Page::Local);
+            }
+            Nav::Prefs => self.stack.push(Page::Prefs),
+        }
+        cx.notify();
+    }
+
+    /// `PLAYER_START_PAGE` (diagnostic, captures d'écran) : page ouverte au lancement,
+    /// `search:<texte>`, `library:<nom>`, `detail:<id>`, `series:<id>`, `local`, `prefs`.
+    fn open_start_page(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = std::env::var("PLAYER_START_PAGE").ok() else { return };
+        // une seule fois
+        // SAFETY : lu puis retiré sur le thread de l'interface, aucun autre thread ne le lit.
+        unsafe { std::env::remove_var("PLAYER_START_PAGE") };
+        let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
+        match kind {
+            "library" => {
+                if let Some(lib) = self.home.views.iter().find(|v| v.name.eq_ignore_ascii_case(arg)).cloned() {
+                    self.open_library(lib, cx);
+                }
+            }
+            "detail" => self.open_detail(Item { id: arg.into(), ..Default::default() }, cx),
+            "series" => self.open_series(Item { id: arg.into(), ..Default::default() }, cx),
+            "search" => {
+                self.stack.push(Page::Search { results: Vec::new(), loading: false });
+                self.search.update(cx, |f, cx| f.set_text(arg, cx));
+                self.run_search(cx);
+            }
+            "local" => {
+                self.recents = crate::recent::load();
+                self.stack.push(Page::Local);
+            }
+            "prefs" => self.stack.push(Page::Prefs),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Mode sans serveur (depuis l'écran de connexion).
+    fn use_local_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.local_only = true;
+        self.navigate(Nav::Local, window, cx);
+    }
+
+    /// Retour à l'écran de connexion (changer de serveur).
+    fn change_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.logout(cx);
+        self.local_only = false;
+        self.login.step = LoginStep::Server;
+        self.login.error = None;
+        self.login.server.read(cx).focus(window);
+    }
+
+    // ------------------------------------------------------------ fichiers locaux
+
+    fn play_local(&mut self, source: String, cx: &mut Context<Self>) {
+        cx.emit(BrowseEvent::PlayLocal(source));
+    }
+
+    /// Ouvre le sélecteur de fichiers du bureau.
+    fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Ouvrir une vidéo".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| this.play_local(p.to_string_lossy().into_owned(), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Lit l'URL (ou le chemin) du presse-papiers.
+    fn paste_url(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let text = text.lines().next().unwrap_or("").trim().to_string();
+        if !text.is_empty() {
+            self.play_local(text, cx);
+        }
+    }
+
+    fn remove_recent(&mut self, source: &str, cx: &mut Context<Self>) {
+        crate::recent::remove(source);
+        self.recents = crate::recent::load();
+        cx.notify();
+    }
+
+    /// Relu après une lecture (la liste a changé).
+    pub fn refresh_recents(&mut self, cx: &mut Context<Self>) {
+        self.recents = crate::recent::load();
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ serveur injoignable
+
+    /// Nouvel essai de l'accueil dans 15 s (compte à rebours affiché).
+    fn schedule_retry(&mut self, cx: &mut Context<Self>) {
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+        let at = std::time::Instant::now() + DELAY;
+        self.retry_at = Some(at);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let go = this.update(cx, |this, cx| {
+                    if this.retry_at != Some(at) {
+                        return None; // annulé ou remplacé
+                    }
+                    cx.notify(); // compte à rebours
+                    Some(std::time::Instant::now() >= at)
+                });
+                match go {
+                    Ok(Some(true)) => {
+                        let _ = this.update(cx, |this, cx| this.retry_now(cx));
+                        return;
+                    }
+                    Ok(Some(false)) => {}
+                    _ => return,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn retry_now(&mut self, cx: &mut Context<Self>) {
+        self.retry_at = None;
+        self.home.error = None;
+        self.home.loaded = false;
+        self.load_home(cx);
+        cx.notify();
+    }
+
+    /// Marque une saison entière vue (ou non vue), puis relit la série.
+    fn set_season_played(&mut self, season_id: String, played: bool, cx: &mut Context<Self>) {
+        self.fetch(
+            true,
+            cx,
+            move |c| c.set_played(&season_id, played),
+            |this, _, cx| {
+                this.load_episodes(cx);
+                this.load_home(cx);
+            },
+        );
+    }
+
     /// Image prête ou `None` (chargement lancé).
     fn image(&self, url: Option<String>) -> Option<Arc<RenderImage>> {
         self.images.get(&url?)
@@ -601,8 +882,11 @@ impl Browser {
 
     /// Titre de la page affichée (barre de titre de la fenêtre).
     pub fn page_title(&self) -> String {
-        if self.client.is_none() {
+        if self.client.is_none() && !self.local_only {
             return "Connexion".into();
+        }
+        if self.home.error.is_some() && self.stack.is_empty() {
+            return "Serveur injoignable".into();
         }
         match self.stack.last() {
             None => "Accueil".into(),
@@ -610,6 +894,8 @@ impl Browser {
             Some(Page::Series { series, .. }) => series.name.clone(),
             Some(Page::Detail { item }) => item.name.clone(),
             Some(Page::Search { .. }) => "Rechercher".into(),
+            Some(Page::Local) => "Fichiers locaux".into(),
+            Some(Page::Prefs) => "Préférences".into(),
         }
     }
 

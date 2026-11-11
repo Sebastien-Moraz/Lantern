@@ -24,10 +24,13 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Champs demandés pour les listes (affiches, avancement) : sans les résumés, que les
 /// grilles n'affichent pas (une bibliothèque de 1 000 films pèse bien moins lourd).
 const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
+/// Pour « Reprendre » et « À suivre » (le premier élément sert d'en-tête à l'accueil).
+const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
 /// Les épisodes affichent leur résumé dans la liste.
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
 /// Champs demandés pour une fiche détaillée.
-const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview,Genres,MediaSources,OfficialRating,Trickplay";
+const DETAIL_FIELDS: &str =
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path";
 
 /// Ce qui est mémorisé entre deux lancements.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -83,6 +86,16 @@ fn random_id() -> String {
         let _ = f.read_exact(&mut b);
     }
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Types d'éléments listés dans une bibliothèque.
+fn library_types(library: &Item) -> &'static str {
+    match library.collection_type.as_deref() {
+        Some("movies") => "Movie",
+        Some("tvshows") => "Series",
+        Some("boxsets") => "BoxSet",
+        _ => "Movie,Series,Video,Folder,BoxSet",
+    }
 }
 
 /// Nom de la machine, affiché dans Jellyfin (appareils, sessions). Jamais vide :
@@ -271,14 +284,14 @@ impl Client {
     /// En cours de visionnage (« Reprendre »).
     pub fn resume(&self, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
-        let q = [("userId", self.user()), ("limit", &limit), ("fields", LIST_FIELDS), ("mediaTypes", "Video")];
+        let q = [("userId", self.user()), ("limit", &limit), ("fields", RESUME_FIELDS), ("mediaTypes", "Video")];
         Ok(self.get_json::<ItemsResult>("/UserItems/Resume", &q)?.items)
     }
 
     /// Prochains épisodes des séries en cours (« À suivre »).
     pub fn next_up(&self, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
-        let q = [("userId", self.user()), ("limit", &limit), ("fields", LIST_FIELDS), ("enableResumable", "false")];
+        let q = [("userId", self.user()), ("limit", &limit), ("fields", RESUME_FIELDS), ("enableResumable", "false")];
         Ok(self.get_json::<ItemsResult>("/Shows/NextUp", &q)?.items)
     }
 
@@ -290,27 +303,59 @@ impl Client {
     }
 
     /// Contenu d'une bibliothèque : films ou séries, triés par nom.
-    pub fn library(&self, library: &Item, start: u32, limit: u32) -> Result<ItemsResult> {
-        let types = match library.collection_type.as_deref() {
-            Some("movies") => "Movie",
-            Some("tvshows") => "Series",
-            Some("boxsets") => "BoxSet",
-            _ => "Movie,Series,Video,Folder,BoxSet",
+    pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
+        let (sort_by, natural_ascending) = match query.sort {
+            Sort::Name => ("SortName", true),
+            Sort::DateAdded => ("DateCreated,SortName", false),
+            Sort::Year => ("ProductionYear,PremiereDate,SortName", false),
         };
+        let ascending = natural_ascending != query.reversed;
         let (start, limit) = (start.to_string(), limit.to_string());
-        let q = [
+        let mut q = vec![
             ("userId", self.user()),
             ("parentId", library.id.as_str()),
-            ("includeItemTypes", types),
+            ("includeItemTypes", library_types(library)),
             ("recursive", "true"),
-            ("sortBy", "SortName"),
-            ("sortOrder", "Ascending"),
+            ("sortBy", sort_by),
+            ("sortOrder", if ascending { "Ascending" } else { "Descending" }),
             ("fields", LIST_FIELDS),
             ("startIndex", &start),
             ("limit", &limit),
             ("enableTotalRecordCount", "true"),
         ];
+        if query.unplayed_only {
+            q.push(("isPlayed", "false"));
+        }
+        if let Some(g) = &query.genre {
+            q.push(("genres", g.as_str()));
+        }
         self.get_json("/Items", &q)
+    }
+
+    /// Nombre de titres d'une bibliothèque (films ou séries).
+    pub fn library_count(&self, library: &Item) -> Result<u32> {
+        let q = [
+            ("userId", self.user()),
+            ("parentId", library.id.as_str()),
+            ("includeItemTypes", library_types(library)),
+            ("recursive", "true"),
+            ("limit", "0"),
+            ("enableTotalRecordCount", "true"),
+        ];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.total_record_count)
+    }
+
+    /// Genres présents dans une bibliothèque (puces de filtre).
+    pub fn library_genres(&self, library: &Item) -> Result<Vec<String>> {
+        let q =
+            [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", library_types(library))];
+        Ok(self.get_json::<QueryFilters>("/Items/Filters", &q)?.genres)
+    }
+
+    /// Prochain épisode à voir d'une série (« Reprendre S01E06 »).
+    pub fn series_next_up(&self, series_id: &str) -> Result<Option<Item>> {
+        let q = [("userId", self.user()), ("seriesId", series_id), ("limit", "1"), ("fields", LIST_FIELDS)];
+        Ok(self.get_json::<ItemsResult>("/Shows/NextUp", &q)?.items.into_iter().next())
     }
 
     /// Intro, générique, résumé… repérés par le serveur, triés par début.

@@ -1,0 +1,158 @@
+//! Fichiers locaux : ouvrir un fichier, coller une URL, zone de dépôt, récents.
+
+use gpui::{AnyElement, Context, ExternalPaths, FontWeight, SharedString, div, prelude::*, px, svg};
+
+use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
+use crate::browse::Browser;
+use crate::icons::Icon;
+use crate::recent;
+use crate::ui::theme::{LINE, S1, S2, S3, T2, accent, c};
+use crate::ui::widgets::{Btn, button, icon_button};
+
+impl Browser {
+    pub(super) fn local_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let drop_on = self.drag_over;
+        let drop_zone = div()
+            .id("drop-zone")
+            .mt_4()
+            .p_8()
+            .rounded(px(12.))
+            .border(px(1.5))
+            .border_color(if drop_on { accent() } else { c(LINE) })
+            .bg(c(S1))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .text_color(c(T2))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drag_over = false;
+                if let Some(p) = paths.paths().first() {
+                    this.play_local(p.to_string_lossy().into_owned(), cx);
+                }
+            }))
+            .on_drag_move(cx.listener(|this, _: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                if !this.drag_over {
+                    this.drag_over = true;
+                    cx.notify();
+                }
+            }))
+            .child(svg().path(Icon::Drop.path()).size(px(24.)).flex_none())
+            .child(div().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("Glisse une vidéo ici"))
+            .child(
+                div().text_size(px(13.)).child("MKV, MP4, WebM, AVI… ou un fichier de sous-titres pendant la lecture"),
+            );
+
+        let recents: Vec<AnyElement> = self
+            .recents
+            .iter()
+            .map(|r| {
+                let (play, remove) = (r.source.clone(), r.source.clone());
+                let url = recent::is_url(&r.source);
+                div()
+                    .id(SharedString::from(format!("recent-{}", r.source)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pr(px(6.))
+                    .rounded(px(8.))
+                    .hover(|s| s.bg(c(S2)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("recent-open-{}", r.source)))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .px_3()
+                            .py(px(10.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.play_local(play.clone(), cx)))
+                            .child(
+                                div()
+                                    .size(px(40.))
+                                    .flex_none()
+                                    .rounded(px(8.))
+                                    .bg(c(S3))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(c(T2))
+                                    .child(svg().path(if url { Icon::Link } else { Icon::File }.path()).size(px(20.))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(recent::display_name(&r.source)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(discreet())
+                                            .child(recent::location(&r.source)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(discreet())
+                                    .child(recent::when(r.opened)),
+                            ),
+                    )
+                    .child(
+                        icon_button(SharedString::from(format!("recent-rm-{}", r.source)), Icon::Close, false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_recent(&remove, cx))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("local")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(PAD_X))
+            .pt(px(PAD_TOP))
+            .pb(px(PAD_BOTTOM))
+            .child(
+                div()
+                    .max_w(px(850.))
+                    .flex()
+                    .flex_col()
+                    .child(page_title("Fichiers locaux"))
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_color(secondary())
+                            .child("Lis une vidéo de cet ordinateur ou un flux réseau, sans passer par le serveur."),
+                    )
+                    .child(
+                        div()
+                            .mt_5()
+                            .flex()
+                            .gap(px(10.))
+                            .child(
+                                button("open-file", Btn::Primary, Some(Icon::Folder), "Ouvrir un fichier…")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx))),
+                            )
+                            .child(
+                                button("paste-url", Btn::Secondary, Some(Icon::Link), "Coller une URL")
+                                    .on_click(cx.listener(|this, _, _, cx| this.paste_url(cx))),
+                            ),
+                    )
+                    .child(drop_zone)
+                    .when(!recents.is_empty(), |d| {
+                        d.child(div().mt_8().mb_2().child(section_title("Récents"))).children(recents)
+                    }),
+            )
+            .into_any_element()
+    }
+}

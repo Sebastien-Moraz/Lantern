@@ -1,0 +1,218 @@
+//! Connexion à Jellyfin : adresse du serveur, Quick Connect (code à valider depuis un
+//! appareil déjà connecté) ou nom d'utilisateur et mot de passe.
+
+use gpui::{AnyElement, Context, Div, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px};
+
+use crate::browse::{Browser, LoginStep};
+use crate::icons::Icon;
+use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, T2, T3, c};
+use crate::ui::widgets::{Btn, button, icon, mini_spinner};
+
+/// Libellé de champ (12 px, gras, secondaire).
+fn label(text: &str) -> Div {
+    div().mb(px(6.)).text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(T2)).child(text.to_string())
+}
+
+/// Message d'erreur (fond rouge sombre, icône).
+pub(super) fn error_box(text: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(px(10.))
+        .rounded(px(8.))
+        .bg(c(0x2A1318))
+        .border_1()
+        .border_color(c(0x5A222C))
+        .text_color(c(0xFFB9C0))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(icon(Icon::Warning, 16.).text_color(c(ERR)))
+        .child(div().flex_1().min_w_0().child(text))
+}
+
+/// « 482913 » → « 482 913 ».
+fn spaced_code(code: &str) -> String {
+    if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.to_string() }
+}
+
+impl Browser {
+    pub(super) fn login_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let l = &self.login;
+        let server_name = self.session.server_name.clone();
+        let (title, sub) = match &l.step {
+            LoginStep::QuickConnect { .. } => ("Quick Connect", "Valide ce code depuis un appareil déjà connecté."),
+            LoginStep::Password => ("Connexion à Jellyfin", "Saisis tes identifiants."),
+            LoginStep::Server => ("Connexion à Jellyfin", "Indique ton serveur, puis choisis comment te connecter."),
+        };
+        let error = l.error.clone().map(error_box);
+
+        let body: AnyElement = match &l.step {
+            LoginStep::Server => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().child(label("Adresse du serveur")).child(l.server.clone()))
+                .children(error)
+                .child(
+                    button("qc", Btn::Primary, Some(Icon::Bolt), if l.busy { "Connexion…" } else { "Quick Connect" })
+                        .w_full()
+                        .h(px(44.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.login.busy {
+                                this.start_quick_connect(cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(T3))
+                        .child(div().flex_1().h(px(1.)).bg(c(LINE)))
+                        .child("ou")
+                        .child(div().flex_1().h(px(1.)).bg(c(LINE))),
+                )
+                .child(
+                    button("to-password", Btn::Secondary, None, "Nom d'utilisateur et mot de passe")
+                        .w_full()
+                        .h(px(44.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.login.step = LoginStep::Password;
+                            this.login.error = None;
+                            this.login.user.read(cx).focus(window);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div().text_size(px(12.)).text_color(c(T3)).text_center().child(
+                        "Quick Connect : aucun mot de passe à saisir, tu valides depuis un appareil déjà connecté.",
+                    ),
+                )
+                .into_any_element(),
+            LoginStep::QuickConnect { code } => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .pt_3()
+                        .pb_1()
+                        .text_center()
+                        .text_size(px(60.))
+                        .line_height(px(60.))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .child(spaced_code(code)),
+                )
+                .child(div().text_center().text_color(c(T2)).child(format!(
+                    "Sur un appareil déjà connecté à {}, ouvre Paramètres › Quick Connect et saisis ce code.",
+                    if server_name.is_empty() { "Jellyfin".to_string() } else { server_name }
+                )))
+                .child(
+                    div()
+                        .h(px(40.))
+                        .rounded(px(8.))
+                        .bg(c(S2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(mini_spinner("qc-wait"))
+                        .child("En attente de validation…"),
+                )
+                .child(button("qc-cancel", Btn::Secondary, None, "Annuler").w_full().h(px(44.)).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.login.attempt += 1;
+                        this.login.busy = false;
+                        this.login.step = LoginStep::Server;
+                        cx.notify();
+                    },
+                )))
+                .into_any_element(),
+            LoginStep::Password => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().child(label("Nom d'utilisateur")).child(l.user.clone()))
+                .child(div().child(label("Mot de passe")).child(l.password.clone()))
+                .children(error)
+                .child(
+                    button("pw-login", Btn::Primary, None, if l.busy { "Connexion…" } else { "Se connecter" })
+                        .w_full()
+                        .h(px(44.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.login.busy {
+                                this.login_password(cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("pw-server", Btn::Ghost, Some(Icon::ChevronLeft), "Changer de serveur")
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.login.step = LoginStep::Server;
+                                    this.login.error = None;
+                                    this.login.server.read(cx).focus(window);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            button("pw-qc", Btn::Ghost, Some(Icon::Bolt), "Quick Connect")
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| this.start_quick_connect(cx))),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id("login")
+            .size_full()
+            .overflow_y_scroll()
+            .p_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(linear_gradient(160., linear_color_stop(c(0x0F1D26), 0.), linear_color_stop(c(BG), 1.)))
+            .child(
+                div()
+                    .w(px(420.))
+                    .p_8()
+                    .rounded(px(14.))
+                    .bg(c(S1))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div().flex().items_center().gap_3().child(icon(Icon::Logo, 64.).text_color(c(LANTERN))).child(
+                            div()
+                                .flex_1()
+                                .child(div().text_size(px(22.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
+                                .child(div().text_size(px(13.)).text_color(c(T2)).child(sub)),
+                        ),
+                    )
+                    .child(body),
+            )
+            // sans serveur : lecture de fichiers locaux seulement
+            .child(
+                button("local-only", Btn::Ghost, Some(Icon::Folder), "Lire un fichier local sans serveur")
+                    .mt_4()
+                    .text_color(c(T2))
+                    .on_click(cx.listener(|this, _, window, cx| this.use_local_only(window, cx))),
+            )
+            .into_any_element()
+    }
+}

@@ -6,8 +6,10 @@
 
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window, div,
-    prelude::*, px, rgb, white,
+    prelude::*, px,
 };
+
+use super::theme::{BG, ERR, LINE, T1, T3, accent, c};
 
 pub enum TextFieldEvent {
     Changed,
@@ -19,6 +21,10 @@ pub struct TextField {
     placeholder: SharedString,
     /// Mot de passe : affiché en points.
     secret: bool,
+    /// Sans cadre ni fond : intégré dans un conteneur (barre de recherche).
+    bare: bool,
+    /// Valeur refusée (bordure rouge).
+    pub invalid: bool,
     focus: FocusHandle,
 }
 
@@ -32,7 +38,19 @@ impl Focusable for TextField {
 
 impl TextField {
     pub fn new(placeholder: impl Into<SharedString>, text: &str, cx: &mut Context<Self>) -> Self {
-        Self { text: text.to_string(), placeholder: placeholder.into(), secret: false, focus: cx.focus_handle() }
+        Self {
+            text: text.to_string(),
+            placeholder: placeholder.into(),
+            secret: false,
+            bare: false,
+            invalid: false,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
     }
 
     pub fn secret(mut self) -> Self {
@@ -44,6 +62,10 @@ impl TextField {
         self.text = text.to_string();
         cx.emit(TextFieldEvent::Changed);
         cx.notify();
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -97,32 +119,45 @@ impl Render for TextField {
         } else {
             self.text.clone().into()
         };
+        let a = accent();
+        let border = if self.invalid {
+            c(ERR)
+        } else if focused {
+            a
+        } else {
+            c(LINE)
+        };
         div()
             .id("text-field")
             .key_context("TextInput")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.focus(window)))
-            .h(px(40.))
             .w_full()
-            .px_3()
             .flex()
             .items_center()
-            .rounded_md()
-            .bg(rgb(0x26262b))
-            .border_1()
-            .border_color(if focused { rgb(0xe50914) } else { rgb(0x3a3a40) })
             .cursor_text()
             .overflow_hidden()
+            .when(self.bare, |d| d.h_full().text_size(px(16.)))
+            .when(!self.bare, |d| {
+                d.h(px(44.))
+                    .px_3()
+                    .rounded(px(8.))
+                    .bg(c(BG))
+                    .text_size(px(15.))
+                    .border_1()
+                    .border_color(border)
+                    .when(!focused && !self.invalid, |d| d.hover(|s| s.border_color(c(0x4A5362))))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
-                    .text_color(if self.text.is_empty() { white().opacity(0.4) } else { white() })
+                    .text_color(if self.text.is_empty() { c(T3) } else { c(T1) })
                     .child(shown)
                     // curseur (barre fixe en fin de texte)
-                    .when(focused, |d| d.child(div().ml(px(1.)).w(px(2.)).h(px(18.)).bg(white()))),
+                    .when(focused, |d| d.child(div().ml(px(1.)).w(px(2.)).h(px(18.)).bg(a))),
             )
     }
 }

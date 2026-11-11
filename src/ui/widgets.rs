@@ -7,7 +7,7 @@ use gpui::{
     prelude::*, px, relative, svg, white,
 };
 
-use super::theme::{LINE, S2, S3, T1, T2, T3, brighten, c, on_accent};
+use super::theme::{LINE, S2, S3, T1, T2, brighten, c, on_accent};
 use crate::icons::Icon;
 
 pub use super::theme::accent;
@@ -219,14 +219,6 @@ pub fn mini_spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
     )
 }
 
-/// Texte secondaire / discret.
-pub fn t2() -> Hsla {
-    c(T2)
-}
-pub fn t3() -> Hsla {
-    c(T3)
-}
-
 // ------------------------------------------------------------ anciens composants
 // (gardés le temps de la refonte des écrans)
 
@@ -266,8 +258,4 @@ pub fn window_button(id: &'static str, i: Icon, close: bool) -> Stateful<Div> {
         .when(!close, |d| d.hover(|s| s.bg(c(S3)).text_color(c(T1))))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(svg().path(i.path()).size(px(16.)).flex_none())
-}
-
-pub fn pill_button(id: &'static str, i: Icon, label: &'static str, primary: bool) -> Stateful<Div> {
-    button(id, if primary { Btn::Primary } else { Btn::Secondary }, Some(i), label)
 }

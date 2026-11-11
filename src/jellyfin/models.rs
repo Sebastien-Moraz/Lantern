@@ -65,6 +65,14 @@ pub struct MediaStream {
     pub bit_rate: Option<u64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// « Main 10 », « High »…
+    pub profile: Option<String>,
+    /// « SDR », « HDR10 », « DOVI »…
+    pub video_range_type: Option<String>,
+    pub real_frame_rate: Option<f32>,
+    pub channel_layout: Option<String>,
+    pub is_forced: bool,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -74,6 +82,8 @@ pub struct MediaSource {
     pub container: Option<String>,
     pub size: Option<u64>,
     pub bitrate: Option<u64>,
+    /// Chemin du fichier sur le serveur.
+    pub path: Option<String>,
     pub media_streams: Vec<MediaStream>,
     /// Flux HLS transcodé par le serveur (réponse de `PlaybackInfo`).
     pub transcoding_url: Option<String>,
@@ -166,6 +176,8 @@ pub struct Item {
     pub series_name: Option<String>,
     pub season_id: Option<String>,
     pub child_count: Option<u32>,
+    /// Nombre total d'éléments (épisodes d'une série).
+    pub recursive_item_count: Option<u32>,
     pub is_folder: bool,
     /// Type d'image → tag (version de l'image, pour le cache).
     pub image_tags: HashMap<String, String>,
@@ -253,6 +265,32 @@ impl Item {
     pub fn episode_code(&self) -> Option<String> {
         Some(format!("S{:02}E{:02}", self.parent_index_number?, self.index_number?))
     }
+}
+
+/// Valeurs de filtres d'une bibliothèque (genres, années…).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct QueryFilters {
+    pub genres: Vec<String>,
+}
+
+/// Tri d'une bibliothèque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Name,
+    DateAdded,
+    Year,
+}
+
+/// Requête de bibliothèque : tri, sens, filtres.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LibraryQuery {
+    pub sort: Sort,
+    /// Sens inverse du sens naturel (nom : A→Z ; date et année : récent d'abord).
+    pub reversed: bool,
+    pub unplayed_only: bool,
+    pub genre: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

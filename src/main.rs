@@ -13,6 +13,7 @@ mod jellyfin;
 mod mpv;
 mod paths;
 mod player;
+mod recent;
 mod shaders;
 mod system;
 mod ui;
@@ -136,7 +137,7 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
             show("À suivre", client.next_up(12));
             for v in views.unwrap_or_default() {
                 show(&format!("Récents : {}", v.name), client.latest(&v.id, 8));
-                match client.library(&v, 0, 5) {
+                match client.library(&v, &Default::default(), 0, 5) {
                     Ok(r) => println!("   → {} éléments au total", r.total_record_count),
                     Err(e) => println!("   → ERREUR {e}"),
                 }

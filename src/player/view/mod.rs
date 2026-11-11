@@ -174,6 +174,8 @@ impl Render for Player {
             .flex_col()
             .font(theme::font())
             .text_size(px(14.))
+            // PLAYER_SNAP_MARKER : bordure magenta pour recadrer les captures d'écran (tests)
+            .when(std::env::var_os("PLAYER_SNAP_MARKER").is_some(), |d| d.border_1().border_color(gpui::rgb(0xFF00FF)))
             .text_color(theme::c(theme::T1))
             .bg(video_bg)
             .when(!fullscreen, |d| d.child(self.titlebar(window, cx)))

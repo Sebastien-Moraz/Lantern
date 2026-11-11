@@ -221,6 +221,19 @@ impl Player {
             crate::browse::BrowseEvent::Play { item, start } => {
                 this.play_jellyfin((**item).clone(), *start, window, cx)
             }
+            crate::browse::BrowseEvent::PlayLocal(source) => {
+                // chemin relatif (glisser-déposer, presse-papiers) → absolu
+                let source = if crate::recent::is_url(source) {
+                    source.clone()
+                } else {
+                    std::fs::canonicalize(source).map(|p| p.to_string_lossy().into_owned()).unwrap_or(source.clone())
+                };
+                this.load(&source, window, cx);
+                if this.error.is_none() {
+                    crate::recent::push(&source);
+                    this.browser.update(cx, |b, cx| b.refresh_recents(cx));
+                }
+            }
         })
         .detach();
 
