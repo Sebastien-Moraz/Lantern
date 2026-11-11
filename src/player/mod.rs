@@ -40,7 +40,10 @@ pub use actions::*;
 /// (même valeur que GPUI sous Linux, sinon un double clic lent mettrait en pause).
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Délai d'inactivité de la souris avant de masquer les contrôles.
-const HIDE_AFTER: Duration = Duration::from_millis(1500);
+/// Délai réglable dans les préférences (« Masquer les contrôles après »).
+fn hide_after() -> Duration {
+    Duration::from_millis(crate::prefs::get().hide_after_ms as u64)
+}
 
 const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -65,7 +68,7 @@ struct Status {
 /// Lecture à relancer après une erreur.
 #[derive(Clone)]
 enum Retry {
-    Jellyfin(crate::jellyfin::Item, f64),
+    Jellyfin(Box<crate::jellyfin::Item>, f64),
     Local(String),
 }
 
@@ -154,6 +157,8 @@ pub struct Player {
     file_gen: u64,
     /// Bandeau « rendu logiciel » fermé par l'utilisateur.
     banner_closed: bool,
+    /// Épisode dont la fin a déjà lancé le suivant (une seule fois).
+    autoplayed_for: Option<String>,
     /// Images à retirer de l'atlas de GPUI au prochain `tick` (qui a accès à la fenêtre).
     images_to_drop: Vec<Arc<RenderImage>>,
     ticks: u32,
@@ -242,6 +247,11 @@ impl Player {
                     this.browser.update(cx, |b, cx| b.refresh_recents(cx));
                 }
             }
+            crate::browse::BrowseEvent::SetQuality(q) => {
+                this.jellyfin_quality = *q;
+                crate::jellyfin::save_quality(*q);
+            }
+            crate::browse::BrowseEvent::SetShaders(list) => this.apply_shaders(list.clone(), cx),
         })
         .detach();
 
@@ -293,10 +303,11 @@ impl Player {
             desktop,
             browser,
             jellyfin: None,
-            jellyfin_quality: jellyfin::load_quality(),
+            jellyfin_quality: crate::jellyfin::load_quality(),
             tracks_gen: 0,
             file_gen: 0,
             banner_closed: false,
+            autoplayed_for: None,
             images_to_drop: Vec::new(),
             ticks: 0,
             _tasks: vec![frames, ticker],
@@ -387,6 +398,7 @@ impl Player {
             }
         }
         self.jellyfin_tick(cx);
+        self.autoplay_next(window, cx);
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
             self.update_stats(window);
@@ -465,7 +477,7 @@ impl Player {
             || self.scrubbing.is_some()
             || self.dragging_volume
             || self.hovering_controls
-            || self.last_activity.elapsed() < HIDE_AFTER
+            || self.last_activity.elapsed() < hide_after()
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -480,6 +492,8 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         self.stop_jellyfin(cx);
         self.clear_frame(window, cx);
+        // fichier local : la bibliothèque est inconnue, les shaders s'appliquent
+        self.apply_playback_prefs(&m, true, window);
         match m.load(source) {
             Ok(()) => {
                 self.error = None;
@@ -494,6 +508,60 @@ impl Player {
         self.menu = Menu::Closed;
         self.poke(cx);
         cx.notify();
+    }
+}
+
+impl Player {
+    /// Préférences appliquées à chaque nouvelle lecture : langues, sous-titres, vitesse,
+    /// reprise (fichiers locaux), shaders, plein écran, statistiques.
+    /// `shaders` : la vidéo a droit aux shaders (option « Animés seulement »).
+    pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, shaders: bool, window: &mut Window) {
+        use crate::prefs::SubPref;
+        let p = crate::prefs::get();
+        m.set_string("alang", p.audio_lang.mpv_alang());
+        let (slang, sid, fallback, forced) = match p.subtitles {
+            SubPref::None => ("fr,fre,fra,en,eng", "no", "default", "yes"),
+            SubPref::French => ("fr,fre,fra,en,eng", "auto", "default", "yes"),
+            SubPref::English => ("en,eng,fr,fre,fra", "auto", "default", "yes"),
+            // seulement les passages traduits (piste « forcée ») dans la langue de l'audio
+            SubPref::ForcedOnly => (p.audio_lang.mpv_alang(), "auto", "no", "always"),
+        };
+        m.set_string("slang", slang);
+        m.set_string("sid", sid);
+        m.set_string("subs-fallback", fallback);
+        m.set_string("subs-fallback-forced", forced);
+        m.set_f64("speed", p.speed);
+        m.set_string("resume-playback", if p.resume { "yes" } else { "no" });
+        if m.supports_shaders() {
+            m.set_shaders(if shaders { &self.active_shaders } else { &[] });
+        }
+        if p.start_fullscreen && !window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if p.stats_at_launch {
+            self.show_stats = true;
+        }
+    }
+
+    /// Fin d'un épisode : l'épisode suivant démarre (préférence « Enchaîner »).
+    fn autoplay_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ended = self.mpv.as_ref().is_some_and(|m| m.state().eof);
+        if !ended || !crate::prefs::get().autoplay_next {
+            return;
+        }
+        let Some(j) = self.jellyfin.as_ref() else { return };
+        let Some(next) = j.next_episode.clone() else { return };
+        if self.autoplayed_for.as_deref() == Some(j.item.id.as_str()) {
+            return;
+        }
+        self.autoplayed_for = Some(j.item.id.clone());
+        // la position finale est envoyée au serveur (épisode marqué vu) par stop_jellyfin
+        let duration = self.st.duration;
+        if let Some(j) = &mut self.jellyfin {
+            j.last_pos = duration;
+        }
+        let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
+        self.play_jellyfin(next, start, window, cx);
     }
 }
 

@@ -384,7 +384,7 @@ impl Browser {
     /// Épisode : vignette (avancement, vu), « 1. Titre », durée, résumé sur 3 lignes.
     fn episode_row(&self, e: &Item, current: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = e.clone();
-        let resume = e.resume_secs();
+        let resume = if crate::prefs::get().resume { e.resume_secs() } else { 0. };
         let group: SharedString = format!("ep-{}", e.id).into();
         div()
             .id(group.clone())

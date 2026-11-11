@@ -21,6 +21,10 @@ pub enum BrowseEvent {
     Play { item: Box<Item>, start: f64 },
     /// Lire un fichier local ou une URL (page « Fichiers locaux »).
     PlayLocal(String),
+    /// Préférences : qualité par défaut (`None` : originale).
+    SetQuality(Option<crate::jellyfin::Quality>),
+    /// Préférences : préréglage de shaders.
+    SetShaders(Vec<String>),
 }
 
 /// Entrée de la navigation latérale.
@@ -68,6 +72,7 @@ struct Home {
     error: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)] // quelques pages dans la pile de navigation
 enum Page {
     Library { lib: Item, items: Vec<Item>, total: u32, loading: bool, query: LibraryQuery, genres: Vec<String> },
     Series { series: Item, seasons: Vec<Item>, season: usize, episodes: Vec<Item>, next_up: Option<Item> },
@@ -92,6 +97,12 @@ pub struct Browser {
     warmed: std::collections::HashSet<String>,
     /// Carte survolée (réchauffage après un court délai).
     hovered: Option<String>,
+    /// Préférences : champ de la couleur d'accent, qualité et shaders par défaut.
+    accent_field: Entity<TextField>,
+    pref_quality: Option<crate::jellyfin::Quality>,
+    pref_shaders: Vec<String>,
+    /// La page de démarrage (préférence) a été appliquée.
+    started: bool,
     /// Sans serveur : seulement les fichiers locaux (choisi depuis l'écran de connexion).
     local_only: bool,
     /// Fichiers locaux récents (relus à l'ouverture de la page).
@@ -145,7 +156,18 @@ impl Browser {
         let password = cx.new(|cx| TextField::new("Mot de passe", "", cx).secret());
         let search = cx.new(|cx| TextField::new("Rechercher un film, une série, un épisode…", "", cx).bare());
 
+        let accent_field = cx.new(|cx| TextField::new("#3FD0F2", &format!("#{:06X}", crate::prefs::get().accent), cx));
         let subs = vec![
+            // couleur saisie : appliquée dès qu'elle est valide
+            cx.subscribe(&accent_field, |this, f, _: &TextFieldEvent, cx| {
+                let text = f.read(cx).text.trim().trim_start_matches('#').to_string();
+                if text.len() == 6
+                    && let Ok(hex) = u32::from_str_radix(&text, 16)
+                {
+                    crate::prefs::update(|p| p.accent = hex);
+                    this.prefs_changed(cx);
+                }
+            }),
             cx.subscribe(&server, |this, _, e: &TextFieldEvent, cx| {
                 if matches!(e, TextFieldEvent::Submit) {
                     this.start_quick_connect(cx);
@@ -175,6 +197,10 @@ impl Browser {
             row_scroll: Default::default(),
             main_width: Default::default(),
             local_only: false,
+            started: false,
+            accent_field,
+            pref_quality: None,
+            pref_shaders: Vec::new(),
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
@@ -433,6 +459,9 @@ impl Browser {
     }
 
     fn open_library(&mut self, lib: Item, cx: &mut Context<Self>) {
+        if crate::prefs::get().last_library.as_deref() != Some(lib.id.as_str()) {
+            crate::prefs::update(|p| p.last_library = Some(lib.id.clone()));
+        }
         let id = lib.clone();
         self.push(
             Page::Library {
@@ -728,14 +757,69 @@ impl Browser {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
             }
-            Nav::Prefs => self.stack.push(Page::Prefs),
+            Nav::Prefs => {
+                self.pref_quality = crate::jellyfin::load_quality();
+                self.pref_shaders = crate::shaders::load_active();
+                self.stack.push(Page::Prefs);
+            }
         }
         cx.notify();
+    }
+
+    /// Une préférence a changé : redessine toute la fenêtre (couleur d'accent).
+    fn prefs_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn set_accent(&mut self, hex: u32, cx: &mut Context<Self>) {
+        crate::prefs::update(|p| p.accent = hex);
+        self.accent_field.update(cx, |f, cx| f.set_text(&format!("#{hex:06X}"), cx));
+        self.prefs_changed(cx);
+    }
+
+    fn set_default_quality(&mut self, q: Option<crate::jellyfin::Quality>, cx: &mut Context<Self>) {
+        self.pref_quality = q;
+        cx.emit(BrowseEvent::SetQuality(q));
+        cx.notify();
+    }
+
+    fn set_default_shaders(&mut self, list: Vec<String>, cx: &mut Context<Self>) {
+        self.pref_shaders = list.clone();
+        cx.emit(BrowseEvent::SetShaders(list));
+        cx.notify();
+    }
+
+    fn reset_prefs(&mut self, cx: &mut Context<Self>) {
+        let p = crate::prefs::reset();
+        self.accent_field.update(cx, |f, cx| f.set_text(&format!("#{:06X}", p.accent), cx));
+        self.set_default_quality(None, cx);
+        self.prefs_changed(cx);
     }
 
     /// `PLAYER_START_PAGE` (diagnostic, captures d'écran) : page ouverte au lancement,
     /// `search:<texte>`, `library:<nom>`, `detail:<id>`, `series:<id>`, `local`, `prefs`.
     fn open_start_page(&mut self, cx: &mut Context<Self>) {
+        // préférence « Ouvrir Lantern sur », une seule fois au lancement
+        if !self.started {
+            self.started = true;
+            if std::env::var_os("PLAYER_START_PAGE").is_none() && self.stack.is_empty() {
+                match crate::prefs::get().start_page {
+                    crate::prefs::StartPage::Home => {}
+                    crate::prefs::StartPage::Local => {
+                        self.recents = crate::recent::load();
+                        self.stack.push(Page::Local);
+                    }
+                    crate::prefs::StartPage::LastLibrary => {
+                        let last = crate::prefs::get().last_library;
+                        if let Some(lib) = self.home.views.iter().find(|v| Some(&v.id) == last.as_ref()).cloned() {
+                            self.open_library(lib, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        }
         let Some(spec) = std::env::var("PLAYER_START_PAGE").ok() else { return };
         // une seule fois
         // SAFETY : lu puis retiré sur le thread de l'interface, aucun autre thread ne le lit.
@@ -758,7 +842,11 @@ impl Browser {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
             }
-            "prefs" => self.stack.push(Page::Prefs),
+            "prefs" => {
+                self.pref_quality = crate::jellyfin::load_quality();
+                self.pref_shaders = crate::shaders::load_active();
+                self.stack.push(Page::Prefs);
+            }
             _ => {}
         }
         cx.notify();

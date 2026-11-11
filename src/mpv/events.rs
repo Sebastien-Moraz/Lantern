@@ -20,6 +20,8 @@ pub struct PlayerState {
     pub core_idle: bool,
     /// mpv a configuré la sortie vidéo (au moins une image prête).
     pub video_ready: bool,
+    /// Fin du fichier atteinte (le lecteur reste sur la dernière image).
+    pub eof: bool,
     /// Fin de la zone préchargée, en secondes.
     pub cache_end: f64,
     /// Incrémenté quand la liste des pistes change.
@@ -43,6 +45,7 @@ impl Default for PlayerState {
             seeking: false,
             core_idle: true,
             video_ready: false,
+            eof: false,
             cache_end: 0.,
             tracks_gen: 0,
             file_gen: 0,
@@ -77,6 +80,7 @@ pub(super) const OBSERVED: &[(&str, c_int)] = &[
     ("vo-configured", MPV_FORMAT_FLAG),
     ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
     ("track-list", MPV_FORMAT_NONE),
+    ("eof-reached", MPV_FORMAT_FLAG),
 ];
 
 /// Attend les notifications de mpv et tient `PlayerState` à jour.
@@ -118,6 +122,7 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                     "seeking" => st.seeking = flag(),
                     "core-idle" => st.core_idle = flag(),
                     "vo-configured" => st.video_ready = flag(),
+                    "eof-reached" => st.eof = flag(),
                     "demuxer-cache-time" => st.cache_end = num(0.),
                     "track-list" => st.tracks_gen += 1,
                     _ => {}

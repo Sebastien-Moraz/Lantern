@@ -86,7 +86,7 @@ impl Browser {
     /// Vignette 16:9 : un clic lance (ou reprend) la lecture.
     pub(super) fn thumb_card(&self, item: &Item, key: &str, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = item.clone();
-        let resume = item.resume_secs();
+        let resume = if crate::prefs::get().resume { item.resume_secs() } else { 0. };
         let group: SharedString = format!("{key}-{}", item.id).into();
         // « 38 % · reste 1 h 59 » si commencé, sinon « S01E06 · Titre » / année
         let sub = left_text(item).unwrap_or_else(|| subtitle(item, false));

@@ -42,6 +42,8 @@ struct Stream {
     segments: Vec<MediaSegment>,
     /// Épisode suivant (bouton « Épisode suivant »).
     next_episode: Option<Item>,
+    /// L'élément est dans une bibliothèque d'animés (option « shaders pour les animés »).
+    anime: bool,
 }
 
 /// Réglages à appliquer une fois le fichier ouvert par mpv.
@@ -136,27 +138,6 @@ fn is_image_subtitle(s: &MediaStream) -> bool {
     matches!(codec.as_str(), "pgssub" | "pgs" | "dvdsub" | "dvbsub" | "vobsub" | "hdmv_pgs_subtitle")
 }
 
-// ------------------------------------------------------------ préférence de qualité
-
-fn quality_file() -> Option<std::path::PathBuf> {
-    Some(crate::paths::state_dir()?.join("jellyfin-quality.txt"))
-}
-
-/// Qualité choisie la dernière fois (`None` : originale).
-pub(super) fn load_quality() -> Option<Quality> {
-    let text = std::fs::read_to_string(quality_file()?).ok()?;
-    let (size, bitrate) = text.trim().split_once('@')?;
-    let (w, h) = size.split_once('x')?;
-    Some(Quality { width: w.parse().ok()?, height: h.parse().ok()?, bitrate: bitrate.parse().ok()? })
-}
-
-fn save_quality(q: Option<Quality>) {
-    let Some(f) = quality_file() else { return };
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
-    let text = q.map(|q| format!("{}x{}@{}", q.width, q.height, q.bitrate)).unwrap_or_default();
-    let _ = std::fs::write(f, text);
-}
-
 /// Prépare le flux (bloquant : à appeler en fond).
 fn prepare(
     client: &Client,
@@ -184,6 +165,7 @@ fn prepare(
             audio,
             segments: Vec::new(),
             next_episode: None,
+            anime: false,
         });
     }
     let session = Client::new_play_session_id();
@@ -210,6 +192,7 @@ fn prepare(
         audio: None,
         segments: Vec::new(),
         next_episode: None,
+        anime: false,
     })
 }
 
@@ -337,6 +320,9 @@ impl Player {
                     // facultatif : sans plugin de détection, pas de segments
                     stream.segments = c.media_segments(&full.id).unwrap_or_default();
                     stream.next_episode = c.next_episode(&full).ok().flatten();
+                    if crate::prefs::get().anime_only_shaders {
+                        stream.anime = c.in_anime_library(&full.id);
+                    }
                     Ok::<_, String>((full, stream))
                 })
                 .await;
@@ -344,7 +330,7 @@ impl Player {
                 Ok((full, stream)) => this.start_stream(client, full, stream, start, window, cx),
                 Err(e) => {
                     this.error = Some(e.into());
-                    this.retry = Some(Retry::Jellyfin(retry_item, start));
+                    this.retry = Some(Retry::Jellyfin(Box::new(retry_item), start));
                     cx.notify();
                 }
             });
@@ -365,6 +351,8 @@ impl Player {
         let Some(source) = item.media_sources.first().cloned() else { return };
         self.stop_jellyfin(cx);
         self.clear_frame(window, cx);
+        let shaders = !crate::prefs::get().anime_only_shaders || stream.anime;
+        self.apply_playback_prefs(&m, shaders, window);
         let loaded_gen = m.state().file_gen;
         if let Err(e) = load_into(&m, &item, &stream, start, false) {
             self.error = Some(format!("mpv : {e}").into());
@@ -558,7 +546,7 @@ impl Player {
     /// Change la qualité : le flux est rouvert à la position actuelle.
     pub(super) fn set_jellyfin_quality(&mut self, q: Option<Quality>, window: &mut Window, cx: &mut Context<Self>) {
         self.jellyfin_quality = q;
-        save_quality(q);
+        crate::jellyfin::save_quality(q);
         self.menu = Menu::Closed;
         let Some(j) = &self.jellyfin else { return };
         let want = q.filter(|q| needs_transcode(*q, &j.source));
@@ -686,6 +674,15 @@ impl Player {
         {
             j.shown_segment = segment;
             cx.notify();
+            // préférence « Passer l'intro automatiquement » (intro et résumé)
+            if let Some(seg) = self.current_segment().cloned()
+                && matches!(seg.kind.as_str(), "Intro" | "Recap")
+                && crate::prefs::get().auto_skip_intro
+                && let Some(m) = &self.mpv
+            {
+                let _ = m.command(&["seek", &format!("{:.3}", seg.end()), "absolute"]);
+                self.osd(if seg.kind == "Intro" { "Intro passée" } else { "Résumé passé" }, cx);
+            }
         }
 
         let (paused, muted, volume, pos, idle) =
@@ -734,6 +731,9 @@ impl Player {
         match s.kind.as_str() {
             "Intro" => "Passer l'intro",
             "Recap" => "Passer le résumé",
+            _ if self.segment_ends_file(s) && self.jellyfin.as_ref().is_some_and(|j| j.next_episode.is_some()) => {
+                "Épisode suivant"
+            }
             _ if self.segment_ends_file(s) => "Passer le générique (terminer)",
             _ => "Passer le générique",
         }
@@ -743,10 +743,16 @@ impl Player {
     pub(super) fn skip_segment(&mut self, _: &SkipSegment, window: &mut Window, cx: &mut Context<Self>) {
         let Some(seg) = self.current_segment().cloned() else { return };
         if self.segment_ends_file(&seg) {
-            // fin de l'élément : le serveur le marque « vu » et on revient au catalogue
+            // fin de l'élément : le serveur le marque « vu », puis l'épisode suivant
+            // démarre s'il y en a un, sinon on revient au catalogue
             let duration = self.st.duration;
             if let Some(j) = &mut self.jellyfin {
                 j.last_pos = duration;
+            }
+            if let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
+                let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
+                self.play_jellyfin(next, start, window, cx);
+                return;
             }
             self.close_media(&CloseMedia, window, cx);
             return;

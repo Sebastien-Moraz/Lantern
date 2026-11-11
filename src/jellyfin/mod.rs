@@ -352,6 +352,13 @@ impl Client {
         Ok(self.get_json::<QueryFilters>("/Items/Filters", &q)?.genres)
     }
 
+    /// L'élément est-il dans une bibliothèque d'animés (nom contenant « anim ») ?
+    pub fn in_anime_library(&self, item_id: &str) -> bool {
+        self.get_json::<Vec<Item>>(&format!("/Items/{item_id}/Ancestors"), &[("userId", self.user())])
+            .map(|a| a.iter().any(|i| i.name.to_lowercase().contains("anim")))
+            .unwrap_or(false)
+    }
+
     /// Épisode qui suit `episode` dans la série (saison suivante comprise).
     pub fn next_episode(&self, episode: &Item) -> Result<Option<Item>> {
         let Some(series) = episode.series_id.as_deref() else { return Ok(None) };
@@ -573,4 +580,25 @@ impl Client {
     pub fn new_play_session_id() -> String {
         random_id()
     }
+}
+
+// ------------------------------------------------------------ préférence de qualité
+
+fn quality_file() -> Option<std::path::PathBuf> {
+    Some(crate::paths::state_dir()?.join("jellyfin-quality.txt"))
+}
+
+/// Qualité choisie la dernière fois (`None` : originale).
+pub fn load_quality() -> Option<Quality> {
+    let text = std::fs::read_to_string(quality_file()?).ok()?;
+    let (size, bitrate) = text.trim().split_once('@')?;
+    let (w, h) = size.split_once('x')?;
+    Some(Quality { width: w.parse().ok()?, height: h.parse().ok()?, bitrate: bitrate.parse().ok()? })
+}
+
+pub fn save_quality(q: Option<Quality>) {
+    let Some(f) = quality_file() else { return };
+    let _ = std::fs::create_dir_all(f.parent().unwrap());
+    let text = q.map(|q| format!("{}x{}@{}", q.width, q.height, q.bitrate)).unwrap_or_default();
+    let _ = std::fs::write(f, text);
 }

@@ -247,7 +247,7 @@ impl Player {
         self.mouse_outside = true;
         self.hovering_controls = false;
         self.seek_hover_x = None;
-        self.last_activity = Instant::now() - HIDE_AFTER;
+        self.last_activity = Instant::now() - hide_after();
         let visible = self.wants_controls();
         if visible != self.controls_visible {
             self.controls_visible = visible;
