@@ -137,8 +137,37 @@ impl Browser {
                             .group_hover(group.clone(), |s| s.border_color(white().opacity(0.9))),
                     ),
             )
-            .child(div().mt_2().font_weight(FontWeight::SEMIBOLD).truncate().child(card_title(item)))
+            .child(self.thumb_title(item, &group, cx))
             .child(div().text_size(px(12.)).text_color(discreet()).truncate().child(sub))
+    }
+
+    /// Title under a thumbnail: a click on it opens the page of the series (for an
+    /// episode) or of the film, instead of playing.
+    fn thumb_title(&self, item: &Item, group: &SharedString, cx: &mut Context<Self>) -> Div {
+        let title = div().mt_2().font_weight(FontWeight::SEMIBOLD).truncate();
+        let series = match (item.kind.as_str(), &item.series_id) {
+            ("Episode", Some(id)) => Item {
+                id: id.clone(),
+                name: item.series_name.clone().unwrap_or_default(),
+                kind: "Series".into(),
+                ..Default::default()
+            },
+            _ => item.clone(),
+        };
+        // the link is only as wide as its text: the rest of the line still plays
+        title.flex().child(
+            div()
+                .id(SharedString::from(format!("{group}-title")))
+                .min_w_0()
+                .truncate()
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // not the card's click (which plays)
+                    cx.stop_propagation();
+                    this.open(series.clone(), cx);
+                }))
+                .child(card_title(item)),
+        )
     }
 
     /// 2:3 poster: a click opens the detail page (or the series).
