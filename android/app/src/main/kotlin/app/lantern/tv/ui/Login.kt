@@ -1,0 +1,205 @@
+// Sign-in page: choice of the server (found on the local network or typed), then
+// Quick Connect (a code to approve from another device: no typing with the remote)
+// or user name and password.
+package app.lantern.tv.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.lantern.tv.App
+import app.lantern.tv.jellyfin.Client
+import app.lantern.tv.jellyfin.FoundServer
+import app.lantern.tv.jellyfin.JellyfinException
+import app.lantern.tv.jellyfin.PublicInfo
+import app.lantern.tv.jellyfin.discoverServers
+import app.lantern.tv.jellyfin.normalizeServer
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun Login() {
+    // server reached: the second step (sign-in) is shown
+    var server by remember { mutableStateOf<Pair<Client, PublicInfo>?>(null) }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(Modifier.width(560.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt("Lantern", size = 34.sp, weight = FontWeight.ExtraBold, color = LANTERN)
+            }
+            Spacer(Modifier.height(6.dp))
+            val reached = server
+            if (reached == null) {
+                ServerStep { server = it }
+            } else {
+                BackHandler { server = null }
+                SignInStep(reached.first, reached.second)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerStep(onReached: (Pair<Client, PublicInfo>) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var address by remember { mutableStateOf(App.client.session.server) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var found by remember { mutableStateOf<List<FoundServer>?>(null) }
+    val first = remember { FocusRequester() }
+
+    fun connect(to: String) {
+        if (busy || to.isBlank()) return
+        busy = true
+        error = null
+        scope.launch {
+            val client = Client(App.client.session.copy(server = normalizeServer(to), token = ""))
+            try {
+                onReached(client to client.publicInfo())
+            } catch (e: JellyfinException) {
+                error = "Connexion impossible : ${e.message}"
+            }
+            busy = false
+        }
+    }
+
+    // the focus goes to the first server found; to the address field (which opens the
+    // on-screen keyboard) only when there is none
+    val firstFound = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        val servers = discoverServers()
+        found = servers
+        delay(50)
+        runCatching { (if (servers.isEmpty()) first else firstFound).requestFocus() }
+    }
+
+    Txt("Connexion à ton serveur Jellyfin", size = 16.sp, color = T2)
+    Spacer(Modifier.height(22.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Field(address, { address = it }, "Adresse (ex. 192.168.1.10:8096)", Modifier.weight(1f).focusRequester(first), url = true) {
+            connect(address)
+        }
+        PillButton(if (busy) "Connexion…" else "Continuer", { connect(address) }, primary = true)
+    }
+    error?.let {
+        Spacer(Modifier.height(10.dp))
+        Txt(it, size = 13.sp, color = ERR)
+    }
+    Spacer(Modifier.height(26.dp))
+    val servers = found
+    Txt(
+        when {
+            servers == null -> "Recherche des serveurs sur le réseau local…"
+            servers.isEmpty() -> "Aucun serveur trouvé sur le réseau local."
+            else -> "Serveurs trouvés sur le réseau local"
+        },
+        size = 13.sp,
+        color = T3,
+    )
+    Spacer(Modifier.height(10.dp))
+    servers?.forEachIndexed { i, s ->
+        val focus = if (i == 0) Modifier.focusRequester(firstFound) else Modifier
+        Focusable({ address = s.address; connect(s.address) }, focus.padding(vertical = 4.dp), scale = 1.02f) {
+            Column(Modifier.width(560.dp).background(S2).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Txt(s.name, size = 15.sp, weight = FontWeight.SemiBold)
+                Txt(s.address, size = 12.sp, color = T3)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SignInStep(client: Client, info: PublicInfo) {
+    val scope = rememberCoroutineScope()
+    var code by remember { mutableStateOf<String?>(null) }
+    var user by remember { mutableStateOf(App.client.session.userName) }
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val first = remember { FocusRequester() }
+
+    // Quick Connect: shows a code and waits for its approval
+    LaunchedEffect(client) {
+        runCatching { first.requestFocus() }
+        if (!client.quickConnectEnabled()) return@LaunchedEffect
+        try {
+            val qc = client.quickConnectStart()
+            code = qc.code
+            while (true) {
+                delay(2000)
+                if (client.quickConnectCheck(qc.secret)) {
+                    App.useClient(client.withAuth(client.quickConnectFinish(qc.secret), info.serverName))
+                    return@LaunchedEffect
+                }
+            }
+        } catch (e: JellyfinException) {
+            code = null
+        }
+    }
+
+    fun signIn() {
+        if (busy || user.isBlank()) return
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                App.useClient(client.withAuth(client.loginPassword(user.trim(), password), info.serverName))
+            } catch (e: JellyfinException) {
+                error = if (e.unauthorized) "Nom d'utilisateur ou mot de passe incorrect." else "Connexion impossible : ${e.message}"
+            }
+            busy = false
+        }
+    }
+
+    Txt("Serveur « ${info.serverName} » · Jellyfin ${info.version}", size = 16.sp, color = T2)
+    Spacer(Modifier.height(22.dp))
+    code?.let {
+        Column(Modifier.background(S1, RoundedCornerShape(12.dp)).padding(18.dp).width(524.dp)) {
+            Txt("Quick Connect", size = 13.sp, color = T3, weight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Txt(it, size = 40.sp, weight = FontWeight.ExtraBold, color = ACCENT)
+            Spacer(Modifier.height(4.dp))
+            Txt(
+                "Sur un appareil déjà connecté à Jellyfin : Paramètres → Quick Connect, puis saisis ce code.",
+                size = 13.sp,
+                color = T2,
+            )
+        }
+        Spacer(Modifier.height(22.dp))
+        Txt("Ou avec ton compte", size = 13.sp, color = T3)
+        Spacer(Modifier.height(10.dp))
+    }
+    Field(user, { user = it }, "Nom d'utilisateur")
+    Spacer(Modifier.height(10.dp))
+    Field(password, { password = it }, "Mot de passe", password = true) { signIn() }
+    Spacer(Modifier.height(14.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        // (takes the first focus: on a field, the on-screen keyboard would hide the code)
+        PillButton(if (busy) "Connexion…" else "Se connecter", { signIn() }, Modifier.focusRequester(first), primary = true)
+    }
+    error?.let {
+        Spacer(Modifier.height(10.dp))
+        Txt(it, size = 13.sp, color = ERR)
+    }
+}

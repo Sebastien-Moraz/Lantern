@@ -1,0 +1,85 @@
+// Lantern for Android TV: Jellyfin catalogue driven with the remote, playback by libmpv.
+package app.lantern.tv
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import app.lantern.tv.jellyfin.Client
+import app.lantern.tv.jellyfin.JellyfinException
+import app.lantern.tv.ui.BG
+import app.lantern.tv.ui.Detail
+import app.lantern.tv.ui.Home
+import app.lantern.tv.ui.Library
+import app.lantern.tv.ui.Login
+import app.lantern.tv.ui.Player
+import app.lantern.tv.ui.Search
+
+/** Changes each time the catalogue may have changed (playback ended, "watched" toggled). */
+var catalogueVersion by mutableIntStateOf(0)
+
+/** Changes each time the app leaves the screen: the player pauses. */
+var leftScreen by mutableIntStateOf(0)
+
+/** Runs a server request; a revoked session sends back to the sign-in page. */
+suspend fun <T> attempt(onError: (String) -> Unit = {}, block: suspend () -> T): T? = try {
+    block()
+} catch (e: JellyfinException) {
+    if (e.unauthorized) App.signOut() else onError(e.message ?: "erreur")
+    null
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        debugSession()
+        setContent { Root() }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        leftScreen++
+    }
+
+    /**
+     * Test builds only: `adb shell am start -n … --es server … --es token … --es user …`
+     * signs in without going through the sign-in page.
+     */
+    private fun debugSession() {
+        if (!BuildConfig.DEBUG) return
+        val server = intent.getStringExtra("server") ?: return
+        val token = intent.getStringExtra("token") ?: return
+        val user = intent.getStringExtra("user") ?: return
+        App.useClient(Client(App.client.session.copy(server = server, token = token, userId = user)))
+        intent.getStringExtra("open")?.let { App.open(DetailScreen(it)) }
+        intent.getStringExtra("play")?.let { App.open(PlayerScreen(it, intent.getStringExtra("at")?.toDoubleOrNull())) }
+    }
+}
+
+@Composable
+private fun Root() {
+    val screen = App.stack.lastOrNull()
+    BackHandler(enabled = App.stack.size > 1 && screen !is PlayerScreen) { App.back() }
+    // (the player draws nothing behind the video: no background)
+    Box(Modifier.fillMaxSize().background(if (screen is PlayerScreen) androidx.compose.ui.graphics.Color.Transparent else BG)) {
+        key(screen) {
+            when (screen) {
+                null -> Login()
+                is HomeScreen -> Home(screen)
+                is LibraryScreen -> Library(screen)
+                is DetailScreen -> Detail(screen)
+                is SearchScreen -> Search(screen)
+                is PlayerScreen -> Player(screen)
+            }
+        }
+    }
+}

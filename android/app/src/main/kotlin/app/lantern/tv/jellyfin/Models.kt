@@ -1,0 +1,231 @@
+// Objects returned by the Jellyfin API (only the fields in use).
+// Jellyfin writes its fields in PascalCase (see `JSON`); missing ones take their default.
+package app.lantern.tv.jellyfin
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/** Jellyfin durations: in "ticks" of 100 ns. */
+const val TICKS_PER_SEC = 10_000_000.0
+
+@Serializable
+data class User(val id: String = "", val name: String = "")
+
+@Serializable
+data class AuthResult(val user: User = User(), val accessToken: String = "", val serverId: String = "")
+
+@Serializable
+data class QuickConnect(val authenticated: Boolean = false, val secret: String = "", val code: String = "")
+
+@Serializable
+data class PublicInfo(val serverName: String = "", val version: String = "", val id: String = "")
+
+@Serializable
+data class UserData(
+    val playbackPositionTicks: Long = 0,
+    val playedPercentage: Double? = null,
+    val played: Boolean = false,
+    val unplayedItemCount: Int? = null,
+)
+
+@Serializable
+data class MediaStream(
+    /** "Video", "Audio", "Subtitle". */
+    @SerialName("Type") val kind: String = "",
+    val index: Int = 0,
+    val codec: String? = null,
+    val language: String? = null,
+    val displayTitle: String? = null,
+    val isExternal: Boolean = false,
+    val isForced: Boolean = false,
+    /** "External": separate file at `deliveryUrl`; "Encode": burned in by the server. */
+    val deliveryMethod: String? = null,
+    val deliveryUrl: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    /** "SDR", "HDR10", "DOVI"… */
+    val videoRangeType: String? = null,
+) {
+    val label: String get() = displayTitle ?: language ?: "Piste $index"
+
+    /** Image subtitle (PGS, DVD…): only the server can draw it, into the picture. */
+    val isImageSubtitle: Boolean
+        get() = codec?.lowercase() in setOf("pgssub", "pgs", "dvdsub", "dvbsub", "vobsub", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle")
+}
+
+@Serializable
+data class MediaSource(
+    val id: String = "",
+    val container: String? = null,
+    val size: Long? = null,
+    val bitrate: Long? = null,
+    val mediaStreams: List<MediaStream> = emptyList(),
+    /** Tracks the server would pick for this user (language preferences). */
+    val defaultAudioStreamIndex: Int? = null,
+    val defaultSubtitleStreamIndex: Int? = null,
+    /** HLS stream transcoded by the server (response of `PlaybackInfo`). */
+    val transcodingUrl: String? = null,
+) {
+    val video: MediaStream? get() = mediaStreams.firstOrNull { it.kind == "Video" }
+
+    /** Tracks of one kind, in file order (mpv's order for embedded tracks). */
+    fun streams(kind: String): List<MediaStream> =
+        mediaStreams.filter { it.kind == kind }.sortedWith(compareBy({ it.isExternal }, { it.index }))
+
+    /** "1080p", "4K"… from the width (wide films have a reduced height). */
+    val resolutionLabel: String?
+        get() {
+            val v = video ?: return null
+            val w = v.width ?: 0
+            return when {
+                w >= 3800 -> "4K"
+                w >= 2500 -> "1440p"
+                w >= 1900 -> "1080p"
+                w >= 1200 -> "720p"
+                w >= 800 -> "576p"
+                else -> "${v.height ?: 0}p"
+            }
+        }
+}
+
+/** A catalogue item: library, film, series, season, episode, folder… */
+@Serializable
+data class Item(
+    val id: String = "",
+    val name: String = "",
+    /** "Movie", "Series", "Season", "Episode", "CollectionFolder", "BoxSet"… */
+    @SerialName("Type") val kind: String = "",
+    /** For a library: "movies", "tvshows", "music"… */
+    val collectionType: String? = null,
+    val overview: String? = null,
+    val productionYear: Int? = null,
+    val runTimeTicks: Long? = null,
+    val communityRating: Float? = null,
+    val officialRating: String? = null,
+    val genres: List<String> = emptyList(),
+    val indexNumber: Int? = null,
+    val parentIndexNumber: Int? = null,
+    val seriesId: String? = null,
+    val seriesName: String? = null,
+    val seasonId: String? = null,
+    val childCount: Int? = null,
+    /** Image type → tag (version of the image, for the cache). */
+    val imageTags: Map<String, String> = emptyMap(),
+    val backdropImageTags: List<String> = emptyList(),
+    val parentBackdropItemId: String? = null,
+    val parentBackdropImageTags: List<String> = emptyList(),
+    val seriesPrimaryImageTag: String? = null,
+    /** Logo (stylised title) inherited from the series, for an episode or a season. */
+    val parentLogoItemId: String? = null,
+    val parentLogoImageTag: String? = null,
+    val userData: UserData? = null,
+    val mediaSources: List<MediaSource> = emptyList(),
+) {
+    val isPlayable: Boolean get() = kind in setOf("Movie", "Episode", "Video", "MusicVideo")
+    val runtimeSecs: Double? get() = runTimeTicks?.let { it / TICKS_PER_SEC }
+
+    /** Resume position in seconds (0 if nothing to resume). */
+    val resumeSecs: Double get() = (userData?.playbackPositionTicks ?: 0) / TICKS_PER_SEC
+    val played: Boolean get() = userData?.played == true
+
+    /** Progress 0..1 if playback has started. */
+    val progress: Float? get() = userData?.playedPercentage?.takeIf { it > 0 }?.let { (it / 100).toFloat() }
+
+    /** "S01E03" for an episode. */
+    val episodeCode: String?
+        get() {
+            val s = parentIndexNumber ?: return null
+            val e = indexNumber ?: return null
+            return "S%02dE%02d".format(s, e)
+        }
+
+    /** Displayed title: "Series — S01E03 · Episode" or the film. */
+    val displayTitle: String
+        get() = if (kind == "Episode" && seriesName != null) {
+            "$seriesName — ${episodeCode.orEmpty()} · $name"
+        } else {
+            productionYear?.let { "$name ($it)" } ?: name
+        }
+}
+
+@Serializable
+data class PlaybackInfo(val mediaSources: List<MediaSource> = emptyList(), val playSessionId: String? = null)
+
+/** Playback quality transcoded by the server (as in the Jellyfin web app). */
+data class Quality(val width: Int, val height: Int, /** Maximum total bitrate, in bits/s. */ val bitrate: Long) {
+    val label: String
+        get() {
+            val res = when {
+                width >= 3800 -> "4K"
+                width >= 1900 -> "1080p"
+                width >= 1200 -> "720p"
+                width >= 800 -> "480p"
+                else -> "${height}p"
+            }
+            val rate = if (bitrate >= 1_000_000) "${bitrate / 1_000_000} Mb/s" else "${bitrate / 1000} kb/s"
+            return "$res · $rate"
+        }
+
+    /** Transcoding only makes sense if the quality is below the original. */
+    fun needsTranscode(source: MediaSource): Boolean =
+        width < (source.video?.width ?: Int.MAX_VALUE) || bitrate < (source.bitrate ?: Long.MAX_VALUE)
+}
+
+/** Qualities offered (from the best to the lightest). */
+val QUALITIES = listOf(
+    Quality(3840, 2160, 60_000_000),
+    Quality(3840, 2160, 40_000_000),
+    Quality(1920, 1080, 20_000_000),
+    Quality(1920, 1080, 10_000_000),
+    Quality(1920, 1080, 8_000_000),
+    Quality(1280, 720, 6_000_000),
+    Quality(1280, 720, 4_000_000),
+    Quality(854, 480, 2_000_000),
+    Quality(640, 360, 1_000_000),
+    Quality(640, 360, 420_000),
+)
+
+@Serializable
+data class ItemsResult(val items: List<Item> = emptyList(), val totalRecordCount: Int = 0)
+
+/** Section detected in the video ("Intro Skipper" plugin or server-side chapters). */
+@Serializable
+data class MediaSegment(
+    /** "Intro", "Outro", "Recap"… */
+    @SerialName("Type") val kind: String = "",
+    val startTicks: Long = 0,
+    val endTicks: Long = 0,
+) {
+    val start: Double get() = startTicks / TICKS_PER_SEC
+    val end: Double get() = endTicks / TICKS_PER_SEC
+}
+
+@Serializable
+data class MediaSegments(val items: List<MediaSegment> = emptyList())
+
+/** Sent to Jellyfin during playback (start, progress, stop). */
+@Serializable
+data class PlaybackReport(
+    val itemId: String,
+    val mediaSourceId: String,
+    val playSessionId: String,
+    val positionTicks: Long = 0,
+    val isPaused: Boolean = false,
+    val isMuted: Boolean = false,
+    val volumeLevel: Int = 100,
+    val canSeek: Boolean = true,
+    val playMethod: String = "DirectStream",
+)
+
+/** What is remembered between two launches. */
+@Serializable
+data class Session(
+    val server: String = "",
+    val serverName: String = "",
+    val userId: String = "",
+    val userName: String = "",
+    val token: String = "",
+    val deviceId: String = "",
+) {
+    val loggedIn: Boolean get() = token.isNotEmpty() && server.isNotEmpty()
+}

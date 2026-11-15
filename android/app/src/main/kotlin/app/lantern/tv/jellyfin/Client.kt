@@ -1,0 +1,399 @@
+// Jellyfin client: sign-in (Quick Connect or password), catalogue, images,
+// playback (direct stream) and playback tracking (resume, "watched").
+// Same requests as the desktop app (src/jellyfin/mod.rs).
+package app.lantern.tv.jellyfin
+
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNamingStrategy
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+private const val CLIENT_NAME = "Lantern"
+private const val CLIENT_VERSION = "0.1.0"
+
+/** Fields requested for lists (posters, progress): without the overviews. */
+private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
+
+/** Rows of the home page: the focused card shows its overview. */
+private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
+private const val DETAIL_FIELDS =
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating"
+
+/** Jellyfin's JSON: PascalCase fields, unknown ones ignored, `null` read as the default. */
+@OptIn(ExperimentalSerializationApi::class)
+val JSON = Json {
+    ignoreUnknownKeys = true
+    coerceInputValues = true
+    explicitNulls = false
+    encodeDefaults = true
+    namingStrategy = JsonNamingStrategy { _, _, name -> name.replaceFirstChar { it.uppercase() } }
+}
+
+class JellyfinException(message: String, val unauthorized: Boolean = false) : Exception(message)
+
+/** Entered address → base URL: adds `http://` if missing, removes the trailing `/`. */
+fun normalizeServer(input: String): String {
+    val s = input.trim().trimEnd('/')
+    return if (s.contains("://")) s else "http://$s"
+}
+
+fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
+
+private val http: OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(5, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .build()
+
+private val JSON_TYPE = "application/json".toMediaType()
+
+/** All requests are suspending and run on the I/O threads. */
+class Client(val session: Session) {
+    private fun url(path: String) = session.server + path
+
+    /** Jellyfin identification header (client, device, token). */
+    private fun authHeader(): String {
+        val device = Build.MODEL?.replace("\"", "")?.takeIf { it.isNotBlank() } ?: "Android TV"
+        val base = "MediaBrowser Client=\"$CLIENT_NAME\", Device=\"$device\", " +
+            "DeviceId=\"${session.deviceId}\", Version=\"$CLIENT_VERSION\""
+        return if (session.token.isEmpty()) base else "$base, Token=\"${session.token}\""
+    }
+
+    /** Sends the request; returns the body, or throws with the server's answer. */
+    @PublishedApi
+    internal suspend fun call(
+        method: String,
+        path: String,
+        query: List<Pair<String, String>> = emptyList(),
+        body: String? = null,
+    ): String = withContext(Dispatchers.IO) {
+        val target = try {
+            url(path).toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
+        } catch (e: IllegalArgumentException) {
+            throw JellyfinException("adresse du serveur invalide")
+        }
+        val payload = when {
+            body != null -> body.toRequestBody(JSON_TYPE)
+            method == "POST" -> ByteArray(0).toRequestBody(null)
+            else -> null
+        }
+        val request = Request.Builder().url(target).header("Authorization", authHeader()).method(method, payload).build()
+        try {
+            http.newCall(request).execute().use { resp ->
+                val text = resp.body.string()
+                when {
+                    resp.isSuccessful -> text
+                    resp.code == 401 -> throw JellyfinException("session expirée ou révoquée", unauthorized = true)
+                    else -> {
+                        val detail = text.take(200).trim()
+                        throw JellyfinException("erreur HTTP ${resp.code}" + if (detail.isEmpty()) "" else " — $detail")
+                    }
+                }
+            }
+        } catch (e: java.io.IOException) {
+            throw JellyfinException("serveur injoignable (${e.message ?: e.javaClass.simpleName})")
+        }
+    }
+
+    private suspend inline fun <reified T> get(path: String, vararg query: Pair<String, String>): T =
+        decode(call("GET", path, query.toList()))
+
+    private inline fun <reified T> decode(text: String): T = try {
+        JSON.decodeFromString<T>(text)
+    } catch (e: Exception) {
+        throw JellyfinException("réponse illisible du serveur")
+    }
+
+    /** The same client, signed in with this authentication result. */
+    fun withAuth(auth: AuthResult, serverName: String) = Client(
+        session.copy(userId = auth.user.id, userName = auth.user.name, token = auth.accessToken, serverName = serverName),
+    )
+
+    // ------------------------------------------------------------ sign-in
+
+    suspend fun publicInfo(): PublicInfo = get("/System/Info/Public")
+
+    suspend fun quickConnectEnabled(): Boolean = runCatching { get<Boolean>("/QuickConnect/Enabled") }.getOrDefault(false)
+
+    /** Starts Quick Connect: the code is to be approved from a device already signed in. */
+    suspend fun quickConnectStart(): QuickConnect = decode(call("POST", "/QuickConnect/Initiate", body = "{}"))
+
+    /** `true` once the code has been approved. */
+    suspend fun quickConnectCheck(secret: String): Boolean =
+        get<QuickConnect>("/QuickConnect/Connect", "secret" to secret).authenticated
+
+    suspend fun quickConnectFinish(secret: String): AuthResult = decode(
+        call("POST", "/Users/AuthenticateWithQuickConnect", body = buildJsonObject { put("Secret", secret) }.toString()),
+    )
+
+    suspend fun loginPassword(user: String, password: String): AuthResult = decode(
+        call(
+            "POST",
+            "/Users/AuthenticateByName",
+            body = buildJsonObject {
+                put("Username", user)
+                put("Pw", password)
+            }.toString(),
+        ),
+    )
+
+    /** Server-side logout (the token is no longer valid). */
+    suspend fun logout() {
+        runCatching { call("POST", "/Sessions/Logout") }
+    }
+
+    // ------------------------------------------------------------ catalogue
+
+    private val user get() = session.userId
+
+    /** The user's libraries (Films, Series…). */
+    suspend fun views(): List<Item> = get<ItemsResult>("/UserViews", "userId" to user).items
+
+    /** Currently being watched ("Reprendre"). */
+    suspend fun resume(limit: Int): List<Item> = get<ItemsResult>(
+        "/UserItems/Resume",
+        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "mediaTypes" to "Video",
+    ).items
+
+    /** Next episodes of the series in progress ("À suivre"). */
+    suspend fun nextUp(limit: Int): List<Item> = get<ItemsResult>(
+        "/Shows/NextUp",
+        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "enableResumable" to "false",
+    ).items
+
+    /** Latest additions to a library. */
+    suspend fun latest(libraryId: String, limit: Int): List<Item> = get(
+        "/Items/Latest",
+        "userId" to user, "parentId" to libraryId, "limit" to "$limit", "fields" to HOME_FIELDS,
+    )
+
+    /** Item types listed in a library. */
+    private fun libraryTypes(library: Item) = when (library.collectionType) {
+        "movies" -> "Movie"
+        "tvshows" -> "Series"
+        "boxsets" -> "BoxSet"
+        else -> "Movie,Series,Video,Folder,BoxSet"
+    }
+
+    /** Contents of a library, sorted by name. */
+    suspend fun library(library: Item, start: Int, limit: Int): ItemsResult = get(
+        "/Items",
+        "userId" to user, "parentId" to library.id, "includeItemTypes" to libraryTypes(library),
+        "recursive" to "true", "sortBy" to "SortName", "sortOrder" to "Ascending", "fields" to LIST_FIELDS,
+        "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
+    )
+
+    /** Episode that follows `episode` in the series (next season included). */
+    suspend fun nextEpisode(episode: Item): Item? {
+        val series = episode.seriesId ?: return null
+        val items = get<ItemsResult>(
+            "/Shows/$series/Episodes",
+            "userId" to user, "adjacentTo" to episode.id, "fields" to LIST_FIELDS,
+        ).items
+        val pos = items.indexOfFirst { it.id == episode.id }
+        return if (pos >= 0) items.getOrNull(pos + 1) else null
+    }
+
+    /** Next episode to watch in a series ("Reprendre S01E06"). */
+    suspend fun seriesNextUp(seriesId: String): Item? = get<ItemsResult>(
+        "/Shows/NextUp",
+        "userId" to user, "seriesId" to seriesId, "limit" to "1", "fields" to LIST_FIELDS,
+    ).items.firstOrNull()
+
+    /** Intro, credits, recap… detected by the server, sorted by start. */
+    suspend fun mediaSegments(itemId: String): List<MediaSegment> = get<MediaSegments>(
+        "/MediaSegments/$itemId",
+        "includeSegmentTypes" to "Intro", "includeSegmentTypes" to "Outro", "includeSegmentTypes" to "Recap",
+    ).items.sortedBy { it.startTicks }
+
+    /** Full record of an item (with its files and tracks). */
+    suspend fun item(id: String): Item = get("/Items/$id", "userId" to user, "fields" to DETAIL_FIELDS)
+
+    suspend fun seasons(seriesId: String): List<Item> =
+        get<ItemsResult>("/Shows/$seriesId/Seasons", "userId" to user, "fields" to LIST_FIELDS).items
+
+    suspend fun episodes(seriesId: String, seasonId: String): List<Item> = get<ItemsResult>(
+        "/Shows/$seriesId/Episodes",
+        "userId" to user, "seasonId" to seasonId, "fields" to "PrimaryImageAspectRatio,ChildCount,Overview",
+    ).items
+
+    /** Search for films and series. */
+    suspend fun search(term: String, limit: Int): List<Item> = get<ItemsResult>(
+        "/Items",
+        "userId" to user, "searchTerm" to term, "includeItemTypes" to "Movie,Series",
+        "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS,
+    ).items
+
+    suspend fun setPlayed(itemId: String, played: Boolean) {
+        call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user))
+    }
+
+    // ------------------------------------------------------------ images
+
+    private fun imageUrl(itemId: String, kind: String, tag: String?, maxWidth: Int): String {
+        val format = if (kind == "Logo") "Png" else "Jpg"
+        val base = url("/Items/$itemId/Images/$kind?maxWidth=$maxWidth&quality=90&format=$format")
+        return if (tag != null) "$base&tag=$tag" else base
+    }
+
+    /** Portrait poster; an episode shows the poster of its series. */
+    fun posterUrl(item: Item, maxWidth: Int = 320): String? {
+        val seriesId = item.seriesId
+        if (item.kind == "Episode" && seriesId != null && item.seriesPrimaryImageTag != null) {
+            return imageUrl(seriesId, "Primary", item.seriesPrimaryImageTag, maxWidth)
+        }
+        return item.imageTags["Primary"]?.let { imageUrl(item.id, "Primary", it, maxWidth) }
+    }
+
+    /** Landscape image of a card: the still of an episode, otherwise the backdrop. */
+    fun landscapeUrl(item: Item, maxWidth: Int = 480): String? {
+        if (item.kind == "Episode") {
+            item.imageTags["Primary"]?.let { return imageUrl(item.id, "Primary", it, maxWidth) }
+        }
+        item.imageTags["Thumb"]?.let { return imageUrl(item.id, "Thumb", it, maxWidth) }
+        return backdropUrl(item, maxWidth) ?: posterUrl(item, maxWidth)
+    }
+
+    /** Wide background image, inherited from the series for an episode. */
+    fun backdropUrl(item: Item, maxWidth: Int = 1280): String? {
+        item.backdropImageTags.firstOrNull()?.let { return imageUrl(item.id, "Backdrop", it, maxWidth) }
+        val parent = item.parentBackdropItemId ?: return null
+        return item.parentBackdropImageTags.firstOrNull()?.let { imageUrl(parent, "Backdrop", it, maxWidth) }
+    }
+
+    /** Logo (stylised title, transparent), inherited from the series for an episode. */
+    fun logoUrl(item: Item, maxWidth: Int = 500): String? {
+        item.imageTags["Logo"]?.let { return imageUrl(item.id, "Logo", it, maxWidth) }
+        val parent = item.parentLogoItemId ?: return null
+        return item.parentLogoImageTag?.let { imageUrl(parent, "Logo", it, maxWidth) }
+    }
+
+    // ------------------------------------------------------------ playback
+
+    /** URL of the direct stream (original file, no transcoding): played by mpv. */
+    fun streamUrl(itemId: String, mediaSourceId: String, playSessionId: String): String = url(
+        "/Videos/$itemId/stream?static=true&mediaSourceId=$mediaSourceId&playSessionId=$playSessionId" +
+            "&deviceId=${session.deviceId}&api_key=${session.token}",
+    )
+
+    /** URL of a subtitle delivered as a separate file. */
+    fun subtitleUrl(itemId: String, mediaSourceId: String, stream: MediaStream): String {
+        val format = when (stream.codec) {
+            "ass", "ssa" -> "ass"
+            "webvtt", "vtt" -> "vtt"
+            else -> "srt"
+        }
+        return url("/Videos/$itemId/$mediaSourceId/Subtitles/${stream.index}/0/Stream.$format?api_key=${session.token}")
+    }
+
+    /** Full URL (for mpv) of a server path, with the token if it is not already there. */
+    fun absoluteUrl(path: String): String {
+        val lower = path.lowercase()
+        if ("apikey=" in lower || "api_key=" in lower) return url(path)
+        return url(path) + (if ('?' in path) "&" else "?") + "api_key=${session.token}"
+    }
+
+    /**
+     * Asks the server for a transcoded stream (HLS, H.264, SDR) limited to `quality`,
+     * starting at `start` seconds. Text subtitles are delivered as separate files; the
+     * subtitle `burn` (an image subtitle) is drawn into the picture by the server.
+     * Returns the source (with its `transcodingUrl`) and the play session.
+     */
+    suspend fun transcodeInfo(
+        itemId: String,
+        mediaSourceId: String,
+        quality: Quality,
+        start: Double,
+        audio: Int?,
+        burn: Int?,
+    ): Pair<MediaSource, String> {
+        val body = buildJsonObject {
+            put("UserId", user)
+            put("MediaSourceId", mediaSourceId)
+            put("MaxStreamingBitrate", quality.bitrate)
+            put("StartTimeTicks", (start * TICKS_PER_SEC).toLong())
+            put("EnableDirectPlay", false)
+            put("EnableDirectStream", false)
+            put("EnableTranscoding", true)
+            put("AllowVideoStreamCopy", false)
+            put("AllowAudioStreamCopy", true)
+            audio?.let { put("AudioStreamIndex", it) }
+            burn?.let { put("SubtitleStreamIndex", it) }
+            putJsonObject("DeviceProfile") {
+                put("MaxStreamingBitrate", quality.bitrate)
+                putJsonArray("DirectPlayProfiles") {}
+                putJsonArray("TranscodingProfiles") {
+                    addJsonObject {
+                        put("Container", "ts")
+                        put("Type", "Video")
+                        put("VideoCodec", "h264")
+                        put("AudioCodec", "aac,mp3,ac3,eac3")
+                        put("Protocol", "hls")
+                        put("Context", "Streaming")
+                        put("MaxAudioChannels", "6")
+                        put("BreakOnNonKeyFrames", true)
+                        put("MinSegments", 1)
+                    }
+                }
+                putJsonArray("CodecProfiles") {
+                    addJsonObject {
+                        put("Type", "Video")
+                        put("Codec", "h264")
+                        putJsonArray("Conditions") {
+                            fun condition(kind: String, property: String, value: String) = addJsonObject {
+                                put("Condition", kind)
+                                put("Property", property)
+                                put("Value", value)
+                                put("IsRequired", false)
+                            }
+                            condition("LessThanEqual", "Height", "${quality.height}")
+                            condition("LessThanEqual", "Width", "${quality.width}")
+                            // transcoded stream always in SDR: the server converts HDR
+                            condition("EqualsAny", "VideoRangeType", "SDR")
+                        }
+                    }
+                }
+                putJsonArray("SubtitleProfiles") {
+                    for (format in listOf("srt", "subrip", "ass", "ssa", "vtt")) {
+                        addJsonObject {
+                            put("Format", format)
+                            put("Method", "External")
+                        }
+                    }
+                }
+            }
+        }
+        val info: PlaybackInfo = decode(call("POST", "/Items/$itemId/PlaybackInfo", listOf("userId" to user), body.toString()))
+        val source = info.mediaSources.firstOrNull() ?: throw JellyfinException("aucune source")
+        if (source.transcodingUrl == null) throw JellyfinException("le serveur refuse de transcoder ce fichier")
+        return source to info.playSessionId.orEmpty()
+    }
+
+    /** Stops the transcoding in progress on the server (frees the server's CPU). */
+    suspend fun stopTranscoding(playSessionId: String) {
+        runCatching {
+            call("DELETE", "/Videos/ActiveEncodings", listOf("deviceId" to session.deviceId, "playSessionId" to playSessionId))
+        }
+    }
+
+    suspend fun reportStart(r: PlaybackReport) = report("/Sessions/Playing", r)
+    suspend fun reportProgress(r: PlaybackReport) = report("/Sessions/Playing/Progress", r)
+    suspend fun reportStopped(r: PlaybackReport) = report("/Sessions/Playing/Stopped", r)
+
+    private suspend fun report(path: String, r: PlaybackReport) {
+        call("POST", path, body = JSON.encodeToString(PlaybackReport.serializer(), r))
+    }
+}
