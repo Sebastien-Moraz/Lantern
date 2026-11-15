@@ -185,12 +185,12 @@ impl Player {
 
         // mpv signals new frames and state changes from its own threads.
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
-        let wayland = wayland_window(window);
+        let parent = parent_window(window);
         let (mpv, error) = match Mpv::new(
             move |c| {
                 let _ = tx.unbounded_send(c);
             },
-            wayland,
+            parent,
         ) {
             Ok(m) => (Some(Arc::new(m)), None),
             Err(e) => (None, Some(format!("Impossible de démarrer mpv : {e}").into())),
@@ -662,7 +662,8 @@ fn debug_ui_value(prefix: &str) -> Option<f64> {
 }
 
 /// Wayland pointers of the GPUI window, to attach the video subsurface to it.
-fn wayland_window(window: &Window) -> Option<crate::mpv::WaylandWindow> {
+#[cfg(target_os = "linux")]
+fn parent_window(window: &Window) -> Option<crate::mpv::ParentWindow> {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     let RawWindowHandle::Wayland(w) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
         return None;
@@ -670,5 +671,15 @@ fn wayland_window(window: &Window) -> Option<crate::mpv::WaylandWindow> {
     let RawDisplayHandle::Wayland(d) = HasDisplayHandle::display_handle(window).ok()?.as_raw() else {
         return None;
     };
-    Some(crate::mpv::WaylandWindow { display: d.display.as_ptr(), surface: w.surface.as_ptr() })
+    Some(crate::mpv::ParentWindow { display: d.display.as_ptr(), surface: w.surface.as_ptr() })
+}
+
+/// Handle of the GPUI window, parent of the video window.
+#[cfg(windows)]
+fn parent_window(window: &Window) -> Option<crate::mpv::ParentWindow> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::Win32(w) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    Some(crate::mpv::ParentWindow { hwnd: w.hwnd.get() })
 }

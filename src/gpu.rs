@@ -81,7 +81,9 @@ impl Gpu {
 
     fn open_nvml() -> Option<Self> {
         unsafe {
-            let lib = Library::new("libnvidia-ml.so.1").ok()?;
+            // shipped with the driver: `libnvidia-ml.so.1` on Linux, `nvml.dll` on Windows
+            let name = if cfg!(windows) { "nvml.dll" } else { "libnvidia-ml.so.1" };
+            let lib = Library::new(name).ok()?;
             let init: Symbol<extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2").ok()?;
             if init() != NVML_SUCCESS {
                 return None;

@@ -5,11 +5,13 @@
 //! At startup, we therefore drop `lantern.desktop` and `lantern.svg` into the user's
 //! directory (`~/.local/share`), and update them if the executable has moved.
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// App identifier: name of the window (`app_id`), of the launcher and of the icon.
 pub const APP_ID: &str = "lantern";
 
+#[cfg(target_os = "linux")]
 /// The icon: the logo's orange lantern, on a dark rounded square.
 const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
 <rect x="8" y="8" width="112" height="112" rx="26" fill="#14181D"/>
@@ -20,6 +22,7 @@ const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 
 </svg>
 "##;
 
+#[cfg(target_os = "linux")]
 /// Writes `content` to `path` if it is not already there. Returns `true` if it changed.
 fn write_if_changed(path: &Path, content: &str) -> bool {
     if std::fs::read_to_string(path).is_ok_and(|old| old == content) {
@@ -28,6 +31,7 @@ fn write_if_changed(path: &Path, content: &str) -> bool {
     path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(path, content).is_ok()
 }
 
+#[cfg(target_os = "linux")]
 /// Drops (or updates) the launcher and the icon. No effect if they are already up to date.
 pub fn desktop_entry() {
     let (Some(data), Ok(exe)) = (crate::paths::user_data_home(), std::env::current_exe()) else { return };

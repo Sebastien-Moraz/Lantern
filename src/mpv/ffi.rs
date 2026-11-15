@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))] // OpenGL declarations are Linux-only
 //! FFI: subset of `mpv/client.h` and `mpv/render.h` (mpv 0.41).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -125,10 +126,13 @@ pub(super) struct MpvOpenglFbo {
     pub(super) internal_format: c_int,
 }
 
+// (Windows: FFmpeg is linked statically inside libmpv, there is no separate library)
+#[cfg(target_os = "linux")]
 #[link(name = "avutil")]
 unsafe extern "C" {
     /// FFmpeg's log level (library shared with mpv).
     pub(super) fn av_log_set_level(level: c_int);
 }
 /// AV_LOG_QUIET
+#[cfg(target_os = "linux")]
 pub(super) const AV_LOG_QUIET: c_int = -8;

@@ -68,8 +68,7 @@ impl Session {
         let Ok(text) = serde_json::to_string_pretty(self) else { return };
         // the token gives access to the account: file readable by the user only
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&f);
+        let file = crate::paths::create_private(&f);
         if let Ok(mut file) = file {
             let _ = file.write_all(text.as_bytes());
         }
@@ -105,11 +104,11 @@ fn library_types(library: &Item) -> &'static str {
 fn device_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
-        std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .map(|h| h.trim().to_string())
-            .ok()
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| "Linux".into())
+        #[cfg(not(windows))]
+        let (name, default) = (std::fs::read_to_string("/proc/sys/kernel/hostname").ok(), "Linux");
+        #[cfg(windows)]
+        let (name, default) = (std::env::var("COMPUTERNAME").ok(), "Windows");
+        name.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| default.into())
     })
 }
 

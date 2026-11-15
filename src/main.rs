@@ -5,7 +5,11 @@
 //! speed / audio / subtitle menus, playback resume, recents,
 //! drag and drop, YouTube keyboard shortcuts.
 
+// Windows: a graphical program, started without a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod browse;
+#[cfg_attr(windows, path = "desktop_windows.rs")]
 mod desktop;
 mod gpu;
 mod icons;
@@ -159,6 +163,7 @@ fn main() {
         std::process::exit(code);
     }
     // launcher and icon for the desktop (off the startup path)
+    #[cfg(target_os = "linux")]
     std::thread::spawn(install::desktop_entry);
     env_logger::init(); // internal GPUI/mpv messages: RUST_LOG=warn cargo run
     system::select_graphics_driver();
@@ -201,7 +206,12 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
+                // Wayland: transparent where the video subsurface shows through
+                window_background: if cfg!(target_os = "linux") {
+                    WindowBackgroundAppearance::Transparent
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 window_min_size: Some(size(px(560.), px(360.))),
                 app_id: Some(install::APP_ID.into()),
                 ..Default::default()

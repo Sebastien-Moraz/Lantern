@@ -104,6 +104,9 @@ impl Render for Player {
         self.redraws += 1;
         // Direct mode: the video is under the window, GPUI leaves the area transparent.
         let see_through = !self.st.idle && self.mpv.as_ref().is_some_and(|m| m.is_direct());
+        // Windows: until mpv has opened its video window there is nothing under the
+        // interface but the desktop; the area stays black meanwhile
+        let see_through = see_through && (cfg!(target_os = "linux") || self.st.video_ready);
         let video_bg = if see_through {
             transparent_black()
         } else if self.st.idle {

@@ -33,7 +33,10 @@ struct Answer {
 
 /// Broadcast addresses of the active network interfaces (excluding loopback).
 fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut out = vec![Ipv4Addr::BROADCAST];
+    // (elsewhere: the general broadcast address only, sent on the default interface)
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut list) != 0 {

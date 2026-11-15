@@ -8,7 +8,9 @@ use super::*;
 const MAX_W: i64 = 1920;
 const MAX_H: i64 = 1080;
 /// With GPU rendering, we render at the screen size, up to 4K.
+#[cfg(target_os = "linux")]
 const GL_MAX_W: f64 = 3840.;
+#[cfg(target_os = "linux")]
 const GL_MAX_H: f64 = 2160.;
 
 /// Called by mpv (from one of its threads): we must not call any
@@ -29,13 +31,16 @@ struct Block([u8; 64]);
 enum Backend {
     /// OpenGL directly into the Wayland subsurface. `gl` is declared before `surface`
     /// so that it is dropped first (the EGL surface depends on the Wayland window).
+    #[cfg(target_os = "linux")]
     Direct { gl: gl::GlContext, surface: VideoSurface },
     /// On the GPU through OpenGL (windowless EGL): GLSL shaders available.
+    #[cfg(target_os = "linux")]
     Gl(gl::GlContext),
     /// On the CPU: no shaders, slow scaling.
     Sw { scratch: Vec<Block> },
 }
 
+#[cfg(target_os = "linux")]
 /// Creates an OpenGL mpv render context on the `gl` context (current on this thread).
 fn create_gl_render_context(handle: Handle, gl: &gl::GlContext) -> Result<*mut MpvRenderContext, String> {
     let mut ctx: *mut MpvRenderContext = std::ptr::null_mut();
@@ -59,35 +64,40 @@ fn create_gl_render_context(handle: Handle, gl: &gl::GlContext) -> Result<*mut M
 /// otherwise OpenGL with readback, otherwise software.
 fn create_render_context(
     handle: Handle,
-    window: Option<WaylandWindow>,
+    window: Option<ParentWindow>,
 ) -> Result<(*mut MpvRenderContext, Backend, String), String> {
-    let mode = std::env::var("PLAYER_RENDER").unwrap_or_default();
-    if let Some(win) = window
-        && mode.is_empty()
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
+    #[cfg(target_os = "linux")]
     {
-        let direct = VideoSurface::new(win).and_then(|surface| {
-            let gl = gl::GlContext::new_wayland(surface.wl_display(), surface.egl_window())?;
-            let ctx = create_gl_render_context(handle, &gl)?;
-            Ok((ctx, gl, surface))
-        });
-        match direct {
-            Ok((ctx, gl, surface)) => {
-                let name = format!("GPU OpenGL direct, sans copie, {} bits ({})", gl.depth, gl.renderer);
-                return Ok((ctx, Backend::Direct { gl, surface }, name));
-            }
-            Err(e) => eprintln!("Direct display unavailable ({e}) — falling back to readback"),
-        }
-    }
-    if mode != "sw" {
-        match gl::GlContext::new() {
-            Ok(gl) => match create_gl_render_context(handle, &gl) {
-                Ok(ctx) => {
-                    let name = format!("GPU OpenGL + relecture ({})", gl.renderer);
-                    return Ok((ctx, Backend::Gl(gl), name));
+        let mode = std::env::var("PLAYER_RENDER").unwrap_or_default();
+        if let Some(win) = window
+            && mode.is_empty()
+        {
+            let direct = VideoSurface::new(win).and_then(|surface| {
+                let gl = gl::GlContext::new_wayland(surface.wl_display(), surface.egl_window())?;
+                let ctx = create_gl_render_context(handle, &gl)?;
+                Ok((ctx, gl, surface))
+            });
+            match direct {
+                Ok((ctx, gl, surface)) => {
+                    let name = format!("GPU OpenGL direct, sans copie, {} bits ({})", gl.depth, gl.renderer);
+                    return Ok((ctx, Backend::Direct { gl, surface }, name));
                 }
-                Err(e) => eprintln!("mpv: {e} — falling back to software rendering"),
-            },
-            Err(e) => eprintln!("OpenGL unavailable ({e}) — falling back to software rendering"),
+                Err(e) => eprintln!("Direct display unavailable ({e}) — falling back to readback"),
+            }
+        }
+        if mode != "sw" {
+            match gl::GlContext::new() {
+                Ok(gl) => match create_gl_render_context(handle, &gl) {
+                    Ok(ctx) => {
+                        let name = format!("GPU OpenGL + relecture ({})", gl.renderer);
+                        return Ok((ctx, Backend::Gl(gl), name));
+                    }
+                    Err(e) => eprintln!("mpv: {e} — falling back to software rendering"),
+                },
+                Err(e) => eprintln!("OpenGL unavailable ({e}) — falling back to software rendering"),
+            }
         }
     }
     let mut ctx: *mut MpvRenderContext = std::ptr::null_mut();
@@ -123,9 +133,19 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn create(handle: Handle, window: Option<WaylandWindow>, shared: &Arc<Shared>) -> Result<Self, String> {
+    fn create(handle: Handle, window: Option<ParentWindow>, shared: &Arc<Shared>) -> Result<Self, String> {
+        // Windows, direct mode: mpv displays the video by itself, there is no render context
+        #[cfg(windows)]
+        if shared.video_window.is_some() {
+            return Ok(Self {
+                ctx: std::ptr::null_mut(),
+                backend: Backend::Sw { scratch: Vec::new() },
+                last_target: 0,
+            });
+        }
         let (ctx, backend, name) = create_render_context(handle, window)?;
         *shared.backend.lock().unwrap() = name;
+        #[cfg(target_os = "linux")]
         shared.direct.store(matches!(backend, Backend::Direct { .. }), Ordering::Relaxed);
         unsafe { mpv_render_context_set_update_callback(ctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
         Ok(Self { ctx, backend, last_target: 0 })
@@ -133,9 +153,13 @@ impl Renderer {
 
     /// Draws the current frame if mpv has a new one (or if the video area has changed).
     fn draw(&mut self, handle: Handle, shared: &Shared) {
+        if self.ctx.is_null() {
+            return;
+        }
         let new_frame = unsafe { mpv_render_context_update(self.ctx) } & UPDATE_FRAME != 0;
 
         // Direct mode: mpv draws into the subsurface, the compositor displays it.
+        #[cfg(target_os = "linux")]
         if let Backend::Direct { gl, surface } = &mut self.backend {
             surface.dispatch();
             let moved = surface.apply(*shared.placement.lock().unwrap());
@@ -207,7 +231,9 @@ impl Renderer {
         // GPU: we upscale (that is where shaders are useful), up to 4K.
         // CPU: never larger than the video, and at most 1080p.
         let scale = match self.backend {
+            #[cfg(target_os = "linux")]
             Backend::Direct { .. } => unreachable!(),
+            #[cfg(target_os = "linux")]
             Backend::Gl(_) => (tw.min(GL_MAX_W) / dw).min(th.min(GL_MAX_H) / dh),
             Backend::Sw { .. } => (tw.min(MAX_W as f64) / dw).min(th.min(MAX_H as f64) / dh).min(1.0),
         };
@@ -217,7 +243,9 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         let mut bgra = vec![0u8; w * h * 4];
         let (t1, ok) = match &mut self.backend {
+            #[cfg(target_os = "linux")]
             Backend::Direct { .. } => unreachable!(),
+            #[cfg(target_os = "linux")]
             Backend::Gl(gl) => {
                 let fbo = match gl.framebuffer(w as i32, h as i32) {
                     Ok(f) => f,
@@ -284,11 +312,13 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         // the OpenGL context (`backend`, dropped afterwards) must outlive mpv's
-        unsafe { mpv_render_context_free(self.ctx) };
+        if !self.ctx.is_null() {
+            unsafe { mpv_render_context_free(self.ctx) };
+        }
     }
 }
 
-pub(super) fn render_loop(handle: Handle, window: Option<WaylandWindow>, shared: Arc<Shared>) {
+pub(super) fn render_loop(handle: Handle, window: Option<ParentWindow>, shared: Arc<Shared>) {
     // The render context (and the OpenGL context) live only on this thread.
     let mut renderer: Option<Renderer> = None;
     loop {
@@ -329,7 +359,10 @@ pub(super) fn render_loop(handle: Handle, window: Option<WaylandWindow>, shared:
                 shared.ctx_changed.notify_all();
                 // End of playback: otherwise the memory freed by mpv, FFmpeg and the driver (demuxer
                 // cache, decoded frames…) stays in malloc's free pools.
-                unsafe { libc::malloc_trim(0) };
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    libc::malloc_trim(0)
+                };
             }
             (None, false) => {}
         }

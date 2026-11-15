@@ -27,22 +27,37 @@ use std::thread::JoinHandle;
 
 mod events;
 mod ffi;
+#[cfg(target_os = "linux")]
 mod gl;
 mod render;
+#[cfg(target_os = "linux")]
 pub mod subsurface;
+#[cfg(windows)]
+pub mod video_window;
 
 pub use events::{Change, PlayerState};
 use events::{OBSERVED, event_loop};
 use ffi::*;
 use render::render_loop;
 
+#[cfg(target_os = "linux")]
 use subsurface::VideoSurface;
-pub use subsurface::{Placement, WaylandWindow};
+#[cfg(target_os = "linux")]
+pub use subsurface::{Placement, WaylandWindow as ParentWindow};
+#[cfg(windows)]
+use video_window::VideoWindow;
+#[cfg(windows)]
+pub use video_window::{ParentWindow, Placement};
 
 /// Allowed hardware decoders, in order of preference (NVIDIA, then AMD/Intel).
 /// vulkan / vulkan-copy are deliberately excluded (corrupted picture on NVIDIA).
+#[cfg(target_os = "linux")]
 const HWDEC_COPY: &str = "nvdec-copy,vaapi-copy";
+/// Windows: Direct3D 11 decoding (any GPU), then NVIDIA's own decoder.
+#[cfg(windows)]
+const HWDEC_COPY: &str = "d3d11va-copy,nvdec-copy";
 /// With OpenGL rendering: zero-copy decoding, the frame stays on the GPU.
+#[cfg(target_os = "linux")]
 const HWDEC_GL: &str = "nvdec,vaapi,nvdec-copy,vaapi-copy";
 
 /// Read-ahead cache, in seconds.
@@ -93,6 +108,9 @@ struct Shared {
     placement: Mutex<Placement>,
     /// Direct mode active (Wayland subsurface): no image to hand to GPUI.
     direct: AtomicBool,
+    /// Windows, direct mode: the child window mpv draws into.
+    #[cfg(windows)]
+    video_window: Option<VideoWindow>,
     /// Keep the last frame on screen while no video is loaded
     /// (stream reload, e.g. quality change) rather than a black screen.
     freeze: AtomicBool,
@@ -124,8 +142,9 @@ impl Mpv {
     ///   subsurface has moved, so that GPUI commits its position);
     /// - `Change::State` / `Change::Seeked` when the player state changes.
     ///
-    /// `window`: Wayland window in which to create the video subsurface (direct mode).
-    pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<WaylandWindow>) -> Result<Self, String> {
+    /// `window`: window of the interface, under which the video is displayed in direct
+    /// mode (Wayland subsurface, or child window on Windows). To be called on its thread.
+    pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<ParentWindow>) -> Result<Self, String> {
         let raw = unsafe { mpv_create() };
         if raw.is_null() {
             return Err("mpv_create a échoué".into());
@@ -187,6 +206,45 @@ impl Mpv {
                 eprintln!("mpv: option ignored — {e}");
             }
         }
+        // Windows, direct mode: mpv draws by itself (Direct3D 11) into a child window placed
+        // under the interface, instead of handing us frames. PLAYER_RENDER=sw: software.
+        #[cfg(windows)]
+        let video_window = match window {
+            Some(parent) if std::env::var("PLAYER_RENDER").as_deref() != Ok("sw") => {
+                VideoWindow::create(parent).map_err(|e| eprintln!("Direct display unavailable ({e})")).ok()
+            }
+            _ => None,
+        };
+        #[cfg(windows)]
+        if let Some(video) = &video_window {
+            for (k, v) in [
+                ("vo", "gpu-next"),
+                ("gpu-api", "d3d11"),
+                ("wid", video.id().to_string().as_str()),
+                // zero-copy hardware decoding: the decoded frame stays on the GPU
+                ("hwdec", "d3d11va,nvdec,d3d11va-copy"),
+                // no window without a video, and no input: GPUI handles keyboard and mouse
+                ("force-window", "no"),
+                ("input-vo-keyboard", "no"),
+                ("input-cursor", "no"),
+                ("cursor-autohide", "no"),
+            ] {
+                if let Err(e) = opt(k, v) {
+                    eprintln!("mpv: option ignored — {e}");
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            // media keys and the system's media overlay (title, play/pause, seek)
+            if let Err(e) = opt("media-controls", "yes") {
+                eprintln!("mpv: option ignored — {e}");
+            }
+            // laptop with two graphics cards: render and decode on the powerful one
+            if let Some(adapter) = crate::system::high_performance_adapter() {
+                let _ = opt("d3d11-adapter", &adapter);
+            }
+        }
         // PLAYER_MPV_OPTS="key=value,key=value": extra mpv options (diagnostics)
         if let Ok(extra) = std::env::var("PLAYER_MPV_OPTS") {
             for kv in extra.split(',') {
@@ -206,19 +264,34 @@ impl Mpv {
         }
         // As a precaution, FFmpeg writes nothing to the terminal: its messages contain
         // the stream URLs, hence the Jellyfin token.
-        unsafe { av_log_set_level(AV_LOG_QUIET) };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            av_log_set_level(AV_LOG_QUIET)
+        };
 
         let shared = Arc::new(Shared {
             state: Mutex::new(RenderState::default()),
             target: AtomicU64::new((1280 << 32) | 720),
             placement: Mutex::new(Placement::default()),
+            #[cfg(target_os = "linux")]
             direct: AtomicBool::new(false),
+            #[cfg(windows)]
+            direct: AtomicBool::new(video_window.is_some()),
             freeze: AtomicBool::new(false),
             wake: Condvar::new(),
             ctx_changed: Condvar::new(),
             latest_frame: Mutex::new(None),
             stats: Mutex::new(RenderStats::default()),
+            #[cfg(target_os = "linux")]
             backend: Mutex::new(String::new()),
+            #[cfg(windows)]
+            backend: Mutex::new(if video_window.is_some() {
+                "GPU Direct3D 11 direct, sans copie".into()
+            } else {
+                String::new()
+            }),
+            #[cfg(windows)]
+            video_window,
             player: Mutex::new(PlayerState::default()),
             events_stop: AtomicBool::new(false),
             notify: Box::new(notify),
@@ -404,6 +477,11 @@ impl Mpv {
         if *cur != p {
             *cur = p;
             drop(cur);
+            // (called while GPUI paints, hence on the window's thread)
+            #[cfg(windows)]
+            if let Some(video) = &self.shared.video_window {
+                video.place(p);
+            }
             self.shared.state.lock().unwrap().dirty = true;
             self.shared.wake.notify_one();
         }
@@ -541,6 +619,9 @@ impl Drop for Mpv {
         }
         // 3. destroy the player
         unsafe { mpv_terminate_destroy(self.handle.0) };
-        unsafe { av_log_set_level(AV_LOG_QUIET) };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            av_log_set_level(AV_LOG_QUIET)
+        };
     }
 }

@@ -26,6 +26,9 @@ impl Player {
             .bg(theme::c(theme::S0))
             .border_b_1()
             .border_color(theme::c(theme::LINE))
+            // Windows: the system moves the window itself from this area (and handles the
+            // double-click and the window menu); Wayland: the handlers below do it
+            .window_control_area(gpui::WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.should_move = true))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.should_move = false))
             .on_mouse_down_out(cx.listener(|this, _, _, _| this.should_move = false))

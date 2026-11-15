@@ -1391,7 +1391,8 @@ const BUFFER_COUNT: usize = 3;
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, hlsl_runtime))]
+    #[allow(unused_imports)]
     use windows::{
         Win32::Graphics::Direct3D::{
             Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
@@ -1421,17 +1422,17 @@ pub(crate) mod shader_resources {
     pub(crate) struct RawShaderBytes<'t> {
         inner: &'t [u8],
 
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, hlsl_runtime))]
         _blob: ID3DBlob,
     }
 
     impl<'t> RawShaderBytes<'t> {
         pub(crate) fn new(module: ShaderModule, target: ShaderTarget) -> Result<Self> {
-            #[cfg(not(debug_assertions))]
+            #[cfg(not(any(debug_assertions, hlsl_runtime)))]
             {
                 Ok(Self::from_bytes(module, target))
             }
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, hlsl_runtime))]
             {
                 let blob = build_shader_blob(module, target)?;
                 let inner = unsafe {
@@ -1448,7 +1449,7 @@ pub(crate) mod shader_resources {
             self.inner
         }
 
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(debug_assertions, hlsl_runtime)))]
         fn from_bytes(module: ShaderModule, target: ShaderTarget) -> Self {
             let bytes = match module {
                 ShaderModule::Quad => match target {
@@ -1488,13 +1489,9 @@ pub(crate) mod shader_resources {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, hlsl_runtime))]
     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
         unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
             let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
                 "color_text_raster.hlsl"
             } else {
@@ -1516,29 +1513,60 @@ pub(crate) mod shader_resources {
 
             let mut compile_blob = None;
             let mut error_blob = None;
-            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/platform/windows/{}", shader_name))
-                .canonicalize()?;
-
             let entry_point = PCSTR::from_raw(entry.as_ptr());
             let target_cstr = PCSTR::from_raw(target.as_ptr());
 
-            // really dirty trick because winapi bindings are unhappy otherwise
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
-            let ret = D3DCompileFromFile(
-                &HSTRING::from(shader_path.to_str().unwrap()),
-                None,
-                include_handler,
-                entry_point,
-                target_cstr,
-                D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
-                0,
-                &mut compile_blob,
-                Some(&mut error_blob),
-            );
+            // PATCH gpui-demo: when cross-compiling (no fxc.exe to precompile the shaders),
+            // the HLSL sources are embedded in the binary and compiled at startup
+            #[cfg(hlsl_runtime)]
+            let ret = {
+                let source = match shader_name {
+                    "color_text_raster.hlsl" => include_str!("color_text_raster.hlsl"),
+                    _ => include_str!("shaders.hlsl"),
+                }
+                .replacen(
+                    "#include \"alpha_correction.hlsl\"",
+                    include_str!("alpha_correction.hlsl"),
+                    1,
+                );
+                windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
+                    source.as_ptr() as *const _,
+                    source.len(),
+                    None,
+                    None,
+                    None,
+                    entry_point,
+                    target_cstr,
+                    0,
+                    0,
+                    &mut compile_blob,
+                    Some(&mut error_blob),
+                )
+            };
+            #[cfg(not(hlsl_runtime))]
+            let ret = {
+                use windows::Win32::Graphics::{
+                    Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                };
+                let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join(&format!("src/platform/windows/{}", shader_name))
+                    .canonicalize()?;
+                // really dirty trick because winapi bindings are unhappy otherwise
+                let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
+                    D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
+                );
+                D3DCompileFromFile(
+                    &HSTRING::from(shader_path.to_str().unwrap()),
+                    None,
+                    include_handler,
+                    entry_point,
+                    target_cstr,
+                    D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
+                    0,
+                    &mut compile_blob,
+                    Some(&mut error_blob),
+                )
+            };
             if ret.is_err() {
                 let Some(error_blob) = error_blob else {
                     return Err(anyhow::anyhow!("{ret:?}"));
@@ -1554,10 +1582,10 @@ pub(crate) mod shader_resources {
         }
     }
 
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(debug_assertions, hlsl_runtime)))]
     include!(concat!(env!("OUT_DIR"), "/shaders_bytes.rs"));
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, hlsl_runtime))]
     impl ShaderModule {
         pub fn as_str(&self) -> &str {
             match self {

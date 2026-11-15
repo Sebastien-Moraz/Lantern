@@ -10,7 +10,41 @@ pub(super) struct StatSample {
     cpu_ticks: u64,
 }
 
+/// Windows: memory in use and CPU time (in hundredths of a second, like Linux ticks) of
+/// our process. The thread count is not read (0).
+#[cfg(windows)]
+fn proc_self() -> (u64, u64, u64) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota: [usize; 4],
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemoryCounters, size: u32) -> i32;
+        fn GetProcessTimes(process: isize, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64)
+        -> i32;
+    }
+    let mut mem = MemoryCounters { cb: size_of::<MemoryCounters>() as u32, ..Default::default() };
+    // FILETIME: two 32-bit halves, same layout as a little-endian u64, in units of 100 ns
+    let (mut creation, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+    unsafe {
+        let process = GetCurrentProcess();
+        K32GetProcessMemoryInfo(process, &mut mem, mem.cb);
+        GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user);
+    }
+    (mem.working_set_size as u64, (kernel + user) / 100_000, 0)
+}
+
 /// Reads the RSS (bytes), CPU time (ticks) and thread count of our process.
+#[cfg(not(windows))]
 fn proc_self() -> (u64, u64, u64) {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // the fields after the process name "(…)"
@@ -110,7 +144,10 @@ impl Player {
             gi("video-params/h"),
             fps(gf("container-fps").unwrap_or(0.))
         );
-        let output = format!("{}×{} · {}", rs.width, rs.height, self.shaders_label());
+        // (Windows direct mode: mpv draws by itself, the size is the one of its window)
+        let (out_w, out_h) =
+            if rs.width > 0 { (rs.width as i64, rs.height as i64) } else { (gi("osd-width"), gi("osd-height")) };
+        let output = format!("{out_w}×{out_h} · {}", self.shaders_label());
         let audio_track = if self.jellyfin.is_some() {
             self.jellyfin_track_label(TrackKind::Audio)
         } else {

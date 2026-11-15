@@ -31,10 +31,9 @@ pub fn save(session: &Session, report: &PlaybackReport) {
     let p = Pending { session: session.clone(), report: report.clone() };
     if let (Some(f), Ok(text)) = (file(), serde_json::to_string(&p)) {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         // contains the token: readable by the user only
-        if let Ok(mut out) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&f) {
+        if let Ok(mut out) = crate::paths::create_private(&f) {
             let _ = out.write_all(text.as_bytes());
         }
     }
@@ -89,6 +88,8 @@ pub fn flush_at_startup() {
 /// Call at the very start of `main`, before any other thread is created (the signal
 /// mask is inherited: only the dedicated thread receives them).
 pub fn install_handlers() {
+    // (Windows: no signals; a closed session is caught up by `flush_at_startup`)
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);

@@ -232,6 +232,8 @@ pub fn window_button(id: &'static str, i: Icon, close: bool) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .cursor_pointer()
+        // (Windows: the bar behind is the window's drag area; the button must cover it)
+        .occlude()
         .text_color(c(T2))
         .when(close, |d| d.hover(|s| s.bg(c(0xC42B3A)).text_color(white())))
         .when(!close, |d| d.hover(|s| s.bg(c(S3)).text_color(c(T1))))

@@ -1,0 +1,3 @@
+// Resources embedded in lantern.exe: icon (id 1, the one GPUI gives its windows) and manifest.
+1 ICON "lantern.ico"
+1 24 "lantern.manifest"

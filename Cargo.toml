@@ -6,18 +6,21 @@ edition = "2024"
 [dependencies]
 env_logger = { version = "0.11", default-features = false }
 futures = { version = "0.3", default-features = false }
-# Wayland only: the X11 backend is removed (libX11/xcb are no longer loaded)
-gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 raw-window-handle = "0.6"
 # on-demand loading of NVML (GPU usage)
 libloading = "0.8"
-# signals (abrupt termination during Jellyfin playback)
-libc = "0.2"
 # Jellyfin: HTTP/JSON API
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
+smallvec = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Wayland only: the X11 backend is removed (libX11/xcb are no longer loaded)
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
+# signals (abrupt termination during Jellyfin playback), network interfaces, malloc_trim
+libc = "0.2"
 # D-Bus: MPRIS (media keys) and sleep inhibition (already used by GPUI)
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # Wayland subsurface for the video (same versions as GPUI)
@@ -25,7 +28,11 @@ wayland-client = "0.31.2"
 wayland-backend = { version = "0.3.3", features = ["client_system"] }
 wayland-protocols = { version = "0.31.2", features = ["client"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
-smallvec = "1"
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false }
+# DXGI: name of the high-performance graphics card (same version as GPUI)
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 # xattr 0.2.3 (transitive dependency of gpui) no longer compiles with recent libc
 [patch.crates-io]
