@@ -1,12 +1,12 @@
-//! Fermeture brutale pendant une lecture Jellyfin : la position finale doit quand même
-//! arriver au serveur (sinon « Reprendre » garde une position ancienne et la session
-//! reste ouverte côté serveur).
+//! Abrupt shutdown during Jellyfin playback: the final position must still reach the
+//! server (otherwise "Resume" keeps an old position and the session stays open on the
+//! server side).
 //!
-//! - la dernière progression est gardée en mémoire et sur disque
-//!   (`~/.local/state/gpui-player/jellyfin-pending.json`, à chaque envoi, toutes les 10 s) ;
-//! - signal (`kill`, Ctrl+C, fin de session) ou panique : `flush_now` l'envoie aussitôt ;
-//! - arrêt impossible à intercepter (`kill -9`, coupure de courant) : `flush_at_startup`
-//!   l'envoie au lancement suivant.
+//! - the last progress report is kept in memory and on disk
+//!   (`~/.local/state/lantern/jellyfin-pending.json`, on every send, every 10 s);
+//! - signal (`kill`, Ctrl+C, end of session) or panic: `flush_now` sends it at once;
+//! - shutdown that cannot be intercepted (`kill -9`, power cut): `flush_at_startup`
+//!   sends it on the next launch.
 
 use std::sync::Mutex;
 
@@ -26,14 +26,14 @@ fn file() -> Option<std::path::PathBuf> {
     Some(crate::paths::state_dir()?.join("jellyfin-pending.json"))
 }
 
-/// Mémorise la dernière progression (en mémoire et sur disque, fichier privé).
+/// Stores the last progress report (in memory and on disk, private file).
 pub fn save(session: &Session, report: &PlaybackReport) {
     let p = Pending { session: session.clone(), report: report.clone() };
     if let (Some(f), Ok(text)) = (file(), serde_json::to_string(&p)) {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        // contient le jeton : lisible par l'utilisateur seul
+        // contains the token: readable by the user only
         if let Ok(mut out) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&f) {
             let _ = out.write_all(text.as_bytes());
         }
@@ -41,7 +41,7 @@ pub fn save(session: &Session, report: &PlaybackReport) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
 }
 
-/// La lecture s'est terminée normalement.
+/// Playback ended normally.
 pub fn clear() {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(f) = file() {
@@ -58,7 +58,7 @@ fn send(p: &Pending) -> bool {
     ok
 }
 
-/// Envoie tout de suite la lecture en cours comme terminée (signal, panique). Bloquant.
+/// Sends the current playback as stopped right away (signal, panic). Blocking.
 pub fn flush_now() {
     let p = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(p) = p
@@ -69,9 +69,9 @@ pub fn flush_now() {
     }
 }
 
-/// Au lancement : termine côté serveur une lecture interrompue la fois précédente.
+/// At startup: ends, on the server side, a playback interrupted the previous time.
 pub fn flush_at_startup() {
-    // une seule fois par lancement : plus tard, le fichier est celui de la lecture en cours
+    // only once per launch: later, the file is that of the current playback
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -85,9 +85,9 @@ pub fn flush_at_startup() {
     }
 }
 
-/// Intercepte SIGTERM, SIGINT et SIGHUP : envoie la position finale puis quitte.
-/// À appeler au tout début de `main`, avant la création d'autres threads (le masque
-/// de signaux est hérité : seul le thread dédié les reçoit).
+/// Intercepts SIGTERM, SIGINT and SIGHUP: sends the final position then exits.
+/// Call at the very start of `main`, before any other thread is created (the signal
+/// mask is inherited: only the dedicated thread receives them).
 pub fn install_handlers() {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -100,12 +100,12 @@ pub fn install_handlers() {
             let mut sig: libc::c_int = 0;
             libc::sigwait(&set, &mut sig);
             flush_now();
-            // sortie immédiate : `exit` lancerait les nettoyages des bibliothèques (pilote
-            // graphique, mpv), qui peuvent bloquer depuis ce thread
+            // immediate exit: `exit` would run the libraries' cleanups (graphics driver,
+            // mpv), which can block from this thread
             libc::_exit(128 + sig);
         });
     }
-    // panique (même avec panic = "abort", le hook s'exécute avant l'arrêt)
+    // panic (even with panic = "abort", the hook runs before the abort)
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default(info);

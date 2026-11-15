@@ -1,5 +1,5 @@
-//! Connexion à Jellyfin : adresse du serveur, Quick Connect (code à valider depuis un
-//! appareil déjà connecté) ou nom d'utilisateur et mot de passe.
+//! Signing in to Jellyfin: server address, Quick Connect (code to approve from an
+//! already signed-in device) or username and password.
 
 use gpui::{AnyElement, Context, Div, FontWeight, div, linear_color_stop, linear_gradient, prelude::*, px};
 
@@ -8,12 +8,12 @@ use crate::icons::Icon;
 use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, T2, T3, c};
 use crate::ui::widgets::{Btn, button, icon, mini_spinner};
 
-/// Libellé de champ (12 px, gras, secondaire).
+/// Field label (12 px, bold, secondary).
 fn label(text: &str) -> Div {
     div().mb(px(6.)).text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(T2)).child(text.to_string())
 }
 
-/// Message d'erreur (fond rouge sombre, icône).
+/// Error message (dark red background, icon).
 pub(super) fn error_box(text: String) -> Div {
     div()
         .flex()
@@ -32,12 +32,90 @@ pub(super) fn error_box(text: String) -> Div {
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// « 482913 » → « 482 913 ».
+/// "482913" → "482 913".
 fn spaced_code(code: &str) -> String {
     if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.to_string() }
 }
 
 impl Browser {
+    /// Servers found on the local network: a click fills the address field.
+    fn found_servers(&self, cx: &mut Context<Self>) -> Div {
+        let scan = &self.login.scan;
+        let current = self.login.server.read(cx).text.trim().trim_end_matches('/').to_string();
+        let status = if scan.running {
+            "Recherche sur le réseau local…".to_string()
+        } else if let Some(e) = &scan.error {
+            e.clone()
+        } else if !scan.done {
+            String::new()
+        } else {
+            match scan.found.len() {
+                0 => "Aucun serveur trouvé sur le réseau local.".to_string(),
+                1 => "1 serveur trouvé sur le réseau local".to_string(),
+                n => format!("{n} serveurs trouvés sur le réseau local"),
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(T3))
+                    .when(scan.running, |d| d.child(mini_spinner("scan")))
+                    .child(div().flex_1().min_w_0().child(status))
+                    .when(!scan.running, |d| {
+                        d.child(
+                            div()
+                                .id("rescan")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_color(c(T2))
+                                .hover(|s| s.bg(c(S2)))
+                                .on_click(cx.listener(|this, _, _, cx| this.scan_network(cx)))
+                                .child("Rechercher à nouveau"),
+                        )
+                    }),
+            )
+            .children(scan.found.iter().enumerate().map(|(i, f)| {
+                let address = f.address.clone();
+                let selected = current == f.address;
+                div()
+                    .id(("found-server", i))
+                    .h(px(52.))
+                    .px_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if selected { crate::ui::theme::accent() } else { c(LINE) })
+                    .bg(c(S2))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(LINE)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_server(&address, cx)))
+                    .child(icon(Icon::Tv, 18.).text_color(c(T2)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div().text_size(px(14.)).font_weight(FontWeight::BOLD).truncate().child(f.name.clone()),
+                            )
+                            .child(div().text_size(px(12.)).text_color(c(T3)).truncate().child(f.address.clone())),
+                    )
+                    .when(selected, |d| d.child(icon(Icon::Check, 16.).text_color(crate::ui::theme::accent())))
+            }))
+    }
+
     pub(super) fn login_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = &self.login;
         let server_name = self.session.server_name.clone();
@@ -54,6 +132,7 @@ impl Browser {
                 .flex_col()
                 .gap_4()
                 .child(div().child(label("Adresse du serveur")).child(l.server.clone()))
+                .child(self.found_servers(cx))
                 .children(error)
                 .child(
                     button("qc", Btn::Primary, Some(Icon::Bolt), if l.busy { "Connexion…" } else { "Quick Connect" })
@@ -206,7 +285,7 @@ impl Browser {
                     )
                     .child(body),
             )
-            // sans serveur : lecture de fichiers locaux seulement
+            // no server: local file playback only
             .child(
                 button("local-only", Btn::Ghost, Some(Icon::Folder), "Lire un fichier local sans serveur")
                     .mt_4()

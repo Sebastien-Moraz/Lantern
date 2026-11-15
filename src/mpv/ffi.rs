@@ -1,4 +1,4 @@
-//! FFI : sous-ensemble de `mpv/client.h` et `mpv/render.h` (mpv 0.41).
+//! FFI: subset of `mpv/client.h` and `mpv/render.h` (mpv 0.41).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 
@@ -46,7 +46,16 @@ pub(super) struct MpvEventProperty {
     pub(super) format: c_int,
     pub(super) data: *mut c_void,
 }
+/// `mpv_event_end_file` (beginning of the struct).
+#[repr(C)]
+pub(super) struct MpvEventEndFile {
+    pub(super) reason: c_int,
+    pub(super) error: c_int,
+}
+pub(super) const END_FILE_EOF: c_int = 0;
+pub(super) const END_FILE_ERROR: c_int = 4;
 pub(super) const EVENT_SHUTDOWN: c_int = 1;
+pub(super) const EVENT_END_FILE: c_int = 7;
 pub(super) const EVENT_FILE_LOADED: c_int = 8;
 pub(super) const EVENT_PLAYBACK_RESTART: c_int = 21;
 pub(super) const EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -96,7 +105,7 @@ pub(super) fn check(code: c_int, what: &str) -> Result<(), String> {
     if code < 0 { Err(format!("{what}: {}", err_str(code))) } else { Ok(()) }
 }
 
-/// Pointeur brut vers le handle mpv. L'API client de mpv est thread-safe.
+/// Raw pointer to the mpv handle. mpv's client API is thread-safe.
 #[derive(Clone, Copy)]
 pub(super) struct Handle(pub(super) *mut MpvHandle);
 unsafe impl Send for Handle {}
@@ -118,7 +127,7 @@ pub(super) struct MpvOpenglFbo {
 
 #[link(name = "avutil")]
 unsafe extern "C" {
-    /// Niveau des messages de FFmpeg (bibliothèque partagée avec mpv).
+    /// FFmpeg's log level (library shared with mpv).
     pub(super) fn av_log_set_level(level: c_int);
 }
 /// AV_LOG_QUIET

@@ -1,10 +1,12 @@
-//! Client Jellyfin : connexion (Quick Connect ou mot de passe), catalogue, images,
-//! lecture (flux direct) et suivi de lecture (reprise, « vu »).
+//! Jellyfin client: sign-in (Quick Connect or password), catalogue, images,
+//! playback (direct stream) and playback tracking (resume, "watched").
 //!
-//! Toutes les fonctions sont bloquantes : à appeler depuis un thread de fond.
-//! La session (serveur, utilisateur, jeton) est gardée dans
-//! `~/.local/state/gpui-player/jellyfin.json`, lisible seulement par l'utilisateur.
+//! All functions are blocking: call them from a background thread.
+//! The session (server, user, token) is kept in
+//! `~/.local/state/lantern/jellyfin.json`, readable only by the user.
 
+pub mod blurhash;
+pub mod discovery;
 pub mod images;
 pub mod models;
 pub mod pending;
@@ -18,21 +20,21 @@ use serde_json::json;
 pub use images::ImageCache;
 pub use models::*;
 
-const CLIENT_NAME: &str = "Lecteur GPUI";
+const CLIENT_NAME: &str = "Lantern";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Champs demandés pour les listes (affiches, avancement) : sans les résumés, que les
-/// grilles n'affichent pas (une bibliothèque de 1 000 films pèse bien moins lourd).
+/// Fields requested for lists (posters, progress): without the overviews, which the
+/// grids do not show (a library of 1,000 films weighs far less).
 const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
-/// Pour « Reprendre » et « À suivre » (le premier élément sert d'en-tête à l'accueil).
+/// For "Resume" and "Next up" (the first item serves as the home page's header).
 const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
-/// Les épisodes affichent leur résumé dans la liste.
+/// Episodes show their overview in the list.
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
-/// Champs demandés pour une fiche détaillée.
+/// Fields requested for a detail page.
 const DETAIL_FIELDS: &str =
     "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path";
 
-/// Ce qui est mémorisé entre deux lancements.
+/// What is remembered between two launches.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub server: String,
@@ -48,7 +50,7 @@ impl Session {
         Some(crate::paths::state_dir()?.join("jellyfin.json"))
     }
 
-    /// Session enregistrée (même sans jeton : garde le serveur et l'identifiant d'appareil).
+    /// Saved session (even without a token: keeps the server and the device identifier).
     pub fn load() -> Session {
         let mut s: Session = Self::file()
             .and_then(|f| std::fs::read_to_string(f).ok())
@@ -64,7 +66,7 @@ impl Session {
         let Some(f) = Self::file() else { return };
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let Ok(text) = serde_json::to_string_pretty(self) else { return };
-        // le jeton donne accès au compte : fichier lisible par l'utilisateur seul
+        // the token gives access to the account: file readable by the user only
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&f);
@@ -78,7 +80,7 @@ impl Session {
     }
 }
 
-/// Identifiant aléatoire (128 bits en hexadécimal).
+/// Random identifier (128 bits in hexadecimal).
 fn random_id() -> String {
     let mut b = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -88,7 +90,7 @@ fn random_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Types d'éléments listés dans une bibliothèque.
+/// Item types listed in a library.
 fn library_types(library: &Item) -> &'static str {
     match library.collection_type.as_deref() {
         Some("movies") => "Movie",
@@ -98,8 +100,8 @@ fn library_types(library: &Item) -> &'static str {
     }
 }
 
-/// Nom de la machine, affiché dans Jellyfin (appareils, sessions). Jamais vide :
-/// Jellyfin refuse les requêtes sans nom d'appareil (`/etc/hostname` peut être vide).
+/// Machine name, shown in Jellyfin (devices, sessions). Never empty:
+/// Jellyfin rejects requests without a device name (`/etc/hostname` may be empty).
 fn device_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
@@ -111,7 +113,7 @@ fn device_name() -> &'static str {
     })
 }
 
-/// Adresse saisie → URL de base : ajoute `http://` si absent, retire le `/` final.
+/// Entered address → base URL: adds `http://` if missing, removes the trailing `/`.
 pub fn normalize_server(input: &str) -> String {
     let s = input.trim().trim_end_matches('/');
     if s.contains("://") { s.to_string() } else { format!("http://{s}") }
@@ -122,16 +124,16 @@ struct Inner {
     session: Session,
 }
 
-/// Client HTTP partageable entre threads (connexions réutilisées).
+/// HTTP client shareable between threads (connections are reused).
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// Texte des erreurs 401 : la session n'est plus valable (jeton révoqué ou expiré).
+/// Text of 401 errors: the session is no longer valid (token revoked or expired).
 pub const UNAUTHORIZED: &str = "session expirée ou révoquée";
 
-/// L'erreur signale-t-elle une session plus valable ?
+/// Does the error indicate a session that is no longer valid?
 pub fn is_unauthorized(e: &str) -> bool {
     e.contains(UNAUTHORIZED)
 }
@@ -152,7 +154,7 @@ impl Client {
         &self.0.session
     }
 
-    /// Le même client, connecté avec ce résultat d'authentification.
+    /// The same client, signed in with this authentication result.
     pub fn with_auth(&self, auth: &AuthResult, server_name: &str) -> Self {
         let mut s = self.0.session.clone();
         s.user_id = auth.user.id.clone();
@@ -166,7 +168,7 @@ impl Client {
         format!("{}{path}", self.0.session.server)
     }
 
-    /// En-tête d'identification Jellyfin (client, appareil, jeton).
+    /// Jellyfin identification header (client, device, token).
     fn auth_header(&self) -> String {
         let s = &self.0.session;
         let device = device_name();
@@ -180,7 +182,7 @@ impl Client {
         h
     }
 
-    /// Erreur HTTP → message, avec le début de la réponse du serveur.
+    /// HTTP error → message, with the start of the server's response.
     fn check(resp: &mut ureq::http::Response<ureq::Body>, what: &str) -> Result<()> {
         let code = resp.status().as_u16();
         if (200..300).contains(&code) {
@@ -217,7 +219,7 @@ impl Client {
         resp.body_mut().read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
     }
 
-    /// POST sans réponse attendue.
+    /// POST with no response expected.
     fn post(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
         let req = self.0.agent.post(self.url(path)).header("Authorization", self.auth_header());
         let mut resp = match body {
@@ -228,7 +230,7 @@ impl Client {
         Self::check(&mut resp, path)
     }
 
-    /// Octets bruts (images).
+    /// Raw bytes (images).
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let mut resp =
             self.0.agent.get(url).header("Authorization", self.auth_header()).call().map_err(|e| e.to_string())?;
@@ -236,7 +238,7 @@ impl Client {
         resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())
     }
 
-    // ------------------------------------------------------------ connexion
+    // ------------------------------------------------------------ sign-in
 
     pub fn public_info(&self) -> Result<PublicInfo> {
         self.get_json("/System/Info/Public", &[])
@@ -246,13 +248,13 @@ impl Client {
         self.get_json::<bool>("/QuickConnect/Enabled", &[]).unwrap_or(false)
     }
 
-    /// Démarre Quick Connect : le code est à valider dans Jellyfin
-    /// (Paramètres → Quick Connect) depuis un appareil déjà connecté.
+    /// Starts Quick Connect: the code is to be approved in Jellyfin
+    /// (Settings → Quick Connect) from a device that is already signed in.
     pub fn quick_connect_start(&self) -> Result<QuickConnect> {
         self.post_json("/QuickConnect/Initiate", &json!({}))
     }
 
-    /// `true` quand le code a été validé.
+    /// `true` once the code has been approved.
     pub fn quick_connect_check(&self, secret: &str) -> Result<bool> {
         Ok(self.get_json::<QuickConnect>("/QuickConnect/Connect", &[("secret", secret)])?.authenticated)
     }
@@ -265,7 +267,7 @@ impl Client {
         self.post_json("/Users/AuthenticateByName", &json!({ "Username": user, "Pw": password }))
     }
 
-    /// Déconnexion côté serveur (le jeton n'est plus valable).
+    /// Server-side logout (the token is no longer valid).
     pub fn logout(&self) {
         let _ = self.post("/Sessions/Logout", None);
     }
@@ -276,33 +278,33 @@ impl Client {
         &self.0.session.user_id
     }
 
-    /// Bibliothèques de l'utilisateur (Films, Séries…).
+    /// The user's libraries (Films, Series…).
     pub fn views(&self) -> Result<Vec<Item>> {
         Ok(self.get_json::<ItemsResult>("/UserViews", &[("userId", self.user())])?.items)
     }
 
-    /// En cours de visionnage (« Reprendre »).
+    /// Currently being watched ("Resume").
     pub fn resume(&self, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
         let q = [("userId", self.user()), ("limit", &limit), ("fields", RESUME_FIELDS), ("mediaTypes", "Video")];
         Ok(self.get_json::<ItemsResult>("/UserItems/Resume", &q)?.items)
     }
 
-    /// Prochains épisodes des séries en cours (« À suivre »).
+    /// Next episodes of the series in progress ("Next up").
     pub fn next_up(&self, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
         let q = [("userId", self.user()), ("limit", &limit), ("fields", RESUME_FIELDS), ("enableResumable", "false")];
         Ok(self.get_json::<ItemsResult>("/Shows/NextUp", &q)?.items)
     }
 
-    /// Derniers ajouts d'une bibliothèque.
+    /// Latest additions to a library.
     pub fn latest(&self, library_id: &str, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
         let q = [("userId", self.user()), ("parentId", library_id), ("limit", &limit), ("fields", LIST_FIELDS)];
         self.get_json("/Items/Latest", &q)
     }
 
-    /// Contenu d'une bibliothèque : films ou séries, triés par nom.
+    /// Contents of a library: films or series, sorted by name.
     pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
         let (sort_by, natural_ascending) = match query.sort {
             Sort::Name => ("SortName", true),
@@ -332,7 +334,7 @@ impl Client {
         self.get_json("/Items", &q)
     }
 
-    /// Nombre de titres d'une bibliothèque (films ou séries).
+    /// Number of titles in a library (films or series).
     pub fn library_count(&self, library: &Item) -> Result<u32> {
         let q = [
             ("userId", self.user()),
@@ -345,21 +347,21 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.total_record_count)
     }
 
-    /// Genres présents dans une bibliothèque (puces de filtre).
+    /// Genres present in a library (filter chips).
     pub fn library_genres(&self, library: &Item) -> Result<Vec<String>> {
         let q =
             [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", library_types(library))];
         Ok(self.get_json::<QueryFilters>("/Items/Filters", &q)?.genres)
     }
 
-    /// L'élément est-il dans une bibliothèque d'animés (nom contenant « anim ») ?
+    /// Is the item in an anime library (name containing "anim")?
     pub fn in_anime_library(&self, item_id: &str) -> bool {
         self.get_json::<Vec<Item>>(&format!("/Items/{item_id}/Ancestors"), &[("userId", self.user())])
             .map(|a| a.iter().any(|i| i.name.to_lowercase().contains("anim")))
             .unwrap_or(false)
     }
 
-    /// Épisode qui suit `episode` dans la série (saison suivante comprise).
+    /// Episode that follows `episode` in the series (next season included).
     pub fn next_episode(&self, episode: &Item) -> Result<Option<Item>> {
         let Some(series) = episode.series_id.as_deref() else { return Ok(None) };
         let q = [("userId", self.user()), ("adjacentTo", episode.id.as_str()), ("fields", LIST_FIELDS)];
@@ -368,13 +370,13 @@ impl Client {
         Ok(pos.and_then(|p| items.into_iter().nth(p + 1)))
     }
 
-    /// Prochain épisode à voir d'une série (« Reprendre S01E06 »).
+    /// Next episode to watch in a series ("Resume S01E06").
     pub fn series_next_up(&self, series_id: &str) -> Result<Option<Item>> {
         let q = [("userId", self.user()), ("seriesId", series_id), ("limit", "1"), ("fields", LIST_FIELDS)];
         Ok(self.get_json::<ItemsResult>("/Shows/NextUp", &q)?.items.into_iter().next())
     }
 
-    /// Intro, générique, résumé… repérés par le serveur, triés par début.
+    /// Intro, credits, recap… detected by the server, sorted by start.
     pub fn media_segments(&self, item_id: &str) -> Result<Vec<MediaSegment>> {
         let q = [("includeSegmentTypes", "Intro"), ("includeSegmentTypes", "Outro"), ("includeSegmentTypes", "Recap")];
         let mut v = self.get_json::<MediaSegments>(&format!("/MediaSegments/{item_id}"), &q)?.items;
@@ -382,12 +384,12 @@ impl Client {
         Ok(v)
     }
 
-    /// Planche d'aperçus n° `index` (JPEG).
+    /// Preview sheet no. `index` (JPEG).
     pub fn trickplay_sheet(&self, item_id: &str, source_id: &str, width: u32, index: u32) -> Result<Vec<u8>> {
         self.get_bytes(&self.url(&format!("/Videos/{item_id}/Trickplay/{width}/{index}.jpg?mediaSourceId={source_id}")))
     }
 
-    /// Fiche complète d'un élément (avec les fichiers et pistes).
+    /// Full record of an item (with its files and tracks).
     pub fn item(&self, id: &str) -> Result<Item> {
         self.get_json(&format!("/Items/{id}"), &[("userId", self.user()), ("fields", DETAIL_FIELDS)])
     }
@@ -402,7 +404,7 @@ impl Client {
         Ok(self.get_json::<ItemsResult>(&format!("/Shows/{series_id}/Episodes"), &q)?.items)
     }
 
-    /// Recherche de films, séries et épisodes.
+    /// Search for films, series and episodes.
     pub fn search(&self, term: &str, limit: u32) -> Result<Vec<Item>> {
         let limit = limit.to_string();
         let q = [
@@ -434,8 +436,8 @@ impl Client {
 
     // ------------------------------------------------------------ images
 
-    /// URL d'une image (`kind` : « Primary », « Backdrop », « Thumb »…), au format JPEG,
-    /// réduite à `max_width` pixels de large.
+    /// URL of an image (`kind`: "Primary", "Backdrop", "Thumb"…), in JPEG format,
+    /// scaled down to `max_width` pixels wide.
     pub fn image_url(&self, item_id: &str, kind: &str, tag: Option<&str>, max_width: u32) -> String {
         let mut u = self.url(&format!("/Items/{item_id}/Images/{kind}?maxWidth={max_width}&quality=90&format=Jpg"));
         if let Some(t) = tag {
@@ -444,10 +446,15 @@ impl Client {
         u
     }
 
-    // ------------------------------------------------------------ lecture
+    /// URL of an item's logo (stylised title), as PNG: it is transparent.
+    pub fn logo_url(&self, item_id: &str, tag: &str, max_width: u32) -> String {
+        self.url(&format!("/Items/{item_id}/Images/Logo?maxWidth={max_width}&format=Png&tag={tag}"))
+    }
 
-    /// URL du flux direct (fichier d'origine, sans transcodage) : lue par mpv.
-    /// Le jeton est dans l'URL : mpv ne transmet pas nos en-têtes.
+    // ------------------------------------------------------------ playback
+
+    /// URL of the direct stream (original file, no transcoding): played by mpv.
+    /// The token is in the URL: mpv does not forward our headers.
     pub fn stream_url(&self, item_id: &str, media_source_id: &str, play_session_id: &str) -> String {
         let s = &self.0.session;
         self.url(&format!(
@@ -457,19 +464,19 @@ impl Client {
         ))
     }
 
-    /// Fait lire au serveur, en avance, les zones du fichier dont mpv aura besoin pour
-    /// démarrer : le début (en-tête), la fin (index des MKV) et la position de reprise.
-    /// La première lecture d'un fichier sur le disque du serveur prend 5 à 6 s (mesuré) ;
-    /// une fois ces zones lues, mpv démarre en 0,1 à 0,4 s. Les trois zones sont demandées
-    /// en même temps. Bloquant : à appeler en fond.
+    /// Makes the server read, ahead of time, the areas of the file mpv will need to
+    /// start: the beginning (header), the end (MKV index) and the resume position.
+    /// The first read of a file on the server's disk takes 5 to 6 s (measured);
+    /// once these areas have been read, mpv starts in 0.1 to 0.4 s. The three areas are
+    /// requested at the same time. Blocking: call in the background.
     pub fn warm_up(&self, item: &Item, at: f64) {
         let Some(src) = item.media_sources.first() else { return };
         let Some(size) = src.size.filter(|s| *s > 0) else { return };
         let dur = item.runtime_secs().unwrap_or(0.);
         let pos = if dur > 0. { (size as f64 * (at / dur).clamp(0., 1.)) as u64 } else { 0 };
         const M: u64 = 1 << 20;
-        // Autour de la reprise : la position dans le fichier est estimée au débit moyen,
-        // mais le débit varie le long du film ; marge d'environ ±40 s de vidéo.
+        // Around the resume point: the position in the file is estimated at the average
+        // bitrate, but the bitrate varies along the film; margin of about ±40 s of video.
         let per_sec = if dur > 0. { (size as f64 / dur) as u64 } else { M };
         let margin = (per_sec * 40).clamp(8 * M, 48 * M);
         let zones = [
@@ -494,7 +501,7 @@ impl Client {
         });
     }
 
-    /// URL complète (pour mpv) d'un chemin du serveur, avec le jeton s'il n'y est pas déjà.
+    /// Full URL (for mpv) of a server path, with the token if it is not already there.
     pub fn absolute_url(&self, path: &str) -> String {
         let lower = path.to_ascii_lowercase();
         if lower.contains("apikey=") || lower.contains("api_key=") {
@@ -504,10 +511,10 @@ impl Client {
         format!("{}{sep}api_key={}", self.url(path), self.0.session.token)
     }
 
-    /// Demande au serveur un flux transcodé (HLS, H.264, SDR) limité à `quality`, à partir
-    /// de `start` secondes. Les sous-titres texte sont livrés en fichiers séparés. Un film HDR
-    /// est converti en SDR par le serveur (« tone mapping », à activer dans Jellyfin) ; la
-    /// qualité originale, elle, garde le HDR (converti par mpv à l'affichage).
+    /// Asks the server for a transcoded stream (HLS, H.264, SDR) limited to `quality`, starting
+    /// at `start` seconds. Text subtitles are delivered as separate files. An HDR film
+    /// is converted to SDR by the server ("tone mapping", to be enabled in Jellyfin); the
+    /// original quality, however, keeps HDR (converted by mpv at display time).
     pub fn transcode_info(
         &self,
         item_id: &str,
@@ -545,7 +552,7 @@ impl Client {
                     "Conditions": [
                         { "Condition": "LessThanEqual", "Property": "Height", "Value": height, "IsRequired": false },
                         { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false },
-                        // flux transcodé toujours en SDR : le serveur convertit le HDR (tone mapping)
+                        // transcoded stream always in SDR: the server converts HDR (tone mapping)
                         { "Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": false }
                     ]
                 }],
@@ -564,7 +571,7 @@ impl Client {
         Ok((source, info.play_session_id.unwrap_or_default()))
     }
 
-    /// Arrête le transcodage en cours sur le serveur (libère le processeur du serveur).
+    /// Stops the transcoding in progress on the server (frees the server's CPU).
     pub fn stop_transcoding(&self, play_session_id: &str) {
         let path =
             format!("/Videos/ActiveEncodings?deviceId={}&playSessionId={play_session_id}", self.0.session.device_id);
@@ -586,13 +593,13 @@ impl Client {
     }
 }
 
-// ------------------------------------------------------------ préférence de qualité
+// ------------------------------------------------------------ quality preference
 
 fn quality_file() -> Option<std::path::PathBuf> {
     Some(crate::paths::state_dir()?.join("jellyfin-quality.txt"))
 }
 
-/// Qualité choisie la dernière fois (`None` : originale).
+/// Quality chosen last time (`None`: original).
 pub fn load_quality() -> Option<Quality> {
     let text = std::fs::read_to_string(quality_file()?).ok()?;
     let (size, bitrate) = text.trim().split_once('@')?;

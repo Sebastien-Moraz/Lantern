@@ -1,14 +1,15 @@
-//! Lecteur vidéo en Rust : GPUI (interface, rendu GPU) + libmpv (lecture).
+//! Video player in Rust: GPUI (interface, GPU rendering) + libmpv (playback).
 //!
-//! Interface plein cadre façon YouTube / Netflix / Plex : contrôles en surimpression
-//! qui se masquent tout seuls, barre de progression avec aperçu du temps et zone
-//! préchargée, menus vitesse / audio / sous-titres, reprise de lecture, récents,
-//! glisser-déposer, raccourcis clavier YouTube.
+//! Full-frame interface in the style of YouTube / Netflix / Plex: overlay controls
+//! that hide on their own, progress bar with time preview and buffered range,
+//! speed / audio / subtitle menus, playback resume, recents,
+//! drag and drop, YouTube keyboard shortcuts.
 
 mod browse;
 mod desktop;
 mod gpu;
 mod icons;
+mod install;
 mod jellyfin;
 mod mpv;
 mod paths;
@@ -27,8 +28,8 @@ use gpui::{
 use icons::Assets;
 use player::*;
 
-/// Mode ligne de commande pour Jellyfin (diagnostic) :
-/// `--jellyfin-login <serveur>` (Quick Connect) et `--jellyfin-test`.
+/// Command-line mode for Jellyfin (diagnostics):
+/// `--jellyfin-login <server>` (Quick Connect) and `--jellyfin-test`.
 fn jellyfin_cli(args: &[String]) -> Option<i32> {
     use jellyfin::{Client, Session, normalize_server};
     match args.first().map(String::as_str)? {
@@ -40,20 +41,20 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
             let info = match client.public_info() {
                 Ok(i) => i,
                 Err(e) => {
-                    eprintln!("Serveur injoignable : {e}");
+                    eprintln!("Server unreachable: {e}");
                     return Some(1);
                 }
             };
-            println!("Serveur « {} » (Jellyfin {})", info.server_name, info.version);
+            println!("Server \"{}\" (Jellyfin {})", info.server_name, info.version);
             let qc = match client.quick_connect_start() {
                 Ok(q) => q,
                 Err(e) => {
-                    eprintln!("Quick Connect indisponible : {e}");
+                    eprintln!("Quick Connect unavailable: {e}");
                     return Some(1);
                 }
             };
-            println!("Code Quick Connect : {}", qc.code);
-            println!("À valider dans Jellyfin : Paramètres (profil) → Quick Connect. En attente…");
+            println!("Quick Connect code: {}", qc.code);
+            println!("Approve it in Jellyfin: Settings (profile) → Quick Connect. Waiting…");
             for _ in 0..300 {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 if client.quick_connect_check(&qc.secret).unwrap_or(false) {
@@ -61,7 +62,7 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
                         Ok(auth) => {
                             let c = client.with_auth(&auth, &info.server_name);
                             c.session().save();
-                            println!("Connecté en tant que {}.", auth.user.name);
+                            println!("Signed in as {}.", auth.user.name);
                             return Some(0);
                         }
                         Err(e) => {
@@ -71,14 +72,14 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
                     }
                 }
             }
-            eprintln!("Délai dépassé.");
+            eprintln!("Timed out.");
             Some(1)
         }
         "--jellyfin-probe" => {
-            // aperçus et segments d'un élément, tels que lus par le lecteur
+            // previews and segments of an item, as read by the player
             let client = Client::new(Session::load());
             let Some(id) = args.get(1) else {
-                eprintln!("usage : --jellyfin-probe <id>");
+                eprintln!("usage: --jellyfin-probe <id>");
                 return Some(2);
             };
             let item = match client.item(id) {
@@ -93,25 +94,25 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
             match item.trickplay_for(&source) {
                 Some(t) => {
                     println!(
-                        "aperçus : {}×{} px, planches de {}×{}, {} vignettes, une toutes les {} ms",
+                        "previews: {}×{} px, sheets of {}×{}, {} thumbnails, one every {} ms",
                         t.width, t.height, t.tile_width, t.tile_height, t.thumbnail_count, t.interval
                     );
                     match client.trickplay_sheet(&item.id, &source, t.width, 0).map(|b| image::load_from_memory(&b)) {
-                        Ok(Ok(img)) => println!("planche 0 : {}×{} px", img.width(), img.height()),
-                        Ok(Err(e)) => println!("planche 0 illisible : {e}"),
-                        Err(e) => println!("planche 0 : {e}"),
+                        Ok(Ok(img)) => println!("sheet 0: {}×{} px", img.width(), img.height()),
+                        Ok(Err(e)) => println!("sheet 0 unreadable: {e}"),
+                        Err(e) => println!("sheet 0: {e}"),
                     }
                 }
-                None => println!("aperçus : aucun"),
+                None => println!("previews: none"),
             }
             match client.media_segments(&item.id) {
-                Ok(v) if v.is_empty() => println!("segments : aucun"),
+                Ok(v) if v.is_empty() => println!("segments: none"),
                 Ok(v) => {
                     for s in v {
                         println!("segment {:<6} {:>7.1} s → {:>7.1} s", s.kind, s.start(), s.end());
                     }
                 }
-                Err(e) => println!("segments : {e}"),
+                Err(e) => println!("segments: {e}"),
             }
             Some(0)
         }
@@ -126,21 +127,21 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
                             i.kind,
                             i.series_name.as_ref().map_or(i.name.clone(), |s| format!("{s} — {}", i.name)),
                             i.collection_type.clone().unwrap_or_default(),
-                            i.progress().map_or(String::new(), |p| format!("{:.0} %", p * 100.))
+                            i.progress().map_or(String::new(), |p| format!("{:.0}%", p * 100.))
                         );
                     }
                 }
-                Err(e) => println!("== {title} : ERREUR {e}"),
+                Err(e) => println!("== {title}: ERROR {e}"),
             };
             let views = client.views();
-            show("Bibliothèques", views.clone());
-            show("Reprendre", client.resume(12));
-            show("À suivre", client.next_up(12));
+            show("Libraries", views.clone());
+            show("Resume", client.resume(12));
+            show("Next up", client.next_up(12));
             for v in views.unwrap_or_default() {
-                show(&format!("Récents : {}", v.name), client.latest(&v.id, 8));
+                show(&format!("Latest: {}", v.name), client.latest(&v.id, 8));
                 match client.library(&v, &Default::default(), 0, 5) {
-                    Ok(r) => println!("   → {} éléments au total", r.total_record_count),
-                    Err(e) => println!("   → ERREUR {e}"),
+                    Ok(r) => println!("   → {} items in total", r.total_record_count),
+                    Err(e) => println!("   → ERROR {e}"),
                 }
             }
             Some(0)
@@ -149,7 +150,7 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
     }
 }
 
-/// Les raccourcis du lecteur sont inactifs pendant la saisie dans un champ de texte.
+/// Player shortcuts are disabled while typing in a text field.
 const KEYS: Option<&str> = Some("!TextInput");
 
 fn main() {
@@ -157,9 +158,11 @@ fn main() {
     if let Some(code) = jellyfin_cli(&args) {
         std::process::exit(code);
     }
-    env_logger::init(); // messages internes de GPUI/mpv : RUST_LOG=warn cargo run
+    // launcher and icon for the desktop (off the startup path)
+    std::thread::spawn(install::desktop_entry);
+    env_logger::init(); // internal GPUI/mpv messages: RUST_LOG=warn cargo run
     system::select_graphics_driver();
-    // après select_graphics_driver (qui modifie l'environnement) : crée un thread
+    // after select_graphics_driver (which modifies the environment): spawns a thread
     jellyfin::pending::install_handlers();
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         ui::theme::load_fonts(cx);
@@ -200,7 +203,7 @@ fn main() {
                 window_decorations: Some(WindowDecorations::Client),
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(560.), px(360.))),
-                app_id: Some("gpui-player".into()),
+                app_id: Some(install::APP_ID.into()),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Player::new(window, cx)),

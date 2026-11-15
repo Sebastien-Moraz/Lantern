@@ -1,5 +1,5 @@
-//! Préférences : apparence (couleur d'accent), valeurs par défaut de la lecture,
-//! interface, serveur. Les choix sont enregistrés tout de suite.
+//! Preferences: appearance (accent colour), playback defaults,
+//! interface, server. Choices are saved immediately.
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px};
 
@@ -12,7 +12,7 @@ use crate::shaders;
 use crate::ui::theme::{ERR, LINE, OK, S1, T2, accent, c};
 use crate::ui::widgets::{Btn, button, chip, count_badge, icon, overline, progress, segment, segmented, toggle};
 
-/// Qualités par défaut proposées (`None` : originale).
+/// Default qualities offered (`None`: original).
 const QUALITY_CHOICES: [(Option<Quality>, &str); 4] = [
     (None, "Originale"),
     (Some(Quality { width: 1920, height: 1080, bitrate: 10_000_000 }), "1080p"),
@@ -20,7 +20,7 @@ const QUALITY_CHOICES: [(Option<Quality>, &str); 4] = [
     (Some(Quality { width: 854, height: 480, bitrate: 2_000_000 }), "480p"),
 ];
 
-/// Préréglages de shaders proposés : (libellé, nom du préréglage dans `shaders::PRESETS`).
+/// Shader presets offered: (label, preset name in `shaders::PRESETS`).
 const SHADER_CHOICES: [(&str, Option<&str>); 6] = [
     ("Aucun", None),
     ("Anime4K A", Some("Anime4K A (HQ)")),
@@ -34,12 +34,12 @@ fn shader_paths(name: Option<&str>) -> Vec<String> {
     name.and_then(|n| shaders::PRESETS.iter().find(|p| p.name == n)).map(|p| p.paths()).unwrap_or_default()
 }
 
-/// Carte de section (surface 1, bordure, rayon 12).
+/// Section card (surface 1, border, radius 12).
 fn card() -> Div {
     div().rounded(px(12.)).bg(c(S1)).border_1().border_color(c(LINE)).flex().flex_col()
 }
 
-/// Ligne de réglage : titre, explication facultative, contrôle à droite.
+/// Setting row: title, optional explanation, control on the right.
 fn row(title: &str, sub: Option<&str>, control: impl IntoElement, first: bool) -> Div {
     div()
         .px(px(22.))
@@ -59,7 +59,7 @@ fn row(title: &str, sub: Option<&str>, control: impl IntoElement, first: bool) -
 }
 
 impl Browser {
-    /// Contrôle segmenté pour une préférence.
+    /// Segmented control for a preference.
     fn pref_segments<T: PartialEq + Copy + 'static>(
         &self,
         key: &str,
@@ -92,7 +92,7 @@ impl Browser {
         let p = prefs::get();
         let a = accent();
 
-        // ------------------------------------------------------------ apparence
+        // ------------------------------------------------------------ appearance
         let swatches = div().flex().items_center().gap(px(10.)).children(ACCENTS.iter().map(|&hex| {
             let on = p.accent == hex;
             div()
@@ -145,7 +145,7 @@ impl Browser {
                     .child(overline("En cours", a)),
             );
 
-        // ------------------------------------------------------------ lecture
+        // ------------------------------------------------------------ playback
         let shader_current =
             SHADER_CHOICES.iter().position(|(_, n)| shader_paths(*n) == self.pref_shaders).map(|i| SHADER_CHOICES[i].1);
         let playback = card()
@@ -255,7 +255,7 @@ impl Browser {
                 false,
             ));
 
-        // ------------------------------------------------------------ serveur
+        // ------------------------------------------------------------ server
         let connected = self.client.is_some();
         let online = connected && self.home.error.is_none();
         let kv = |k: &str, v: AnyElement| {

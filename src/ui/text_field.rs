@@ -1,8 +1,8 @@
-//! Champ de texte minimal (GPUI 0.2 n'en fournit pas) : saisie au clavier, effacement,
-//! collage (Ctrl+V), Entrée pour valider. Pas de curseur déplaçable ni de sélection.
+//! Minimal text field (GPUI 0.2 does not provide one): keyboard input, deletion,
+//! paste (Ctrl+V), Enter to submit. No movable cursor and no selection.
 //!
-//! Le contexte clavier `TextInput` désactive les raccourcis du lecteur pendant la saisie
-//! (ils sont déclarés avec la condition `!TextInput`).
+//! The `TextInput` key context disables the player shortcuts while typing
+//! (they are declared with the `!TextInput` condition).
 
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window, div,
@@ -19,11 +19,11 @@ pub enum TextFieldEvent {
 pub struct TextField {
     pub text: String,
     placeholder: SharedString,
-    /// Mot de passe : affiché en points.
+    /// Password: shown as dots.
     secret: bool,
-    /// Sans cadre ni fond : intégré dans un conteneur (barre de recherche).
+    /// No frame or background: embedded in a container (search bar).
     bare: bool,
-    /// Valeur refusée (bordure rouge).
+    /// Value rejected (red border).
     pub invalid: bool,
     focus: FocusHandle,
 }
@@ -78,7 +78,7 @@ impl TextField {
         match k.key.as_str() {
             "enter" => cx.emit(TextFieldEvent::Submit),
             "backspace" if ctrl => {
-                // efface le dernier mot
+                // deletes the last word
                 let trimmed = self.text.trim_end();
                 let cut = trimmed.rfind(' ').map_or(0, |i| i + 1);
                 self.text.truncate(cut);
@@ -94,7 +94,7 @@ impl TextField {
                     cx.emit(TextFieldEvent::Changed);
                 }
             }
-            // Échap et Tab remontent (retour, navigation)
+            // Escape and Tab bubble up (back, navigation)
             "escape" | "tab" => return,
             _ => match &k.key_char {
                 Some(c) if !ctrl && !k.modifiers.alt && !c.chars().any(char::is_control) => {
@@ -156,7 +156,7 @@ impl Render for TextField {
                     .whitespace_nowrap()
                     .text_color(if self.text.is_empty() { c(T3) } else { c(T1) })
                     .child(shown)
-                    // curseur (barre fixe en fin de texte)
+                    // cursor (fixed bar at the end of the text)
                     .when(focused, |d| d.child(div().ml(px(1.)).w(px(2.)).h(px(18.)).bg(a))),
             )
     }

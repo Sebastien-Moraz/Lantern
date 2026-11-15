@@ -1,10 +1,10 @@
-//! Intégration au bureau, par D-Bus (thread `desktop`) :
-//! - **MPRIS** : touches multimédia du clavier/casque et contrôles du lecteur dans
-//!   le menu système de GNOME (titre, lecture/pause, position, volume) ;
-//! - **anti-veille** : l'écran ne s'éteint pas pendant la lecture
-//!   (`org.freedesktop.ScreenSaver.Inhibit`, géré par GNOME et KDE).
+//! Desktop integration, over D-Bus (`desktop` thread):
+//! - **MPRIS**: keyboard/headset media keys and player controls in the
+//!   GNOME system menu (title, play/pause, position, volume);
+//! - **sleep inhibition**: the screen does not turn off during playback
+//!   (`org.freedesktop.ScreenSaver.Inhibit`, handled by GNOME and KDE).
 //!
-//! mpv ne bloque la mise en veille que dans sa propre fenêtre, pas en libmpv.
+//! mpv only blocks sleep in its own window, not as libmpv.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,11 +17,11 @@ use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use crate::mpv::{Mpv, PlayerState};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
-const BUS_NAME: &str = "org.mpris.MediaPlayer2.gpui_player";
+const BUS_NAME: &str = "org.mpris.MediaPlayer2.lantern";
 
-/// Identifiant MPRIS du média en cours (change à chaque fichier).
+/// MPRIS identifier of the current media (changes with each file).
 fn track_id(st: &PlayerState) -> ObjectPath<'static> {
-    ObjectPath::try_from(format!("/org/gpui_player/track/{}", st.file_gen)).unwrap()
+    ObjectPath::try_from(format!("/org/lantern/track/{}", st.file_gen)).unwrap()
 }
 
 // ------------------------------------------------------------------ MPRIS
@@ -46,11 +46,11 @@ impl Root {
     }
     #[zbus(property)]
     fn identity(&self) -> String {
-        "Lecteur".into()
+        "Lantern".into()
     }
     #[zbus(property)]
     fn desktop_entry(&self) -> String {
-        "gpui-player".into()
+        "lantern".into()
     }
     #[zbus(property)]
     fn supported_uri_schemes(&self) -> Vec<String> {
@@ -82,7 +82,7 @@ impl Player {
     }
     fn next(&self) {}
     fn previous(&self) {}
-    /// `offset` en microsecondes.
+    /// `offset` in microseconds.
     fn seek(&self, offset: i64) {
         self.mpv.seek_relative(offset as f64 / 1e6);
     }
@@ -156,7 +156,7 @@ impl Player {
         self.mpv.set_f64("volume", (v * 100.).clamp(0., 100.));
         self.mpv.set_flag("mute", false);
     }
-    /// Lue à la demande par le bureau (pas de signal de changement, comme le veut MPRIS).
+    /// Read on demand by the desktop (no change signal, as MPRIS requires).
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
         (self.mpv.state().pos * 1e6) as i64
@@ -198,24 +198,24 @@ impl Player {
 // ------------------------------------------------------------------ thread
 
 enum Msg {
-    /// L'état du lecteur a changé : signaler ce qui a bougé.
+    /// The player state changed: signal what moved.
     Update,
-    /// Saut terminé : signal MPRIS `Seeked`.
+    /// Seek finished: MPRIS `Seeked` signal.
     Seeked,
 }
 
-/// Poignée vers le thread D-Bus.
+/// Handle to the D-Bus thread.
 pub struct Desktop {
     tx: Sender<Msg>,
 }
 
 impl Desktop {
-    /// Lance le thread. Sans bus de session, l'intégration est simplement absente.
+    /// Starts the thread. Without a session bus, the integration is simply absent.
     pub fn start(mpv: Arc<Mpv>) -> Self {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || {
             if let Err(e) = run(mpv, rx) {
-                eprintln!("Intégration au bureau (D-Bus) indisponible : {e}");
+                eprintln!("Desktop integration (D-Bus) unavailable: {e}");
             }
         });
         Self { tx }
@@ -265,7 +265,7 @@ fn run(mpv: Arc<Mpv>, rx: Receiver<Msg>) -> zbus::Result<()> {
                 });
             }
         }
-        // anti-veille tant qu'une vidéo est en lecture
+        // inhibit sleep as long as a video is playing
         let playing = !st.idle && !st.paused;
         match (playing, inhibit) {
             (true, None) => inhibit = screensaver_inhibit(&conn),
@@ -290,9 +290,9 @@ fn screensaver_inhibit(conn: &Connection) -> Option<u32> {
             "/org/freedesktop/ScreenSaver",
             Some("org.freedesktop.ScreenSaver"),
             "Inhibit",
-            &("gpui-player", "Lecture vidéo"),
+            &("lantern", "Lecture vidéo"),
         )
-        .map_err(|e| eprintln!("Anti-veille impossible : {e}"))
+        .map_err(|e| eprintln!("Could not inhibit sleep: {e}"))
         .ok()?;
     reply.body().deserialize::<u32>().ok()
 }

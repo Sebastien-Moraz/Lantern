@@ -4,7 +4,7 @@
 #![allow(clippy::collapsible_else_if)] // False positives in platform specific code
 #![allow(unused_mut)] // False positives in platform specific code
 
-#![allow(dead_code)] // PATCH gpui-demo : avertissements du code amont
+#![allow(dead_code)] // PATCH gpui-demo: warnings from upstream code
 extern crate self as gpui;
 
 #[macro_use]

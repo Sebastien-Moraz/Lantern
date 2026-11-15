@@ -1,5 +1,5 @@
-//! Rendu du catalogue (design « Lantern ») : coquille avec navigation latérale, et
-//! une page par fichier.
+//! Catalogue rendering ("Lantern" design): shell with sidebar navigation, and
+//! one page per file.
 
 mod cards;
 mod home;
@@ -23,36 +23,64 @@ use super::{Browser, Page};
 use crate::jellyfin::Item;
 use crate::ui::theme::{self, BG, S2, T2, T3, c};
 
-/// Marges de page (haut, côtés, bas).
+/// Page margins (top, sides, bottom).
 pub(super) const PAD_TOP: f32 = 28.;
 pub(super) const PAD_X: f32 = 32.;
 pub(super) const PAD_BOTTOM: f32 = 40.;
-/// Gouttière entre les cartes, et entre les lignes de grille.
+/// Gutter between cards, and between grid rows.
 pub(super) const GAP: f32 = 16.;
 pub(super) const ROW_GAP: f32 = 24.;
-/// Carte 16:9 des rangées, affiche 2:3 (largeur minimale en grille).
+/// 16:9 row card, 2:3 poster (minimum width in a grid).
 pub(super) const THUMB_W: f32 = 248.;
 pub(super) const POSTER_W: f32 = 148.;
-/// Navigation latérale : complète, ou icônes seules sous 900 px de large.
+/// Sidebar navigation: full, or icons only below 900 px wide.
 pub(super) const SIDE_W: f32 = 208.;
 pub(super) const SIDE_W_COMPACT: f32 = 64.;
 pub(super) const COMPACT_BELOW: f32 = 900.;
 
-/// Formes d'image demandées au serveur.
+/// Width requested from the server for an image displayed over `logical` logical pixels at
+/// scale `scale`: rounded up to the next step (×1, ×1.5, ×2, ×3), so that the disk
+/// cache serves every window size. A decoded image stays in RAM and in
+/// video memory: a 300 px poster weighs 2.25 times as much as a 200 px one.
+fn request_width(logical: f32, scale: f32) -> u32 {
+    let steps = [1., 1.5, 2., 3.];
+    let step = steps.into_iter().find(|s| *s >= scale - 0.01).unwrap_or(3.);
+    (logical * step).round() as u32
+}
+
+/// Duration of the fade from the blurred preview to the image.
+const FADE: std::time::Duration = std::time::Duration::from_millis(280);
+
+/// Image to display in a card or a banner.
+pub(super) struct Picture {
+    image: Arc<RenderImage>,
+    /// The image has just arrived: it fades in over its blurred preview
+    /// (with a stable key for the animation).
+    fade_from: Option<(Arc<RenderImage>, usize)>,
+}
+
+/// Image shapes requested from the server.
 #[derive(Clone, Copy)]
 pub(super) enum Shape {
-    /// Affiche verticale 2:3.
+    /// Vertical 2:3 poster.
     Poster,
-    /// Vignette 16:9 (épisode, fond de film).
+    /// 16:9 thumbnail (episode, movie backdrop).
     Thumb,
-    /// Grand fond d'écran.
+    /// Large backdrop.
     Backdrop,
 }
 
 impl Browser {
-    /// URL de l'image la plus adaptée à `item` pour la forme demandée.
-    pub(super) fn image_url(&self, item: &Item, shape: Shape) -> Option<String> {
+    /// Best image of `item` for the requested shape: its URL and its blurred
+    /// preview (BlurHash), if there is one.
+    fn image_ref<'a>(&self, item: &'a Item, shape: Shape) -> Option<(String, Option<&'a str>)> {
         let cl = self.client.as_ref()?;
+        let scale = self.scale.get().max(1.);
+        // posters: up to ≈ 190 px in a grid; thumbnails: 248 px; backdrops: the whole area
+        let (poster_w, thumb_w) = (request_width(200., scale), request_width(256., scale));
+        // (area not measured yet on the first render: take the large format right away)
+        let main_px = self.main_width.get() * scale;
+        let backdrop_w = if main_px > 0. && main_px <= 1280. { 1280 } else { 1920 };
         let tag = |k: &str| item.image_tags.get(k).map(String::as_str);
         let backdrop = || {
             if let Some(t) = item.backdrop_image_tags.first() {
@@ -65,40 +93,160 @@ impl Browser {
         let (id, kind, t, w) = match shape {
             Shape::Poster => match (tag("Primary"), item.kind.as_str()) {
                 (_, "Episode") if item.series_id.is_some() => {
-                    (item.series_id.as_deref()?, "Primary", item.series_primary_image_tag.as_deref(), 300)
+                    (item.series_id.as_deref()?, "Primary", item.series_primary_image_tag.as_deref(), poster_w)
                 }
-                (Some(t), _) => (item.id.as_str(), "Primary", Some(t), 300),
+                (Some(t), _) => (item.id.as_str(), "Primary", Some(t), poster_w),
                 (None, _) => return None,
             },
             Shape::Thumb => {
                 if item.kind == "Episode" && tag("Primary").is_some() {
-                    (item.id.as_str(), "Primary", tag("Primary"), 480)
+                    (item.id.as_str(), "Primary", tag("Primary"), thumb_w)
                 } else if let Some(t) = tag("Thumb") {
-                    (item.id.as_str(), "Thumb", Some(t), 480)
+                    (item.id.as_str(), "Thumb", Some(t), thumb_w)
                 } else {
                     let (id, k, t) = backdrop()?;
-                    (id, k, t, 480)
+                    (id, k, t, thumb_w)
                 }
             }
             Shape::Backdrop => {
                 let (id, k, t) = backdrop()?;
-                (id, k, t, 1920)
+                (id, k, t, backdrop_w)
             }
         };
-        Some(cl.image_url(id, kind, t, w))
+        let blur = t.and_then(|t| item.image_blur_hashes.get(kind)?.get(t)).map(String::as_str);
+        Some((cl.image_url(id, kind, t, w), blur))
     }
 
-    pub(super) fn picture(&self, item: &Item, shape: Shape) -> Option<Arc<RenderImage>> {
-        self.image(self.image_url(item, shape))
+    /// Home banner: the backdrop of `item` across the full width, anchored at the top (it is
+    /// the bottom of the image that gets cropped, not the faces), fading into the page at the left and bottom.
+    pub(super) fn banner(&self, item: &Item, h: f32) -> Div {
+        let fade = |angle: f32| {
+            gpui::linear_gradient(
+                angle,
+                gpui::linear_color_stop(c(BG), 0.),
+                gpui::linear_color_stop(c(BG).opacity(0.), 1.),
+            )
+        };
+        // a 16:9 box as wide as the page: the whole image fits in it, and only what
+        // extends below the banner is hidden
+        let image_h = (self.main_width.get() * 9. / 16.).max(h);
+        div()
+            .relative()
+            .w_full()
+            .h(px(h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(image_h))
+                    .children(cover(self.picture(item, Shape::Backdrop))),
+            )
+            .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(0.72)).bg(fade(90.)))
+            .child(div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.6)).bg(fade(0.)))
     }
 
-    /// Poignée de défilement d'une rangée (créée à la demande, gardée ensuite).
+    /// Background of a detail page, tinted after the poster: a gradient from the top-left corner (dark)
+    /// to the bottom-right corner (lighter), in the colors of the same corners of the poster.
+    pub(super) fn page_tint(&self, item: &Item) -> gpui::Background {
+        let hash = [Shape::Poster, Shape::Backdrop, Shape::Thumb]
+            .into_iter()
+            .find_map(|shape| self.image_ref(item, shape)?.1.map(str::to_string));
+        let Some((a, b)) = hash.and_then(|h| crate::jellyfin::blurhash::corners(&h)) else { return c(BG).into() };
+        // keep the hue, force a low lightness: the text must stay readable
+        let tone = |rgb: [u8; 3], light: f32| {
+            let mut col = Hsla::from(gpui::Rgba {
+                r: rgb[0] as f32 / 255.,
+                g: rgb[1] as f32 / 255.,
+                b: rgb[2] as f32 / 255.,
+                a: 1.,
+            });
+            col.s = col.s.min(0.6);
+            col.l = light;
+            col
+        };
+        gpui::linear_gradient(
+            135.,
+            gpui::linear_color_stop(tone(a, 0.07), 0.),
+            gpui::linear_color_stop(tone(b, 0.2), 1.),
+        )
+    }
+
+    /// Title of an item: its logo (stylized title provided by the server) if it has one,
+    /// otherwise — or if the logo fails to load — `fallback`, the title as text.
+    /// The logo is anchored at the bottom left of a box of fixed height `h`: the page does not
+    /// move when it arrives.
+    pub(super) fn title_logo(&self, item: &Item, max_w: f32, h: f32, fallback: impl IntoElement) -> AnyElement {
+        let logo = match (item.image_tags.get("Logo"), &item.parent_logo_item_id, &item.parent_logo_image_tag) {
+            (Some(tag), _, _) => Some((item.id.as_str(), tag.as_str())),
+            (None, Some(id), Some(tag)) => Some((id.as_str(), tag.as_str())),
+            _ => None,
+        };
+        let url = self
+            .client
+            .as_ref()
+            .zip(logo)
+            .map(|(cl, (id, tag))| cl.logo_url(id, tag, request_width(max_w, self.scale.get().max(1.))));
+        let Some(url) = url.filter(|u| !self.images.failed(u)) else { return fallback.into_any_element() };
+        let frame = div().h(px(h)).flex().items_end();
+        match self.images.get(&url) {
+            None => frame.into_any_element(),
+            Some((image, _)) => {
+                let size = image.size(0);
+                let aspect = size.width.0 as f32 / (size.height.0 as f32).max(1.);
+                let w = (h * aspect).min(max_w);
+                frame.child(img(image).flex_none().w(px(w)).h(px(w / aspect))).into_any_element()
+            }
+        }
+    }
+
+    /// Blurred preview, with the aspect ratio of the requested shape.
+    fn blur(&self, hash: Option<&str>, shape: Shape) -> Option<Arc<RenderImage>> {
+        let aspect = match shape {
+            Shape::Poster => 2. / 3.,
+            Shape::Thumb | Shape::Backdrop => 16. / 9.,
+        };
+        self.images.placeholder(hash?, aspect)
+    }
+
+    /// The image if it is ready; otherwise its loading is started and the blurred preview
+    /// stands in for it meanwhile.
+    pub(super) fn picture(&self, item: &Item, shape: Shape) -> Option<Picture> {
+        let (url, blur) = self.image_ref(item, shape)?;
+        match self.images.get(&url) {
+            // the image replaces a displayed blurred preview: fade (kept a little past its end,
+            // long enough for the animation, started on the first render, to finish)
+            Some((image, Some(age))) if age < FADE * 2 => {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                url.hash(&mut h);
+                let fade_from = self.blur(blur, shape).map(|b| (b, h.finish() as usize));
+                Some(Picture { image, fade_from })
+            }
+            Some((image, _)) => Some(Picture { image, fade_from: None }),
+            None => self.blur(blur, shape).map(|image| Picture { image, fade_from: None }),
+        }
+    }
+
+    /// Off-screen card: its image is not loaded (only the blurred preview),
+    /// or, with `prefetch`, loaded ahead of time after the on-screen ones.
+    pub(super) fn picture_later(&self, item: &Item, shape: Shape, prefetch: bool) -> Option<Picture> {
+        let (url, blur) = self.image_ref(item, shape)?;
+        if prefetch {
+            self.images.prefetch(&url);
+        }
+        self.blur(blur, shape).map(|image| Picture { image, fade_from: None })
+    }
+
+    /// Scroll handle of a row (created on demand, kept afterwards).
     pub(super) fn scroll_handle(&self, key: &str) -> ScrollHandle {
         self.row_scroll.borrow_mut().entry(key.to_string()).or_default().clone()
     }
 
-    /// Largeur disponible pour le contenu d'une page : zone des pages mesurée (sinon
-    /// estimée d'après la fenêtre) moins les marges.
+    /// Width available for a page's content: measured page area (otherwise
+    /// estimated from the window) minus the margins.
     pub(super) fn content_width(&self, window: &Window) -> f32 {
         let measured = self.main_width.get();
         let main = if measured > 0. {
@@ -111,30 +259,47 @@ impl Browser {
     }
 }
 
-/// Image couvrant son conteneur (recadrée), ou rien en attendant.
-pub(super) fn cover(image: Option<Arc<RenderImage>>) -> Option<AnyElement> {
-    image.map(|i| img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover).into_any_element())
+/// Image covering its container (cropped), or nothing while waiting.
+pub(super) fn cover(picture: Option<Picture>) -> Option<AnyElement> {
+    let fill = |i: Arc<RenderImage>| img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover);
+    let Picture { image, fade_from } = picture?;
+    Some(match fade_from {
+        None => fill(image).into_any_element(),
+        // the blurred preview underneath, the image settling in on top
+        Some((blur, key)) => div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(fill(blur))
+            .child(div().absolute().top_0().left_0().size_full().child(fill(image)).with_animation(
+                ("picture-fade", key),
+                gpui::Animation::new(FADE).with_easing(gpui::ease_in_out),
+                |d, t| d.opacity(t),
+            ))
+            .into_any_element(),
+    })
 }
 
-/// Durée « 3 h 12 » / « 24 min ».
+/// Duration: "3 h 12" / "24 min".
 pub(super) fn fmt_runtime(secs: f64) -> String {
     let m = (secs / 60.).round() as i64;
     if m >= 60 { format!("{} h {:02}", m / 60, m % 60) } else { format!("{m} min") }
 }
 
-/// « 38 % · reste 1 h 59 » pour un élément commencé.
+/// "38 % · reste 1 h 59" for a started item.
 pub(super) fn left_text(item: &Item) -> Option<String> {
     let p = item.progress()?;
     let left = item.runtime_secs().map(|d| (d - item.resume_secs()).max(0.))?;
     Some(format!("{:.0} % · reste {}", p * 100., fmt_runtime(left)))
 }
 
-/// Titre de page (28 px, gras 800).
+/// Page title (28 px, weight 800).
 pub(super) fn page_title(text: impl Into<SharedString>) -> Div {
     div().text_size(px(28.)).font_weight(FontWeight::EXTRA_BOLD).line_height(px(34.)).child(text.into())
 }
 
-/// Titre de section (18 px, gras 700).
+/// Section title (18 px, weight 700).
 pub(super) fn section_title(text: impl Into<SharedString>) -> Div {
     div().text_size(px(18.)).font_weight(FontWeight::BOLD).child(text.into())
 }
@@ -146,7 +311,7 @@ pub(super) fn discreet() -> Hsla {
     c(T3)
 }
 
-/// Bloc de squelette (chargement), qui pulse doucement.
+/// Skeleton block (loading), pulsing gently.
 pub(super) fn skeleton(id: impl Into<gpui::ElementId>, w: Option<f32>, h: f32) -> impl IntoElement {
     div()
         .flex_none()
@@ -164,6 +329,8 @@ pub(super) fn skeleton(id: impl Into<gpui::ElementId>, w: Option<f32>, h: f32) -
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale.set(window.scale_factor());
+        self.images.begin_pass();
         let root = div().size_full().flex().bg(c(BG)).text_color(c(theme::T1));
         if self.client.is_none() && !self.local_only {
             return root.child(self.login_page(cx));
@@ -179,8 +346,9 @@ impl Render for Browser {
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),
         };
-        // mesure la zone des pages ; si elle change, on redessine (grilles)
+        // measures the page area; if it changes, redraw (grids)
         let width = self.main_width.clone();
+        let entity = cx.entity();
         let probe = gpui::canvas(
             move |b, window, _| {
                 let w = b.size.width / px(1.);
@@ -189,7 +357,25 @@ impl Render for Browser {
                     window.refresh();
                 }
             },
-            |_, _, _, _| {},
+            // scrollbar drag: tracked across the whole window
+            move |_, _, window, _| {
+                let e = entity.clone();
+                window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && ev.pressed_button == Some(gpui::MouseButton::Left) {
+                        e.update(cx, |this, cx| this.drag_grid_scrollbar(ev.position.y, cx));
+                    }
+                });
+                let e = entity.clone();
+                window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        e.update(cx, |this, cx| {
+                            if this.scroll_drag.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
         )
         .absolute()
         .size_full();

@@ -1,38 +1,36 @@
-//! Catalogue Jellyfin : connexion, accueil (Reprendre, À suivre, Ajouts récents),
-//! bibliothèques, séries (saisons, épisodes), fiches, recherche.
+//! Jellyfin catalogue: login, home (Resume, Next Up, Recently Added),
+//! libraries, series (seasons, episodes), detail pages, search.
 //!
-//! Composant GPUI autonome, affiché par le lecteur quand rien n'est en lecture.
-//! Il ne lit rien lui-même : il émet `BrowseEvent::Play`, traité par le lecteur.
+//! Standalone GPUI component, shown by the player when nothing is playing.
+//! It plays nothing itself: it emits `BrowseEvent::Play`, handled by the player.
 
 mod view;
 
-use std::sync::Arc;
-
-use gpui::{App, AppContext, Context, Entity, EventEmitter, RenderImage, Subscription, Window};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Window};
 
 use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Session, normalize_server};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
-/// Taille d'une page de bibliothèque chargée d'un coup.
+/// Size of a library page loaded in one go.
 const PAGE: u32 = 120;
 
 pub enum BrowseEvent {
-    /// Lire `item` à partir de `start` secondes.
+    /// Play `item` starting at `start` seconds.
     Play { item: Box<Item>, start: f64 },
-    /// Lire un fichier local ou une URL (page « Fichiers locaux »).
+    /// Play a local file or a URL ("Local files" page).
     PlayLocal(String),
-    /// Préférences : qualité par défaut (`None` : originale).
+    /// Preferences: default quality (`None`: original).
     SetQuality(Option<crate::jellyfin::Quality>),
-    /// Préférences : préréglage de shaders.
+    /// Preferences: shader preset.
     SetShaders(Vec<String>),
 }
 
-/// Entrée de la navigation latérale.
+/// Sidebar navigation entry.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Nav {
     Home,
     Search,
-    /// Bibliothèque (son id).
+    /// Library (its id).
     Library(String),
     Local,
     Prefs,
@@ -40,11 +38,11 @@ pub enum Nav {
 
 #[derive(Clone, PartialEq)]
 enum LoginStep {
-    /// Saisie du serveur.
+    /// Entering the server.
     Server,
-    /// Quick Connect : code affiché, en attente de validation.
+    /// Quick Connect: code displayed, waiting for approval.
     QuickConnect { code: String },
-    /// Nom d'utilisateur et mot de passe.
+    /// User name and password.
     Password,
 }
 
@@ -55,8 +53,20 @@ struct Login {
     step: LoginStep,
     busy: bool,
     error: Option<String>,
-    /// Numéro de tentative : une attente Quick Connect abandonnée s'arrête d'elle-même.
+    /// Attempt number: an abandoned Quick Connect wait stops by itself.
     attempt: u64,
+    /// Search for servers on the local network.
+    scan: Scan,
+}
+
+/// Search for Jellyfin servers on the local network (login screen).
+#[derive(Default)]
+struct Scan {
+    running: bool,
+    /// At least one search has finished (so we can say "no server found").
+    done: bool,
+    found: Vec<crate::jellyfin::discovery::Found>,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -64,15 +74,15 @@ struct Home {
     views: Vec<Item>,
     resume: Vec<Item>,
     next_up: Vec<Item>,
-    /// Ajouts récents, par bibliothèque.
+    /// Recently added, per library.
     latest: Vec<(Item, Vec<Item>)>,
-    /// Nombre de titres par bibliothèque (navigation latérale).
+    /// Number of titles per library (sidebar navigation).
     counts: std::collections::HashMap<String, u32>,
     loaded: bool,
     error: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant)] // quelques pages dans la pile de navigation
+#[allow(clippy::large_enum_variant)] // a few pages in the navigation stack
 enum Page {
     Library { lib: Item, items: Vec<Item>, total: u32, loading: bool, query: LibraryQuery, genres: Vec<String> },
     Series { series: Item, seasons: Vec<Item>, season: usize, episodes: Vec<Item>, next_up: Option<Item> },
@@ -87,35 +97,41 @@ pub struct Browser {
     client: Option<Client>,
     login: Login,
     home: Home,
-    /// Pile de navigation (la page affichée est la dernière). Vide = accueil.
+    /// Navigation stack (the displayed page is the last one). Empty = home.
     stack: Vec<Page>,
-    /// Incrémenté à chaque navigation : les réponses d'une page quittée sont ignorées.
+    /// Incremented on every navigation: responses for a page that was left are ignored.
     nav_gen: u64,
     search: Entity<TextField>,
     images: ImageCache,
-    /// Éléments dont le fichier a déjà été « réchauffé » sur le serveur (`warm`).
+    /// Items whose file has already been "warmed up" on the server (`warm`).
     warmed: std::collections::HashSet<String>,
-    /// Carte survolée (réchauffage après un court délai).
+    /// Hovered card (warm-up after a short delay).
     hovered: Option<String>,
-    /// Préférences : champ de la couleur d'accent, qualité et shaders par défaut.
+    /// Preferences: accent color field, default quality and shaders.
     accent_field: Entity<TextField>,
     pref_quality: Option<crate::jellyfin::Quality>,
     pref_shaders: Vec<String>,
-    /// La page de démarrage (préférence) a été appliquée.
+    /// The start page (preference) has been applied.
     started: bool,
-    /// Sans serveur : seulement les fichiers locaux (choisi depuis l'écran de connexion).
+    /// No server: local files only (chosen from the login screen).
     local_only: bool,
-    /// Fichiers locaux récents (relus à l'ouverture de la page).
+    /// Recent local files (reloaded when the page opens).
     recents: Vec<crate::recent::Recent>,
-    /// Numéro de la dernière frappe dans la recherche (recherche lancée après une pause).
+    /// Number of the last keystroke in the search (search started after a pause).
     search_seq: u64,
-    /// Serveur injoignable : prochain essai automatique.
+    /// Server unreachable: next automatic retry.
     retry_at: Option<std::time::Instant>,
-    /// Un fichier est glissé au-dessus de la page « Fichiers locaux ».
+    /// A file is being dragged over the "Local files" page.
     pub(crate) drag_over: bool,
-    /// Largeur réelle de la zone des pages (mesurée au rendu précédent).
+    /// Actual width of the page area (measured during the previous render).
     pub(crate) main_width: std::rc::Rc<std::cell::Cell<f32>>,
-    /// Position de défilement des rangées de l'accueil.
+    /// Window scale (read on every render): size of the requested images.
+    pub(crate) scale: std::cell::Cell<f32>,
+    /// Scroll of a library's grid (scrollbar on the right).
+    pub(crate) grid_scroll: gpui::UniformListScrollHandle,
+    /// Scrollbar drag in progress: offset between the mouse and the top of the thumb.
+    pub(crate) scroll_drag: Option<gpui::Pixels>,
+    /// Scroll position of the home rows.
     row_scroll: std::cell::RefCell<std::collections::HashMap<String, gpui::ScrollHandle>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<gpui::Task<()>>,
@@ -128,7 +144,7 @@ impl Browser {
         let session = Session::load();
         let client = session.logged_in().then(|| Client::new(session.clone()));
 
-        // affiches prêtes → redessin (regroupé)
+        // posters ready → redraw (batched)
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
         let images = ImageCache::new(move || {
             let _ = tx.unbounded_send(());
@@ -158,7 +174,7 @@ impl Browser {
 
         let accent_field = cx.new(|cx| TextField::new("#3FD0F2", &format!("#{:06X}", crate::prefs::get().accent), cx));
         let subs = vec![
-            // couleur saisie : appliquée dès qu'elle est valide
+            // typed color: applied as soon as it is valid
             cx.subscribe(&accent_field, |this, f, _: &TextFieldEvent, cx| {
                 let text = f.read(cx).text.trim().trim_start_matches('#').to_string();
                 if text.len() == 6
@@ -178,7 +194,7 @@ impl Browser {
                     this.login_password(cx);
                 }
             }),
-            // recherche au fil de la frappe, après une courte pause
+            // search as you type, after a short pause
             cx.subscribe(&search, |this, _, e: &TextFieldEvent, cx| match e {
                 TextFieldEvent::Submit => this.run_search(cx),
                 TextFieldEvent::Changed => this.search_soon(cx),
@@ -188,14 +204,26 @@ impl Browser {
         let mut this = Self {
             session,
             client,
-            login: Login { server, user, password, step: LoginStep::Server, busy: false, error: None, attempt: 0 },
+            login: Login {
+                server,
+                user,
+                password,
+                step: LoginStep::Server,
+                busy: false,
+                error: None,
+                attempt: 0,
+                scan: Scan::default(),
+            },
             home: Home::default(),
             stack: Vec::new(),
             nav_gen: 0,
             search,
             images,
             row_scroll: Default::default(),
+            grid_scroll: gpui::UniformListScrollHandle::new(),
+            scroll_drag: None,
             main_width: Default::default(),
+            scale: std::cell::Cell::new(1.),
             local_only: false,
             started: false,
             accent_field,
@@ -211,19 +239,25 @@ impl Browser {
             _tasks: vec![image_task],
         };
         this.load_home(cx);
-        // pas encore connecté : le curseur est dans le champ du serveur
+        // not logged in yet: the cursor is in the server field
         if this.client.is_none() {
             this.login.server.read(cx).focus(window);
+            this.scan_network(cx);
         }
         this
+    }
+
+    /// New grid: back to the top.
+    fn reset_grid_scroll(&self) {
+        self.grid_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
     }
 
     fn client(&self) -> Option<Client> {
         self.client.clone()
     }
 
-    /// Lance `job` en fond avec le client, puis `done` sur l'interface. Si `page_bound`,
-    /// la réponse est ignorée quand l'utilisateur a changé de page entre-temps.
+    /// Runs `job` in the background with the client, then `done` on the UI. If `page_bound`,
+    /// the response is ignored when the user has changed page in the meantime.
     fn fetch<R: Send + 'static>(
         &mut self,
         page_bound: bool,
@@ -236,7 +270,7 @@ impl Browser {
         cx.spawn(async move |this, cx| {
             let r = cx.background_executor().spawn(async move { job(client) }).await;
             let _ = this.update(cx, |this, cx| {
-                // jeton révoqué ou expiré : retour à l'écran de connexion
+                // token revoked or expired: back to the login screen
                 if let Err(e) = &r
                     && crate::jellyfin::is_unauthorized(e)
                     && this.client.is_some()
@@ -253,14 +287,55 @@ impl Browser {
         .detach();
     }
 
-    // ------------------------------------------------------------ connexion
+    // ------------------------------------------------------------ login
 
-    /// Client non connecté pour l'adresse saisie.
+    /// Unauthenticated client for the typed address.
     fn anonymous_client(&self, cx: &App) -> Client {
         let mut s = self.session.clone();
         s.server = normalize_server(&self.login.server.read(cx).text);
         s.token.clear();
         Client::new(s)
+    }
+
+    /// Looks for Jellyfin servers on the local network (waits 2 s for replies).
+    fn scan_network(&mut self, cx: &mut Context<Self>) {
+        if self.login.scan.running {
+            return;
+        }
+        self.login.scan.running = true;
+        self.login.scan.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { crate::jellyfin::discovery::discover(std::time::Duration::from_secs(2)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let scan = &mut this.login.scan;
+                scan.running = false;
+                scan.done = true;
+                match result {
+                    Ok(found) => scan.found = found,
+                    Err(e) => scan.error = Some(e),
+                }
+                // a single server and nothing typed: offer it directly
+                if let [only] = scan.found.as_slice()
+                    && this.login.server.read(cx).text.trim().is_empty()
+                {
+                    let address = only.address.clone();
+                    this.login.server.update(cx, |f, cx| f.set_text(&address, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Picking a found server: its address goes into the field.
+    fn pick_server(&mut self, address: &str, cx: &mut Context<Self>) {
+        self.login.server.update(cx, |f, cx| f.set_text(address, cx));
+        self.login.error = None;
+        cx.notify();
     }
 
     fn start_quick_connect(&mut self, cx: &mut Context<Self>) {
@@ -293,7 +368,7 @@ impl Browser {
                 this.login.step = LoginStep::QuickConnect { code: qc.code.clone() };
                 cx.notify();
             });
-            // attente de la validation (10 min au plus)
+            // wait for approval (10 min at most)
             for _ in 0..300 {
                 bg.timer(std::time::Duration::from_secs(2)).await;
                 let still_waiting = this.update(cx, |this, _| this.login.attempt == attempt).unwrap_or(false);
@@ -352,7 +427,7 @@ impl Browser {
             });
         })
         .detach();
-        // le mot de passe ne reste pas en mémoire dans le champ
+        // the password does not stay in memory in the field
         self.login.password.update(cx, |f, cx| f.set_text("", cx));
     }
 
@@ -378,7 +453,7 @@ impl Browser {
         cx.notify();
     }
 
-    /// La session n'est plus acceptée par le serveur : on se reconnecte.
+    /// The session is no longer accepted by the server: log in again.
     fn session_expired(&mut self, cx: &mut Context<Self>) {
         self.client = None;
         self.session.token.clear();
@@ -405,15 +480,15 @@ impl Browser {
         cx.notify();
     }
 
-    // ------------------------------------------------------------ chargements
+    // ------------------------------------------------------------ loading
 
-    /// (Re)charge l'accueil : bibliothèques, reprise, à suivre, ajouts récents.
+    /// (Re)loads the home: libraries, resume, next up, recently added.
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
         self.fetch(
             false,
             cx,
             |c| {
-                // lecture interrompue la dernière fois (appli tuée) : on la termine d'abord
+                // playback interrupted last time (app killed): finish it first
                 crate::jellyfin::pending::flush_at_startup();
                 let views = c.views()?;
                 let resume = c.resume(20)?;
@@ -447,7 +522,7 @@ impl Browser {
         cx.notify();
     }
 
-    /// Page précédente. Renvoie `false` si on était déjà à l'accueil.
+    /// Previous page. Returns `false` if we were already on the home.
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
         if self.stack.pop().is_none() {
             return false;
@@ -463,6 +538,7 @@ impl Browser {
             crate::prefs::update(|p| p.last_library = Some(lib.id.clone()));
         }
         let id = lib.clone();
+        self.reset_grid_scroll();
         self.push(
             Page::Library {
                 lib,
@@ -487,19 +563,20 @@ impl Browser {
         );
     }
 
-    /// Change le tri ou les filtres de la bibliothèque affichée et la recharge.
+    /// Changes the sort or filters of the displayed library and reloads it.
     fn set_library_query(&mut self, change: impl FnOnce(&mut LibraryQuery), cx: &mut Context<Self>) {
         let Some(Page::Library { items, total, query, .. }) = self.stack.last_mut() else { return };
         change(query);
         items.clear();
+        self.grid_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
         *total = 0;
-        self.nav_gen += 1; // ignore les pages encore en route pour l'ancienne requête
+        self.nav_gen += 1; // ignore pages still on their way for the old query
         self.images.cancel_pending();
         self.load_library_page(cx);
         cx.notify();
     }
 
-    /// Charge la page suivante de la bibliothèque affichée.
+    /// Loads the next page of the displayed library.
     fn load_library_page(&mut self, cx: &mut Context<Self>) {
         let Some(Page::Library { lib, items, query, .. }) = self.stack.last_mut() else { return };
         let (lib, start, query) = (lib.clone(), items.len() as u32, query.clone());
@@ -522,8 +599,8 @@ impl Browser {
         );
     }
 
-    /// Ouvre un élément du catalogue : série → saisons, film/épisode → fiche,
-    /// bibliothèque → grille.
+    /// Opens a catalogue item: series → seasons, movie/episode → detail page,
+    /// library → grid.
     fn open(&mut self, item: Item, cx: &mut Context<Self>) {
         match item.kind.as_str() {
             "CollectionFolder" | "UserView" | "BoxSet" | "Folder" => self.open_library(item, cx),
@@ -548,7 +625,7 @@ impl Browser {
                 let Ok((full, seasons, next)) = r else { return };
                 if let Some(Page::Series { series, seasons: s, season, next_up, .. }) = this.stack.last_mut() {
                     *series = full;
-                    // saison du prochain épisode, sinon la première pas entièrement vue
+                    // season of the next episode, otherwise the first one not fully watched
                     *season = next
                         .as_ref()
                         .and_then(|n| seasons.iter().position(|s| Some(&s.id) == n.season_id.as_ref()))
@@ -603,8 +680,8 @@ impl Browser {
         );
     }
 
-    /// Prépare la lecture : fait lire au serveur les zones du fichier utiles au démarrage
-    /// (voir `Client::warm_up`), une seule fois par élément.
+    /// Prepares playback: makes the server read the parts of the file needed at startup
+    /// (see `Client::warm_up`), only once per item.
     fn warm(&mut self, id: String, at: f64, full: Option<Item>, cx: &mut Context<Self>) {
         let Some(client) = self.client() else { return };
         if !self.warmed.insert(id.clone()) {
@@ -624,7 +701,7 @@ impl Browser {
             .detach();
     }
 
-    /// Survol d'une carte lisible : réchauffage si la souris y reste 0,35 s.
+    /// Hovering a playable card: warm-up if the mouse stays on it for 0.35 s.
     fn hover_card(&mut self, item: &Item, hovered: bool, cx: &mut Context<Self>) {
         if !hovered {
             if self.hovered.as_deref() == Some(item.id.as_str()) {
@@ -648,7 +725,7 @@ impl Browser {
         .detach();
     }
 
-    /// Lance la recherche 250 ms après la dernière frappe.
+    /// Runs the search 250 ms after the last keystroke.
     fn search_soon(&mut self, cx: &mut Context<Self>) {
         self.search_seq += 1;
         let seq = self.search_seq;
@@ -720,9 +797,9 @@ impl Browser {
         );
     }
 
-    // ------------------------------------------------------------ navigation latérale
+    // ------------------------------------------------------------ sidebar navigation
 
-    /// Entrée de la navigation correspondant à la page affichée (la racine de la pile).
+    /// Navigation entry matching the displayed page (the root of the stack).
     pub fn nav(&self) -> Nav {
         match self.stack.first() {
             None if self.local_only => Nav::Local,
@@ -731,12 +808,12 @@ impl Browser {
             Some(Page::Library { lib, .. }) => Nav::Library(lib.id.clone()),
             Some(Page::Local) => Nav::Local,
             Some(Page::Prefs) => Nav::Prefs,
-            // fiche ouverte depuis l'accueil
+            // detail page opened from the home
             Some(_) => Nav::Home,
         }
     }
 
-    /// Ouvre une entrée de la navigation latérale (repart de sa racine).
+    /// Opens a sidebar navigation entry (starts again from its root).
     pub fn navigate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         self.stack.clear();
         self.nav_gen += 1;
@@ -766,7 +843,7 @@ impl Browser {
         cx.notify();
     }
 
-    /// Une préférence a changé : redessine toute la fenêtre (couleur d'accent).
+    /// A preference changed: redraws the whole window (accent color).
     fn prefs_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         cx.refresh_windows();
@@ -797,10 +874,10 @@ impl Browser {
         self.prefs_changed(cx);
     }
 
-    /// `PLAYER_START_PAGE` (diagnostic, captures d'écran) : page ouverte au lancement,
-    /// `search:<texte>`, `library:<nom>`, `detail:<id>`, `series:<id>`, `local`, `prefs`.
+    /// `PLAYER_START_PAGE` (diagnostics, screenshots): page opened at launch,
+    /// `search:<text>`, `library:<name>`, `detail:<id>`, `series:<id>`, `local`, `prefs`.
     fn open_start_page(&mut self, cx: &mut Context<Self>) {
-        // préférence « Ouvrir Lantern sur », une seule fois au lancement
+        // "Open Lantern on" preference, only once at launch
         if !self.started {
             self.started = true;
             if std::env::var_os("PLAYER_START_PAGE").is_none() && self.stack.is_empty() {
@@ -821,8 +898,8 @@ impl Browser {
             }
         }
         let Some(spec) = std::env::var("PLAYER_START_PAGE").ok() else { return };
-        // une seule fois
-        // SAFETY : lu puis retiré sur le thread de l'interface, aucun autre thread ne le lit.
+        // only once
+        // SAFETY: read then removed on the UI thread, no other thread reads it.
         unsafe { std::env::remove_var("PLAYER_START_PAGE") };
         let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
         match kind {
@@ -852,28 +929,29 @@ impl Browser {
         cx.notify();
     }
 
-    /// Mode sans serveur (depuis l'écran de connexion).
+    /// Serverless mode (from the login screen).
     fn use_local_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.local_only = true;
         self.navigate(Nav::Local, window, cx);
     }
 
-    /// Retour à l'écran de connexion (changer de serveur).
+    /// Back to the login screen (change server).
     fn change_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.logout(cx);
         self.local_only = false;
         self.login.step = LoginStep::Server;
         self.login.error = None;
         self.login.server.read(cx).focus(window);
+        self.scan_network(cx);
     }
 
-    // ------------------------------------------------------------ fichiers locaux
+    // ------------------------------------------------------------ local files
 
     fn play_local(&mut self, source: String, cx: &mut Context<Self>) {
         cx.emit(BrowseEvent::PlayLocal(source));
     }
 
-    /// Ouvre le sélecteur de fichiers du bureau.
+    /// Opens the desktop file picker.
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -891,7 +969,7 @@ impl Browser {
         .detach();
     }
 
-    /// Lit l'URL (ou le chemin) du presse-papiers.
+    /// Plays the URL (or path) from the clipboard.
     fn paste_url(&mut self, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
         let text = text.lines().next().unwrap_or("").trim().to_string();
@@ -906,15 +984,15 @@ impl Browser {
         cx.notify();
     }
 
-    /// Relu après une lecture (la liste a changé).
+    /// Reloaded after a playback (the list has changed).
     pub fn refresh_recents(&mut self, cx: &mut Context<Self>) {
         self.recents = crate::recent::load();
         cx.notify();
     }
 
-    // ------------------------------------------------------------ serveur injoignable
+    // ------------------------------------------------------------ server unreachable
 
-    /// Nouvel essai de l'accueil dans 15 s (compte à rebours affiché).
+    /// Retries the home in 15 s (countdown displayed).
     fn schedule_retry(&mut self, cx: &mut Context<Self>) {
         const DELAY: std::time::Duration = std::time::Duration::from_secs(15);
         let at = std::time::Instant::now() + DELAY;
@@ -924,9 +1002,9 @@ impl Browser {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let go = this.update(cx, |this, cx| {
                     if this.retry_at != Some(at) {
-                        return None; // annulé ou remplacé
+                        return None; // cancelled or replaced
                     }
-                    cx.notify(); // compte à rebours
+                    cx.notify(); // countdown
                     Some(std::time::Instant::now() >= at)
                 });
                 match go {
@@ -950,7 +1028,7 @@ impl Browser {
         cx.notify();
     }
 
-    /// Marque une saison entière vue (ou non vue), puis relit la série.
+    /// Marks a whole season as watched (or unwatched), then reloads the series.
     fn set_season_played(&mut self, season_id: String, played: bool, cx: &mut Context<Self>) {
         self.fetch(
             true,
@@ -963,12 +1041,7 @@ impl Browser {
         );
     }
 
-    /// Image prête ou `None` (chargement lancé).
-    fn image(&self, url: Option<String>) -> Option<Arc<RenderImage>> {
-        self.images.get(&url?)
-    }
-
-    /// Titre de la page affichée (barre de titre de la fenêtre).
+    /// Title of the displayed page (window title bar).
     pub fn page_title(&self) -> String {
         if self.client.is_none() && !self.local_only {
             return "Connexion".into();

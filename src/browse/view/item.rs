@@ -1,32 +1,31 @@
-//! Fiches : film ou épisode (reprendre, depuis le début, marquer vu, informations
-//! techniques) et série (prochain épisode, saisons en onglets, liste d'épisodes).
+//! Detail pages: film or episode (resume, from the beginning, mark as watched, technical
+//! information) and series (next episode, seasons as tabs, episode list).
 
-use gpui::{
-    AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient,
-    prelude::*, px, white,
-};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, white};
 
 use super::{PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, secondary, section_title};
 use crate::browse::{Browser, Page};
 use crate::icons::Icon;
 use crate::jellyfin::{Item, MediaStream};
 use crate::ui::format::fmt_time;
-use crate::ui::theme::{BG, LINE, S1, S2, WARN, accent, c};
+use crate::ui::theme::{LINE, S1, S2, WARN, accent, c};
 use crate::ui::widgets::{Btn, button, icon, progress, seen_badge, tag};
 
-/// Hauteur du fond ; le bloc d'informations remonte de 170 px dessus.
-const BACKDROP_H: f32 = 380.;
-const OVERLAP: f32 = 170.;
+/// Top of the poster and of the information (below the back button).
+const HEADER_TOP: f32 = 76.;
+/// Logo used as the title: maximum width and height of its slot.
+const LOGO_W: f32 = 440.;
+const LOGO_H: f32 = 104.;
 const POSTER_W: f32 = 208.;
 
-/// « 23,976 i/s » (virgule décimale).
+/// "23,976 i/s" (decimal comma).
 fn fps(f: f32) -> String {
     let s = format!("{f:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{} i/s", s.replace('.', ","))
 }
 
-/// Ligne « Vidéo » des informations techniques.
+/// "Vidéo" row of the technical information.
 fn video_line(v: &MediaStream) -> String {
     let mut parts = Vec::new();
     let res = match (v.width.unwrap_or(0), v.height.unwrap_or(0)) {
@@ -55,7 +54,7 @@ fn video_line(v: &MediaStream) -> String {
     parts.join(" · ")
 }
 
-/// Nom d'une piste audio ou de sous-titres (« Français — E-AC3 5.1 »).
+/// Name of an audio or subtitle track ("Français — E-AC3 5.1").
 fn track_line(s: &MediaStream) -> String {
     let mut t = s.display_title.clone().or(s.language.clone()).unwrap_or_else(|| "Inconnue".into());
     if s.is_forced && !t.to_lowercase().contains("forc") {
@@ -65,30 +64,10 @@ fn track_line(s: &MediaStream) -> String {
 }
 
 impl Browser {
-    /// Fond, bouton retour, puis affiche + informations remontées sur le fond.
+    /// Back button, then poster + information side by side.
     fn item_header(&self, item: &Item, info: Div, cx: &mut Context<Self>) -> Div {
         div()
             .relative()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(BACKDROP_H))
-                    .overflow_hidden()
-                    .children(cover(self.picture(item, Shape::Backdrop)))
-                    .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(0.72)).bg(linear_gradient(
-                        90.,
-                        linear_color_stop(c(BG), 0.),
-                        linear_color_stop(c(BG).opacity(0.), 1.),
-                    )))
-                    .child(div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.6)).bg(linear_gradient(
-                        0.,
-                        linear_color_stop(c(BG), 0.),
-                        linear_color_stop(c(BG).opacity(0.), 1.),
-                    ))),
-            )
             .child(
                 div()
                     .id("back")
@@ -97,12 +76,11 @@ impl Browser {
                     .left(px(22.))
                     .size(px(44.))
                     .rounded(px(8.))
-                    .bg(c(BG).opacity(0.75))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(S2)))
+                    .hover(|s| s.bg(white().opacity(0.1)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.back(cx);
                     }))
@@ -110,8 +88,7 @@ impl Browser {
             )
             .child(
                 div()
-                    .relative()
-                    .mt(px(-OVERLAP))
+                    .pt(px(HEADER_TOP))
                     .px(px(PAD_X))
                     .flex()
                     .gap(px(28.))
@@ -127,17 +104,29 @@ impl Browser {
                             .shadow_lg()
                             .children(cover(self.picture(item, Shape::Poster))),
                     )
-                    .child(info.flex_1().min_w_0().pt(px(OVERLAP - 100.))),
+                    .child(info.flex_1().min_w_0()),
             )
     }
 
-    /// Titre, faits (année, durée, note), genres, résumé.
-    fn item_text(title: String, facts: Vec<String>, rating: Option<f32>, item: &Item) -> Div {
+    /// Title, facts (year, duration, rating), genres, synopsis.
+    /// The title is the item's logo when there is one; `subtitle` (the episode name)
+    /// is added underneath, since a logo does not say it.
+    fn item_text(
+        &self,
+        title: String,
+        subtitle: Option<String>,
+        facts: Vec<String>,
+        rating: Option<f32>,
+        item: &Item,
+    ) -> Div {
+        let text =
+            |t: String| div().text_size(px(40.)).line_height(px(44.)).font_weight(FontWeight::EXTRA_BOLD).child(t);
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_size(px(40.)).line_height(px(44.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
+            .child(self.title_logo(item, LOGO_W, LOGO_H, text(title)))
+            .children(subtitle.map(|t| div().text_size(px(22.)).font_weight(FontWeight::BOLD).child(t)))
             .child(
                 div()
                     .flex()
@@ -172,7 +161,7 @@ impl Browser {
             }))
     }
 
-    // ------------------------------------------------------------ film / épisode
+    // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Detail { item }) = self.stack.last() else { return div().into_any_element() };
@@ -193,9 +182,9 @@ impl Browser {
         if let Some(d) = item.runtime_secs() {
             facts.push(fmt_runtime(d));
         }
-        let title = match (item.kind.as_str(), &item.series_name) {
-            ("Episode", Some(s)) => format!("{s} — {}", item.name),
-            _ => item.name.clone(),
+        let (title, subtitle) = match (item.kind.as_str(), &item.series_name) {
+            ("Episode", Some(s)) => (s.clone(), Some(item.name.clone())),
+            _ => (item.name.clone(), None),
         };
 
         let actions = div()
@@ -224,7 +213,8 @@ impl Browser {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
             );
 
-        let info = Self::item_text(title, facts, item.community_rating, item)
+        let info = self
+            .item_text(title, subtitle, facts, item.community_rating, item)
             .child(actions)
             .children(left_text(item).map(|t| {
                 div()
@@ -240,13 +230,14 @@ impl Browser {
         div()
             .id("detail")
             .size_full()
+            .bg(self.page_tint(item))
             .overflow_y_scroll()
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(item, info, cx))
             .into_any_element()
     }
 
-    /// « Informations techniques » : vidéo, pistes audio et sous-titres, fichier.
+    /// "Informations techniques": video, audio and subtitle tracks, file.
     fn tech_info(&self, item: &Item) -> Div {
         let Some(src) = item.media_sources.first() else { return div() };
         let mut rows: Vec<(String, Vec<String>)> = Vec::new();
@@ -282,7 +273,7 @@ impl Browser {
         )
     }
 
-    // ------------------------------------------------------------ série
+    // ------------------------------------------------------------ series
 
     pub(super) fn series_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Series { series, seasons, season, episodes, next_up }) = self.stack.last() else {
@@ -303,7 +294,7 @@ impl Browser {
             facts.push(format!("{n} non vu{}", if n > 1 { "s" } else { "" }));
         }
 
-        // reprendre le prochain épisode, sinon lire le premier de la saison
+        // resume the next episode, otherwise play the first one of the season
         let next = next_up
             .clone()
             .or_else(|| episodes.iter().find(|e| !e.played()).cloned())
@@ -340,7 +331,7 @@ impl Browser {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(s.id.clone(), !season_played, cx)))
             }));
 
-        let info = Self::item_text(series.name.clone(), facts, series.community_rating, series).child(actions);
+        let info = self.item_text(series.name.clone(), None, facts, series.community_rating, series).child(actions);
 
         let tabs = div().flex().border_b_1().border_color(c(LINE)).mb_2().children(seasons.iter().enumerate().map(
             |(i, s)| {
@@ -374,6 +365,7 @@ impl Browser {
         div()
             .id("series")
             .size_full()
+            .bg(self.page_tint(series))
             .overflow_y_scroll()
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(series, info, cx))
@@ -381,7 +373,7 @@ impl Browser {
             .into_any_element()
     }
 
-    /// Épisode : vignette (avancement, vu), « 1. Titre », durée, résumé sur 3 lignes.
+    /// Episode: thumbnail (progress, watched), "1. Title", duration, synopsis on 3 lines.
     fn episode_row(&self, e: &Item, current: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = e.clone();
         let resume = if crate::prefs::get().resume { e.resume_secs() } else { 0. };

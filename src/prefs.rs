@@ -1,6 +1,6 @@
-//! Préférences (page « Préférences ») : enregistrées dans
-//! `~/.local/state/gpui-player/prefs.json`, appliquées à chaque nouvelle lecture.
-//! La qualité Jellyfin et les shaders gardent leur propre fichier (déjà existants).
+//! Preferences (the "Préférences" page): saved in
+//! `~/.local/state/lantern/prefs.json`, applied to each new playback.
+//! Jellyfin quality and shaders keep their own files (which already existed).
 
 use std::sync::RwLock;
 
@@ -18,7 +18,7 @@ impl AudioLang {
     pub const ALL: [(AudioLang, &'static str); 3] =
         [(AudioLang::French, "Français"), (AudioLang::Japanese, "Japonais"), (AudioLang::English, "Anglais")];
 
-    /// Liste `alang` de mpv : la langue choisie d'abord, puis les autres.
+    /// mpv's `alang` list: the chosen language first, then the others.
     pub fn mpv_alang(self) -> &'static str {
         match self {
             AudioLang::French => "fr,fre,fra,ja,jpn,en,eng",
@@ -33,7 +33,7 @@ pub enum SubPref {
     None,
     #[default]
     French,
-    /// Seulement les sous-titres « forcés » (passages dans une autre langue).
+    /// Only "forced" subtitles (passages in another language).
     ForcedOnly,
     English,
 }
@@ -63,31 +63,31 @@ impl StartPage {
     ];
 }
 
-/// Couleurs d'accent proposées (la première est celle par défaut).
+/// Accent colors on offer (the first one is the default).
 pub const ACCENTS: [u32; 7] = [0x3FD0F2, 0xE50914, 0xFF7A3D, 0xC8F03C, 0xA78BFA, 0xFF6FB5, 0xF3F5F7];
 
-/// Délais de masquage des contrôles proposés (ms).
+/// Control-hiding delays on offer (ms).
 pub const HIDE_DELAYS: [(u32, &str); 3] = [(1500, "1,5 s"), (3000, "3 s"), (5000, "5 s")];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    /// Couleur du lecteur (barre d'avancement, bouton principal, sélection).
+    /// Player color (progress bar, main button, selection).
     pub accent: u32,
     pub audio_lang: AudioLang,
     pub subtitles: SubPref,
     pub speed: f64,
-    /// Shaders seulement pour la bibliothèque des animés.
+    /// Shaders only for the anime library.
     pub anime_only_shaders: bool,
-    /// Reprendre là où on s'est arrêté (sinon toujours du début).
+    /// Resume where we left off (otherwise always from the start).
     pub resume: bool,
     pub auto_skip_intro: bool,
-    /// À la fin d'un épisode, lancer le suivant.
+    /// At the end of an episode, start the next one.
     pub autoplay_next: bool,
-    /// Délai d'inactivité avant de masquer les contrôles (ms).
+    /// Idle delay before hiding the controls (ms).
     pub hide_after_ms: u32,
     pub start_page: StartPage,
-    /// Dernière bibliothèque ouverte (pour `StartPage::LastLibrary`).
+    /// Last library opened (for `StartPage::LastLibrary`).
     pub last_library: Option<String>,
     pub start_fullscreen: bool,
     pub stats_at_launch: bool,
@@ -119,7 +119,7 @@ fn file() -> Option<std::path::PathBuf> {
     Some(crate::paths::state_dir()?.join("prefs.json"))
 }
 
-/// Préférences courantes (lues sur le disque au premier appel).
+/// Current preferences (read from disk on the first call).
 pub fn get() -> Prefs {
     if let Some(p) = PREFS.read().unwrap().as_ref() {
         return p.clone();
@@ -132,7 +132,7 @@ pub fn get() -> Prefs {
     p
 }
 
-/// Modifie les préférences, les enregistre et applique la couleur d'accent.
+/// Modifies the preferences, saves them and applies the accent color.
 pub fn update(change: impl FnOnce(&mut Prefs)) -> Prefs {
     let mut p = get();
     change(&mut p);
@@ -147,7 +147,7 @@ pub fn update(change: impl FnOnce(&mut Prefs)) -> Prefs {
     p
 }
 
-/// Valeurs par défaut (la dernière bibliothèque est gardée).
+/// Default values (the last library is kept).
 pub fn reset() -> Prefs {
     update(|p| {
         let last = p.last_library.take();
@@ -155,7 +155,7 @@ pub fn reset() -> Prefs {
     })
 }
 
-/// « 1,5× » / « 1× ».
+/// "1,5×" / "1×".
 pub fn fmt_speed(s: f64) -> String {
     let t = format!("{s:.2}");
     let t = t.trim_end_matches('0').trim_end_matches('.');

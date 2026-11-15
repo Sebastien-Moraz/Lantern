@@ -1,4 +1,4 @@
-//! Fichiers locaux : ouvrir un fichier, coller une URL, zone de dépôt, récents.
+//! Local files: open a file, paste a URL, drop zone, recents.
 
 use gpui::{AnyElement, Context, ExternalPaths, FontWeight, SharedString, div, prelude::*, px, svg};
 

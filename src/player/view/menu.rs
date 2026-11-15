@@ -1,5 +1,5 @@
-//! Menu des réglages : qualité (Jellyfin), statistiques, shaders, vitesse, pistes audio
-//! et sous-titres.
+//! Settings menu: quality (Jellyfin), statistics, shaders, speed, audio tracks
+//! and subtitles.
 
 use super::*;
 
@@ -47,7 +47,7 @@ impl Player {
             div().size(px(20.)).flex_none().children(on.then(|| icon(Icon::Check, 20.).text_color(accent())))
         };
 
-        // pistes : celles de Jellyfin (noms, langues) pendant une lecture Jellyfin
+        // tracks: Jellyfin's own (names, languages) during Jellyfin playback
         let current = |kind| {
             if self.jellyfin.is_some() {
                 return self.jellyfin_track_label(kind);
@@ -89,7 +89,7 @@ impl Player {
                     .jellyfin
                     .as_ref()
                     .map(|_| row("m-quality", Icon::Hd, "Qualité", self.quality_label(), Menu::Quality, cx));
-                // ordre de la maquette : qualité, audio, sous-titres, vitesse, shaders, statistiques
+                // order from the mockup: quality, audio, subtitles, speed, shaders, statistics
                 quality_row
                     .into_iter()
                     .chain([
@@ -254,7 +254,7 @@ impl Player {
                                 }
                                 this.apply_shaders(list, cx);
                             }))
-                            // case à cocher numérotée : l'ordre d'application compte
+                            // numbered checkbox: the order of application matters
                             .child(
                                 div()
                                     .size(px(22.))

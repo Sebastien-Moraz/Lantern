@@ -1,23 +1,23 @@
-//! Choix du pilote graphique au démarrage, avant la création de tout thread.
+//! Graphics driver selection at startup, before any thread is created.
 //!
-//! - Carte NVIDIA : on ne charge que son pilote (Vulkan et EGL), sinon le chargeur
-//!   charge aussi Mesa et libLLVM (~25 Mo) pour rien.
-//! - Pilote NVIDIA mis à jour sans redémarrage : le module noyau en mémoire (ancien)
-//!   et les bibliothèques installées (nouvelles) n'ont plus la même version, et plus
-//!   aucun programme ne peut ouvrir la carte. Au lieu de planter, on passe en rendu
-//!   logiciel (Mesa lavapipe / llvmpipe) et on prévient l'utilisateur.
+//! - NVIDIA card: we load only its driver (Vulkan and EGL), otherwise the loader
+//!   also loads Mesa and libLLVM (~25 MB) for nothing.
+//! - NVIDIA driver updated without a reboot: the kernel module in memory (old)
+//!   and the installed libraries (new) no longer have the same version, and no
+//!   program can open the card any more. Instead of crashing, we switch to software
+//!   rendering (Mesa lavapipe / llvmpipe) and warn the user.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 static DEGRADED: OnceLock<String> = OnceLock::new();
 
-/// Message à afficher quand le rendu GPU est indisponible (rendu logiciel).
+/// Message to display when GPU rendering is unavailable (software rendering).
 pub fn degraded() -> Option<&'static str> {
     DEGRADED.get().map(String::as_str)
 }
 
-/// Premier « 123.45 » ou « 123.45.67 » d'un texte.
+/// First "123.45" or "123.45.67" in a text.
 fn first_version(text: &str) -> Option<String> {
     text.split_whitespace()
         .find(|w| {
@@ -26,13 +26,13 @@ fn first_version(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Version du module noyau NVIDIA chargé.
+/// Version of the loaded NVIDIA kernel module.
 fn nvidia_kernel_version() -> Option<String> {
     let text = std::fs::read_to_string("/proc/driver/nvidia/version").ok()?;
     first_version(text.lines().next()?)
 }
 
-/// Version des bibliothèques NVIDIA installées (d'après `libnvidia-glcore.so.<version>`).
+/// Version of the installed NVIDIA libraries (from `libnvidia-glcore.so.<version>`).
 fn nvidia_library_version() -> Option<String> {
     ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib"].iter().find_map(|dir| {
         std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
@@ -45,17 +45,22 @@ fn nvidia_library_version() -> Option<String> {
 
 fn set_default(var: &str, value: &str) {
     if std::env::var_os(var).is_none() {
-        // SAFETY : appelé au tout début de main, avant la création de tout thread.
+        // SAFETY: called at the very start of main, before any thread is created.
         unsafe { std::env::set_var(var, value) };
     }
 }
 
-/// À appeler en tout premier dans `main`.
+/// To be called first thing in `main`.
 pub fn select_graphics_driver() {
+    // GPUI keeps a window-sized texture for drawing vector paths,
+    // in ×4 MSAA by default: 60 MB of video memory at 1440p, 130 MB at 4K. The interface
+    // draws none (rectangles, images, mask icons): a single sample is enough.
+    set_default("ZED_PATH_SAMPLE_COUNT", "1");
+
     let Some(kernel) = nvidia_kernel_version() else { return };
     let library = nvidia_library_version();
     if let Some(lib) = library.filter(|l| *l != kernel) {
-        // Rendu logiciel : Vulkan lavapipe pour l'interface, OpenGL llvmpipe pour mpv.
+        // Software rendering: Vulkan lavapipe for the interface, OpenGL llvmpipe for mpv.
         set_default("VK_LOADER_DRIVERS_SELECT", "*lvp*");
         let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
         if Path::new(mesa).exists() {

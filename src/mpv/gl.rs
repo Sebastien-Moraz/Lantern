@@ -1,15 +1,15 @@
-//! Contexte OpenGL « invisible » (sans fenêtre) via EGL, pour que mpv rende la
-//! vidéo sur le GPU. C'est indispensable pour les shaders GLSL (Anime4K, FSRCNNX…),
-//! que le rendu logiciel de mpv ne sait pas exécuter.
+//! "Invisible" (windowless) OpenGL context through EGL, so that mpv renders the
+//! video on the GPU. This is essential for GLSL shaders (Anime4K, FSRCNNX…),
+//! which mpv's software renderer cannot run.
 //!
-//! Deux modes :
-//! - `new_wayland` (par défaut) : mpv dessine directement dans une surface Wayland
-//!   (sous-surface de la fenêtre, voir `subsurface.rs`), présentée par le compositeur.
-//!   Aucune copie : l'image ne quitte jamais le GPU.
-//! - `new` (repli) : contexte sans surface ; mpv dessine dans un framebuffer (FBO)
-//!   qu'on relit (`glReadPixels`) pour le donner à GPUI comme image.
+//! Two modes:
+//! - `new_wayland` (default): mpv draws directly into a Wayland surface
+//!   (subsurface of the window, see `subsurface.rs`), presented by the compositor.
+//!   No copy: the frame never leaves the GPU.
+//! - `new` (fallback): surfaceless context; mpv draws into a framebuffer (FBO)
+//!   that we read back (`glReadPixels`) to hand it to GPUI as an image.
 //!
-//! Tout ce module doit être utilisé depuis un seul thread (le thread de rendu).
+//! This whole module must be used from a single thread (the render thread).
 
 use std::ffi::{CStr, c_char, c_void};
 
@@ -17,7 +17,7 @@ use khronos_egl as egl;
 
 type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
-// --- constantes EGL / OpenGL utilisées
+// --- EGL / OpenGL constants used
 const EGL_PLATFORM_DEVICE_EXT: egl::Enum = 0x313F;
 const EGL_PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
 const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
@@ -37,7 +37,7 @@ const GL_LINEAR: i32 = 0x2601;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 
-/// Les quelques fonctions OpenGL dont on a besoin, chargées via eglGetProcAddress.
+/// The few OpenGL functions we need, loaded through eglGetProcAddress.
 #[allow(clippy::type_complexity)]
 struct Fns {
     gen_framebuffers: extern "system" fn(i32, *mut u32),
@@ -64,33 +64,33 @@ pub struct GlContext {
     egl: Box<Egl>,
     display: egl::Display,
     context: egl::Context,
-    /// Surface de fenêtre (mode Wayland direct), sinon rendu dans un FBO.
+    /// Window surface (direct Wayland mode), otherwise rendering into an FBO.
     surface: Option<egl::Surface>,
     fns: Fns,
-    /// Nom du GPU / pilote OpenGL (pour les statistiques).
+    /// Name of the GPU / OpenGL driver (for the statistics).
     pub renderer: String,
-    /// Bits par couleur de la surface (8 ou 10), 0 en mode FBO.
+    /// Bits per color channel of the surface (8 or 10), 0 in FBO mode.
     pub depth: i32,
     fbo: u32,
     tex: u32,
     size: (i32, i32),
 }
 
-/// `true` si le pilote est un rendu logiciel (llvmpipe…) : on n'en veut pas.
+/// `true` if the driver is a software renderer (llvmpipe…): we do not want it.
 fn is_software(renderer: &str) -> bool {
     let r = renderer.to_lowercase();
     r.contains("llvmpipe") || r.contains("softpipe") || r.contains("lavapipe") || r.contains("swrast")
 }
 
 impl GlContext {
-    /// Crée un contexte OpenGL sans fenêtre sur un GPU matériel et le rend courant
-    /// sur le thread appelant.
+    /// Creates a windowless OpenGL context on a hardware GPU and makes it current
+    /// on the calling thread.
     pub fn new() -> Result<Self, String> {
         let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL : {e}"))?;
         let egl = Box::new(egl);
 
-        // 1) un « display » EGL par carte graphique (EGL_EXT_platform_device),
-        // 2) à défaut, l'affichage sans surface de Mesa.
+        // 1) one EGL "display" per graphics card (EGL_EXT_platform_device),
+        // 2) failing that, Mesa's surfaceless display.
         let mut displays: Vec<egl::Display> = Vec::new();
         if let Some(query) = egl.get_proc_address("eglQueryDevicesEXT") {
             let query: extern "system" fn(i32, *mut *mut c_void, *mut i32) -> u32 =
@@ -139,8 +139,8 @@ impl GlContext {
         Err(last_err)
     }
 
-    /// Contexte OpenGL qui dessine dans `egl_window` (un `wl_egl_window*`) sur la
-    /// connexion Wayland `wl_display`.
+    /// OpenGL context that draws into `egl_window` (a `wl_egl_window*`) on the
+    /// Wayland connection `wl_display`.
     pub fn new_wayland(wl_display: *mut c_void, egl_window: *mut c_void) -> Result<Self, String> {
         let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL : {e}"))?;
         let egl = Box::new(egl);
@@ -148,12 +148,12 @@ impl GlContext {
             .map_err(|e| format!("eglGetPlatformDisplay(wayland) : {e}"))?;
         egl.initialize(display).map_err(|e| format!("eglInitialize : {e}"))?;
         egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI : {e}"))?;
-        // Surface avec canal alpha : les pixels hors des coins arrondis de la fenêtre
-        // sont rendus transparents (`clear_corners`).
-        // 8 bits par défaut : mpv tramera l'image (dither-depth), ce qui évite les bandes.
-        // `PLAYER_DEPTH=10` demande du 10 bits, utile seulement si le compositeur et l'écran
-        // sont en 10 bits (sinon le compositeur tronque, sans tramage). Le pilote NVIDIA
-        // n'en propose de toute façon pas sous Wayland (seulement du 16 bits flottant).
+        // Surface with an alpha channel: pixels outside the window's rounded corners
+        // are made transparent (`clear_corners`).
+        // 8 bits by default: mpv will dither the image (dither-depth), which avoids banding.
+        // `PLAYER_DEPTH=10` requests 10 bits, only useful if the compositor and the display
+        // are 10-bit (otherwise the compositor truncates, without dithering). The NVIDIA driver
+        // does not offer it under Wayland anyway (only 16-bit float).
         let mut configs = Vec::with_capacity(64);
         egl.choose_config(
             display,
@@ -192,8 +192,8 @@ impl GlContext {
             .map_err(|e| format!("eglCreateWindowSurface : {e}"))?;
         egl.make_current(display, Some(surface), Some(surface), Some(context))
             .map_err(|e| format!("eglMakeCurrent : {e}"))?;
-        // Pas d'attente de la synchro verticale : mpv cadence lui-même les images, et
-        // eglSwapBuffers ne doit pas bloquer quand la fenêtre est cachée.
+        // No waiting for vertical sync: mpv paces the frames itself, and
+        // eglSwapBuffers must not block when the window is hidden.
         let _ = egl.swap_interval(display, 0);
         let fns = Self::load_fns(&egl)?;
         let renderer =
@@ -201,9 +201,9 @@ impl GlContext {
         Ok(Self { egl, display, context, surface: Some(surface), fns, renderer, depth, fbo: 0, tex: 0, size: (0, 0) })
     }
 
-    /// Rend transparents les pixels situés hors des coins arrondis du bas (rayon `r`
-    /// en pixels physiques), ligne par ligne. Le framebuffer de la fenêtre a son
-    /// origine en bas à gauche.
+    /// Makes the pixels outside the bottom rounded corners transparent (radius `r`
+    /// in physical pixels), row by row. The window's framebuffer has its
+    /// origin at the bottom left.
     pub fn clear_corners(&self, w: i32, h: i32, r: f32, left: bool, right: bool) {
         if r < 1. || !(left || right) {
             return;
@@ -229,14 +229,26 @@ impl GlContext {
         (f.disable)(GL_SCISSOR_TEST);
     }
 
-    /// Présente l'image dessinée (mode Wayland direct).
+    /// Presents the drawn frame (direct Wayland mode).
     pub fn swap_buffers(&self) -> Result<(), String> {
         let s = self.surface.ok_or("pas de surface")?;
-        self.egl.swap_buffers(self.display, s).map_err(|e| format!("eglSwapBuffers : {e}"))
+        // Direct call: the khronos-egl wrapper panics when the swap fails without an
+        // error code (window being closed), which used to stop the whole program.
+        type Swap = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
+        let swap = self.egl.get_proc_address("eglSwapBuffers").ok_or("eglSwapBuffers introuvable")?;
+        let swap: Swap = unsafe { std::mem::transmute(swap) };
+        if unsafe { swap(self.display.as_ptr(), s.as_ptr()) } == 1 {
+            Ok(())
+        } else {
+            Err(match self.egl.get_error() {
+                Some(e) => format!("eglSwapBuffers : {e}"),
+                None => "eglSwapBuffers a échoué".to_string(),
+            })
+        }
     }
 
     fn create_context(egl: &Egl, display: egl::Display, config: egl::Config) -> Result<egl::Context, String> {
-        // OpenGL 4.x (profil core) : nécessaire pour les shaders les plus gourmands
+        // OpenGL 4.x (core profile): required for the most demanding shaders
         for (major, minor) in [(4, 6), (4, 5), (4, 0), (3, 3)] {
             let attrs = [
                 egl::CONTEXT_MAJOR_VERSION,
@@ -265,7 +277,7 @@ impl GlContext {
             .map_err(|e| e.to_string())?
             .ok_or("aucune configuration EGL OpenGL")?;
         let context = Self::create_context(egl, display, config)?;
-        // pas de surface : EGL_KHR_surfaceless_context
+        // no surface: EGL_KHR_surfaceless_context
         egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent : {e}"))?;
 
         let fns = Self::load_fns(egl)?;
@@ -279,7 +291,7 @@ impl GlContext {
         Ok((context, fns, renderer))
     }
 
-    // `load!` convertit vers le type du champ de `Fns`, qu'on ne peut pas écrire dans la macro.
+    // `load!` converts to the type of the `Fns` field, which cannot be written in the macro.
     #[allow(clippy::missing_transmute_annotations)]
     fn load_fns(egl: &Egl) -> Result<Fns, String> {
         macro_rules! load {
@@ -310,19 +322,19 @@ impl GlContext {
         })
     }
 
-    /// Pour `mpv_opengl_init_params::get_proc_address`.
+    /// For `mpv_opengl_init_params::get_proc_address`.
     pub unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
         let egl = unsafe { &*(ctx as *const Egl) };
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         egl.get_proc_address(&name).map(|f| f as *mut c_void).unwrap_or(std::ptr::null_mut())
     }
 
-    /// Pointeur à passer comme `get_proc_address_ctx`.
+    /// Pointer to pass as `get_proc_address_ctx`.
     pub fn proc_ctx(&self) -> *mut c_void {
         &*self.egl as *const Egl as *mut c_void
     }
 
-    /// Framebuffer de la taille demandée (recréé si la taille change). Renvoie son id.
+    /// Framebuffer of the requested size (recreated if the size changes). Returns its id.
     pub fn framebuffer(&mut self, w: i32, h: i32) -> Result<u32, String> {
         if self.size == (w, h) && self.fbo != 0 {
             return Ok(self.fbo);
@@ -345,7 +357,7 @@ impl GlContext {
         Ok(self.fbo)
     }
 
-    /// Relit le framebuffer en BGRA (lignes de haut en bas si mpv a rendu avec flip_y).
+    /// Reads the framebuffer back as BGRA (rows top to bottom if mpv rendered with flip_y).
     pub fn read_bgra(&self, out: &mut [u8]) {
         let (w, h) = self.size;
         debug_assert_eq!(out.len(), (w * h * 4) as usize);
@@ -376,7 +388,7 @@ impl Drop for GlContext {
             let _ = self.egl.destroy_surface(self.display, s);
         }
         let _ = self.egl.destroy_context(self.display, self.context);
-        // Pas d'eglTerminate : l'EGLDisplay est partagé par connexion Wayland (un seul
-        // objet pour toute la fenêtre) ; le fermer couperait un éventuel autre contexte.
+        // No eglTerminate: the EGLDisplay is shared per Wayland connection (a single
+        // object for the whole window); closing it would cut off any other context.
     }
 }

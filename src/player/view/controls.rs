@@ -1,10 +1,10 @@
-//! Contrôles du bas (design « Lantern ») : barre de progression (préchargé, position,
-//! aperçu d'image et temps au survol), lecture, ±10 s, épisode suivant, volume, temps,
-//! sous-titres, réglages, plein écran.
+//! Bottom controls ("Lantern" design): seek bar (buffered, position,
+//! picture preview and time on hover), play, ±10 s, next episode, volume, time,
+//! subtitles, settings, fullscreen.
 
 use super::*;
 
-/// Taille de l'aperçu d'image au survol de la barre.
+/// Size of the picture preview shown when hovering the bar.
 const PREVIEW_W: f32 = 240.;
 
 impl Player {
@@ -18,7 +18,7 @@ impl Player {
         let record = self.seek_bounds.clone();
         let width = bounds.size.width;
 
-        // aperçu (Jellyfin) au-dessus du temps
+        // preview (Jellyfin) above the time
         let preview = self.jellyfin.as_ref().and_then(|j| j.trickplay.as_ref());
         let hover = self.seek_hover_x.filter(|_| st.duration > 0.).map(|x| {
             let f = Self::fraction_at(bounds, x);
@@ -62,7 +62,7 @@ impl Player {
                         .child(fmt_time(secs)),
                 )
         });
-        // repère vertical à la position survolée
+        // vertical marker at the hovered position
         let marker = self.seek_hover_x.filter(|_| self.scrubbing.is_none()).map(|x| {
             div()
                 .absolute()
@@ -114,7 +114,7 @@ impl Player {
                     .child(div().absolute().top_0().left_0().h_full().w(relative(played)).bg(accent())),
             )
             .children(marker)
-            // pastille blanche (survol, glisser)
+            // white knob (hover, drag)
             .when(active, |d| {
                 d.child(
                     div()

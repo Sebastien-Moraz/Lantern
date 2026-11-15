@@ -1,5 +1,5 @@
-//! Cartes du catalogue : vignette 16:9 (Reprendre, À suivre), affiche 2:3 (rangées,
-//! grilles), et rangée horizontale défilante avec ses flèches.
+//! Catalogue cards: 16:9 thumbnail (Resume, Next Up), 2:3 poster (rows,
+//! grids), and horizontal scrolling row with its arrows.
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient,
@@ -13,7 +13,7 @@ use crate::jellyfin::Item;
 use crate::ui::theme::{S2, c};
 use crate::ui::widgets::{count_badge, icon, icon_button, progress, seen_badge};
 
-/// Sous-titre d'une carte : « S01E06 · Titre », année, ou avancement.
+/// Card subtitle: "S01E06 · Title", year, or progress.
 pub(super) fn subtitle(item: &Item, with_type: bool) -> String {
     let kind = match item.kind.as_str() {
         "Movie" => "Film",
@@ -43,7 +43,7 @@ pub(super) fn subtitle(item: &Item, with_type: bool) -> String {
     parts.join(" · ")
 }
 
-/// Titre d'une carte : la série pour un épisode.
+/// Card title: the series for an episode.
 pub(super) fn card_title(item: &Item) -> String {
     match (item.kind.as_str(), &item.series_name) {
         ("Episode", Some(s)) => s.clone(),
@@ -51,7 +51,7 @@ pub(super) fn card_title(item: &Item) -> String {
     }
 }
 
-/// Bouton lecture rond, visible au survol de la carte.
+/// Round play button, visible when the card is hovered.
 fn hover_play(group: &SharedString) -> Div {
     let g = group.clone();
     div()
@@ -76,19 +76,27 @@ fn hover_play(group: &SharedString) -> Div {
         )
 }
 
-/// Barre d'avancement en bas d'une image (à 8 px des bords).
+/// Progress bar at the bottom of an image (8 px from the edges).
 fn image_progress(fraction: Option<f32>) -> Option<Div> {
     let f = fraction?;
     Some(div().absolute().left(px(8.)).right(px(8.)).bottom(px(8.)).child(progress(f, white().opacity(0.32))))
 }
 
 impl Browser {
-    /// Vignette 16:9 : un clic lance (ou reprend) la lecture.
-    pub(super) fn thumb_card(&self, item: &Item, key: &str, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// 16:9 thumbnail: a click starts (or resumes) playback.
+    /// `visible`: the card is on screen (or nearly); otherwise its image is not loaded.
+    pub(super) fn thumb_card(
+        &self,
+        item: &Item,
+        key: &str,
+        width: f32,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let target = item.clone();
         let resume = if crate::prefs::get().resume { item.resume_secs() } else { 0. };
         let group: SharedString = format!("{key}-{}", item.id).into();
-        // « 38 % · reste 1 h 59 » si commencé, sinon « S01E06 · Titre » / année
+        // "38 % · reste 1 h 59" if started, otherwise "S01E06 · Title" / year
         let sub = left_text(item).unwrap_or_else(|| subtitle(item, false));
         div()
             .id(group.clone())
@@ -109,10 +117,14 @@ impl Browser {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
-                    .children(cover(self.picture(item, Shape::Thumb)))
+                    .children(cover(if visible {
+                        self.picture(item, Shape::Thumb)
+                    } else {
+                        self.picture_later(item, Shape::Thumb, false)
+                    }))
                     .child(hover_play(&group))
                     .children(image_progress(item.progress()))
-                    // contour au survol (dessiné par-dessus l'image)
+                    // hover outline (drawn on top of the image)
                     .child(
                         div()
                             .absolute()
@@ -129,18 +141,20 @@ impl Browser {
             .child(div().text_size(px(12.)).text_color(discreet()).truncate().child(sub))
     }
 
-    /// Affiche 2:3 : un clic ouvre la fiche (ou la série).
+    /// 2:3 poster: a click opens the detail page (or the series).
     pub(super) fn poster_card(
         &self,
         item: &Item,
         key: &str,
         width: f32,
         with_type: bool,
+        visible: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let target = item.clone();
         let group: SharedString = format!("{key}-{}", item.id).into();
-        let image = self.picture(item, Shape::Poster);
+        let image =
+            if visible { self.picture(item, Shape::Poster) } else { self.picture_later(item, Shape::Poster, false) };
         let unplayed = item.user_data.as_ref().and_then(|u| u.unplayed_item_count).filter(|n| *n > 0);
         let progress_f = item.progress();
         div()
@@ -162,8 +176,8 @@ impl Browser {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
-                    // sans affiche : le titre en capitales sur un dégradé (les vraies
-                    // affiches portent déjà leur titre)
+                    // no poster: the title in capitals over a gradient (real
+                    // posters already carry their title)
                     .when(image.is_none(), |d| {
                         d.child(div().absolute().left_0().bottom_0().w_full().h(relative_h(0.62)).bg(linear_gradient(
                             0.,
@@ -204,7 +218,11 @@ impl Browser {
             .child(div().text_size(px(12.)).text_color(discreet()).truncate().child(subtitle(item, with_type)))
     }
 
-    /// Rangée défilante : titre, « Tout voir » (facultatif), flèches, cartes.
+    /// Scrolling row: title, "See all" (optional), arrows, cards.
+    /// `on_screen`: the row is on screen (or nearly). Only the visible cards (plus
+    /// a margin of one screen on each side) load their image: a row of 20 cards
+    /// shows only 4 to 8 of them, and each decoded image takes up RAM and video memory.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn row(
         &self,
         key: &str,
@@ -212,13 +230,25 @@ impl Browser {
         items: &[Item],
         thumbs: bool,
         see_all: Option<Item>,
+        on_screen: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if items.is_empty() {
             return None;
         }
         let handle = self.scroll_handle(key);
-        let step = if thumbs { THUMB_W + GAP } else { POSTER_W + GAP } * 3.;
+        let pitch = if thumbs { THUMB_W + GAP } else { POSTER_W + GAP };
+        let step = pitch * 3.;
+        // row width: measured, otherwise wide (everything is loaded on the first render)
+        let view_w = match self.main_width.get() {
+            w if w > 0. => w,
+            _ => 4000.,
+        };
+        let left = -(handle.offset().x / px(1.));
+        let shown = |i: usize| {
+            let x = i as f32 * pitch;
+            on_screen && x + pitch > left - view_w && x < left + 2. * view_w
+        };
         let scroll = |dir: f32| {
             let h = handle.clone();
             move |_: &gpui::ClickEvent, window: &mut Window, _: &mut gpui::App| {
@@ -230,11 +260,12 @@ impl Browser {
         };
         let cards: Vec<AnyElement> = items
             .iter()
-            .map(|i| {
+            .enumerate()
+            .map(|(n, i)| {
                 if thumbs {
-                    self.thumb_card(i, key, THUMB_W, cx).into_any_element()
+                    self.thumb_card(i, key, THUMB_W, shown(n), cx).into_any_element()
                 } else {
-                    self.poster_card(i, key, POSTER_W, false, cx).into_any_element()
+                    self.poster_card(i, key, POSTER_W, false, shown(n), cx).into_any_element()
                 }
             })
             .collect();
@@ -284,7 +315,7 @@ impl Browser {
                         .track_scroll(&handle)
                         .overflow_x_scroll()
                         .map(|mut d| {
-                            // la molette verticale fait défiler la page, pas la rangée
+                            // the vertical wheel scrolls the page, not the row
                             d.style().restrict_scroll_to_axis = Some(true);
                             d
                         })
@@ -297,7 +328,7 @@ impl Browser {
     }
 }
 
-/// Hauteur relative (fraction du parent).
+/// Relative height (fraction of the parent).
 fn relative_h(f: f32) -> gpui::DefiniteLength {
     gpui::relative(f)
 }

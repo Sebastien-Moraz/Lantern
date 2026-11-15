@@ -1,8 +1,8 @@
-//! Fichiers locaux et flux ouverts récemment : `horodatage<TAB>chemin ou URL` par ligne,
-//! dans `~/.local/state/gpui-player/recent.txt`. Une ligne sans horodatage (ancien
-//! format) est gardée, sans date.
+//! Recently opened local files and streams: `timestamp<TAB>path or URL` per line,
+//! in `~/.local/state/lantern/recent.txt`. A line without a timestamp (old
+//! format) is kept, without a date.
 //!
-//! Les flux Jellyfin n'y vont jamais (leur URL contient le jeton de session).
+//! Jellyfin streams never go there (their URL contains the session token).
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ const MAX: usize = 12;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recent {
     pub source: String,
-    /// Secondes depuis 1970, 0 si inconnu.
+    /// Seconds since 1970, 0 if unknown.
     pub opened: u64,
 }
 
@@ -46,7 +46,7 @@ fn save(list: &[Recent]) {
     }
 }
 
-/// Place `source` en tête de liste (ouvert maintenant).
+/// Puts `source` at the head of the list (opened now).
 pub fn push(source: &str) {
     let mut list = load();
     list.retain(|r| r.source != source);
@@ -65,7 +65,7 @@ pub fn is_url(source: &str) -> bool {
     source.contains("://")
 }
 
-/// Nom affiché : nom de fichier (avec extension, comme dans la maquette) ou l'URL.
+/// Displayed name: file name (with extension, as in the mockup) or the URL.
 pub fn display_name(source: &str) -> String {
     if is_url(source) {
         return source.to_string();
@@ -73,7 +73,7 @@ pub fn display_name(source: &str) -> String {
     std::path::Path::new(source).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(source.into())
 }
 
-/// Sous-titre : dossier (avec `~`), ou « Flux réseau ».
+/// Subtitle: directory (with `~`), or "Flux réseau".
 pub fn location(source: &str) -> String {
     if is_url(source) {
         return "Flux réseau".into();
@@ -85,7 +85,7 @@ pub fn location(source: &str) -> String {
     }
 }
 
-/// « aujourd'hui », « hier », « il y a 3 jours », puis la date (« 2 nov. »).
+/// "aujourd'hui", "hier", "il y a 3 jours", then the date ("2 nov.").
 pub fn when(opened: u64) -> String {
     if opened == 0 {
         return String::new();
@@ -106,8 +106,8 @@ pub fn when(opened: u64) -> String {
     }
 }
 
-/// Décalage horaire local en secondes (variable `TZ` ou `/etc/localtime` non lus :
-/// on se contente de l'heure du système via `date +%z`, lue une fois).
+/// Local time offset in seconds (the `TZ` variable and `/etc/localtime` are not read:
+/// we settle for the system time via `date +%z`, read once).
 fn utc_offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
@@ -123,7 +123,7 @@ fn utc_offset() -> i64 {
     })
 }
 
-/// Jours depuis 1970 → (année, mois, jour) (algorithme de H. Hinnant).
+/// Days since 1970 → (year, month, day) (H. Hinnant's algorithm).
 fn civil_date(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

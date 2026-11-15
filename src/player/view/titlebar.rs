@@ -1,13 +1,13 @@
-//! Barre de titre (fenêtré) et barre du haut pendant la lecture (retour, titre).
+//! Title bar (windowed) and top bar during playback (back, title).
 
 use super::*;
 
 impl Player {
-    /// Barre de titre de la fenêtre (comme avant) : glisser pour déplacer,
-    /// double-clic pour maximiser, clic droit pour le menu du compositeur.
+    /// Window title bar (as before): drag to move,
+    /// double-click to maximize, right-click for the compositor's menu.
     pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let controls = window.window_controls();
-        // titre centré : le média en lecture, sinon la page affichée
+        // centered title: the media being played, otherwise the displayed page
         let title = if self.st.idle || self.st.title.is_empty() {
             self.browser.read(cx).page_title()
         } else {
@@ -44,7 +44,7 @@ impl Player {
             })
             .child(icon(Icon::Logo, 20.).text_color(theme::c(theme::LANTERN)))
             .child(div().text_size(px(13.)).font_weight(FontWeight::EXTRA_BOLD).child("Lantern"))
-            // titre centré sur toute la largeur (sous les boutons)
+            // title centered across the full width (under the buttons)
             .child(
                 div()
                     .absolute()
@@ -86,8 +86,8 @@ impl Player {
             )
     }
 
-    /// En plein écran (pas de barre de titre) : le titre s'affiche en surimpression.
-    /// Barre du haut pendant la lecture : retour au catalogue (quitte le film) et titre.
+    /// In fullscreen (no title bar): the title is shown as an overlay.
+    /// Top bar during playback: back to the catalog (leaves the movie) and title.
     pub(super) fn top_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("top-overlay")

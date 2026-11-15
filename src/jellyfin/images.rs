@@ -1,15 +1,20 @@
-//! Chargement des affiches : téléchargement en fond (4 threads, la demande la plus
-//! récente d'abord : utile quand on fait défiler), cache disque des fichiers JPEG
-//! (`~/.cache/gpui-player/images`) et cache mémoire limité des images décodées.
+//! Poster loading: background download (12 threads), disk cache of the JPEG files
+//! (`~/.cache/lantern/images`) and a bounded in-memory cache of the decoded images.
 //!
-//! Cache disque : au plus `DISK_MAX` octets ; au-delà, les images les moins récemment
-//! affichées sont supprimées, ainsi que celles non affichées depuis `DISK_MAX_AGE`.
-//! Le ménage est fait au lancement, puis après chaque `DISK_PRUNE_EVERY` téléchargements.
+//! Loading order: the displayed screen first, top to bottom (the order of the requests
+//! within one render, see `begin_pass`), then the images prefetched around it
+//! (`prefetch`), then what is left of previous screens (the user has scrolled since).
 //!
-//! Les images évincées du cache mémoire doivent être libérées par l'interface
-//! (`cx.drop_image`) : voir `take_evicted`.
+//! While waiting for an image, the interface shows its blurred preview (`placeholder`).
+//!
+//! Disk cache: at most `DISK_MAX` bytes; beyond that, the least recently displayed
+//! images are deleted, as well as those not displayed for `DISK_MAX_AGE`.
+//! Cleanup runs at launch, then after every `DISK_PRUNE_EVERY` downloads.
+//!
+//! Images evicted from the memory cache must be released by the interface
+//! (`cx.drop_image`): see `take_evicted`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -17,34 +22,59 @@ use gpui::RenderImage;
 
 use super::Client;
 
-/// Mémoire maximale des images décodées (textures GPU) : une affiche de 300 px de large
-/// pèse ≈ 0,5 Mo, un grand fond de 1920 px ≈ 8 Mo ; on compte donc en octets.
-const CAPACITY_BYTES: usize = 192 << 20;
-/// Une image en échec est redemandée après ce délai (erreur réseau passagère).
+/// Maximum memory for decoded images: each one is kept in RAM *and* as a GPU texture.
+/// A 200 px wide poster weighs ≈ 0.25 MB, a 1920 px backdrop ≈ 8 MB; so we count
+/// in bytes. 96 MB cover several screens of grid; beyond that, the least recently
+/// displayed images are read again from the disk cache.
+const CAPACITY_BYTES: usize = 96 << 20;
+/// A failed image is requested again after this delay (transient network error).
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-const WORKERS: usize = 4;
+/// Downloads mostly wait for the server (which resizes each image on its first
+/// request): many threads, almost always asleep.
+const WORKERS: usize = 12;
+/// Size (long side) of the decoded blurred previews: the GPU stretches them while smoothing them.
+const PLACEHOLDER_SIZE: u32 = 24;
+/// Beyond this, blurred previews are released on page change.
+const PLACEHOLDER_MAX: usize = 600;
 const DISK_MAX: u64 = 300 << 20;
 const DISK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 24 * 3600);
 const DISK_PRUNE_EVERY: u32 = 200;
 
 enum Entry {
     Loading,
-    /// Image et taille décodée (octets).
-    Ready(Arc<RenderImage>, usize),
+    Ready {
+        image: Arc<RenderImage>,
+        /// Decoded size (bytes).
+        bytes: usize,
+        /// Value of `State::clock` at the last display.
+        used: u64,
+        /// Its blurred preview was on screen when it arrived: it fades in.
+        awaited: bool,
+        /// First display (start of the fade).
+        shown: Option<std::time::Instant>,
+    },
     Failed(std::time::Instant),
 }
 
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
-    /// Ordre d'utilisation des images prêtes (la plus ancienne devant).
-    lru: VecDeque<String>,
-    /// Total des images prêtes, en octets.
+    /// Usage counter (timestamp of ready images, to evict the oldest ones).
+    clock: u64,
+    /// Total of ready images, in bytes.
     bytes: usize,
-    /// URLs à télécharger (pile : la plus récente est traitée d'abord).
-    queue: Vec<String>,
+    /// URLs to download → priority (highest first): render of the request and
+    /// visibility in the high bits, rank within that render (inverted) in the low bits.
+    queue: HashMap<String, u64>,
+    /// Number of the current render and rank of the next request within that render.
+    pass: u64,
+    rank: u64,
+    /// Images requested by the screen while they were not ready (blurred preview shown).
+    awaited: std::collections::HashSet<String>,
+    /// Decoded blurred previews, by BlurHash.
+    placeholders: HashMap<String, Arc<RenderImage>>,
     evicted: Vec<Arc<RenderImage>>,
-    /// Téléchargements depuis le dernier ménage du cache disque.
+    /// Downloads since the last disk cache cleanup.
     downloads: u32,
 }
 
@@ -55,11 +85,69 @@ struct Shared {
     on_ready: Box<dyn Fn() + Send + Sync>,
 }
 
+impl State {
+    /// Priority of a request made now: the displayed screen (`visible`) comes before
+    /// the prefetches of the same render, themselves before anything from a previous
+    /// render; within one render, the first one requested (top left) first.
+    fn priority(&mut self, visible: bool) -> u64 {
+        self.rank += 1;
+        ((self.pass * 2 + visible as u64) << 24) | (0xFF_FFFF - self.rank.min(0xFF_FFFF))
+    }
+
+    /// Queues `url` (or raises its priority). Returns `true` if a thread must be woken up.
+    fn request(&mut self, url: &str, visible: bool) -> bool {
+        let priority = self.priority(visible);
+        match self.entries.get(url) {
+            Some(Entry::Loading) => {
+                // already queued (otherwise being downloaded): only the priority
+                if let Some(p) = self.queue.get_mut(url) {
+                    *p = (*p).max(priority);
+                }
+                false
+            }
+            Some(Entry::Ready { .. }) => false,
+            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => false,
+            _ => {
+                self.entries.insert(url.to_string(), Entry::Loading);
+                self.queue.insert(url.to_string(), priority);
+                true
+            }
+        }
+    }
+
+    /// Evicts the least recently displayed images while the cache exceeds its
+    /// capacity (never the one stamped `keep`, which has just arrived).
+    fn evict(&mut self, keep: u64) {
+        if self.bytes <= CAPACITY_BYTES {
+            return;
+        }
+        let mut ready: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .filter_map(|(url, e)| match e {
+                Entry::Ready { used, .. } if *used != keep => Some((*used, url.clone())),
+                _ => None,
+            })
+            .collect();
+        ready.sort_unstable();
+        for (_, url) in ready {
+            // we go back down to 90%: not a full sort for every new image
+            if self.bytes <= CAPACITY_BYTES / 10 * 9 {
+                break;
+            }
+            if let Some(Entry::Ready { image, bytes, .. }) = self.entries.remove(&url) {
+                self.bytes -= bytes;
+                self.evicted.push(image);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ImageCache(Arc<Shared>);
 
 impl ImageCache {
-    /// `on_ready` est appelé (depuis un thread de fond) quand une image est prête.
+    /// `on_ready` is called (from a background thread) when an image is ready.
     pub fn new(on_ready: impl Fn() + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
@@ -79,54 +167,92 @@ impl ImageCache {
         *self.0.client.lock().unwrap() = client;
     }
 
-    /// L'image si elle est prête ; sinon lance son chargement et renvoie `None`.
-    pub fn get(&self, url: &str) -> Option<Arc<RenderImage>> {
+    /// The image if it is ready; otherwise starts loading it and returns `None`.
+    /// Along with it, the time elapsed since it was first displayed if it replaces a blurred
+    /// preview that was on screen (`None` otherwise: no fade to do).
+    pub fn get(&self, url: &str) -> Option<(Arc<RenderImage>, Option<std::time::Duration>)> {
         let mut st = self.0.state.lock().unwrap();
-        match st.entries.get(url) {
-            Some(Entry::Ready(img, _)) => {
-                let img = img.clone();
-                if let Some(pos) = st.lru.iter().position(|u| u == url) {
-                    let u = st.lru.remove(pos).unwrap();
-                    st.lru.push_back(u);
-                }
-                Some(img)
+        st.clock += 1;
+        let now = st.clock;
+        match st.entries.get_mut(url) {
+            Some(Entry::Ready { image, used, awaited, shown, .. }) => {
+                *used = now;
+                let age = awaited.then(|| shown.get_or_insert_with(std::time::Instant::now).elapsed());
+                Some((image.clone(), age))
             }
-            Some(Entry::Loading) => {
-                // remonte la demande en tête de file (elle est de nouveau visible)
-                if let Some(pos) = st.queue.iter().position(|u| u == url) {
-                    let u = st.queue.remove(pos);
-                    st.queue.push(u);
-                }
-                None
-            }
-            Some(Entry::Failed(at)) if at.elapsed() < RETRY_AFTER => None,
             _ => {
-                st.entries.insert(url.to_string(), Entry::Loading);
-                st.queue.push(url.to_string());
-                drop(st);
-                self.0.wake.notify_one();
+                if !st.awaited.contains(url) {
+                    st.awaited.insert(url.to_string());
+                }
+                if st.request(url, true) {
+                    drop(st);
+                    self.0.wake.notify_one();
+                }
                 None
             }
         }
     }
 
-    /// Images sorties du cache, à libérer avec `cx.drop_image`.
+    /// The last load of this image failed (it will be retried later).
+    pub fn failed(&self, url: &str) -> bool {
+        matches!(self.0.state.lock().unwrap().entries.get(url), Some(Entry::Failed(_)))
+    }
+
+    /// Start of an interface render: images requested from now on
+    /// come before those of previous renders.
+    pub fn begin_pass(&self) {
+        let mut st = self.0.state.lock().unwrap();
+        st.pass += 1;
+        st.rank = 0;
+    }
+
+    /// Loads `url` ahead of time (soon on screen), after everything already displayed.
+    pub fn prefetch(&self, url: &str) {
+        if self.0.state.lock().unwrap().request(url, false) {
+            self.0.wake.notify_one();
+        }
+    }
+
+    /// Blurred preview of an image (see `blurhash`), with the same proportions as `aspect`
+    /// (width / height). Decoded once, then kept.
+    pub fn placeholder(&self, hash: &str, aspect: f32) -> Option<Arc<RenderImage>> {
+        let mut st = self.0.state.lock().unwrap();
+        if let Some(p) = st.placeholders.get(hash) {
+            return Some(p.clone());
+        }
+        let (w, h) = if aspect >= 1. {
+            (PLACEHOLDER_SIZE, (PLACEHOLDER_SIZE as f32 / aspect).round().max(1.) as u32)
+        } else {
+            ((PLACEHOLDER_SIZE as f32 * aspect).round().max(1.) as u32, PLACEHOLDER_SIZE)
+        };
+        let image = Arc::new(super::blurhash::decode(hash, w, h)?);
+        st.placeholders.insert(hash.to_string(), image.clone());
+        Some(image)
+    }
+
+    /// Images removed from the cache, to release with `cx.drop_image`.
     pub fn take_evicted(&self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.0.state.lock().unwrap().evicted)
     }
 
-    /// Vide le cache disque (déconnexion : les images appartiennent à l'ancien compte).
+    /// Empties the disk cache (logout: the images belong to the previous account).
     pub fn clear_disk(&self) {
         if let Some(d) = cache_dir() {
             let _ = std::fs::remove_dir_all(d);
         }
     }
 
-    /// Oublie les demandes en attente (changement de page).
+    /// Forgets the pending requests (page change).
     pub fn cancel_pending(&self) {
         let mut st = self.0.state.lock().unwrap();
-        for url in std::mem::take(&mut st.queue) {
+        for (url, _) in std::mem::take(&mut st.queue) {
             st.entries.remove(&url);
+        }
+        st.awaited.clear();
+        // blurred previews of the pages left behind do not pile up endlessly
+        if st.placeholders.len() > PLACEHOLDER_MAX {
+            let old: Vec<_> = st.placeholders.drain().map(|(_, p)| p).collect();
+            st.evicted.extend(old);
         }
     }
 }
@@ -136,32 +262,38 @@ fn worker(shared: Arc<Shared>) {
         let url = {
             let mut st = shared.state.lock().unwrap();
             loop {
-                if let Some(u) = st.queue.pop() {
+                // the highest-priority request (the queue stays short: a few screens)
+                let best = st.queue.iter().max_by_key(|(_, p)| **p).map(|(u, _)| u.clone());
+                if let Some(u) = best {
+                    st.queue.remove(&u);
                     break u;
                 }
                 st = shared.wake.wait(st).unwrap();
             }
         };
+        // PLAYER_IMAGE_DELAY=<ms> (diagnostic): delays each image, to see the blurred previews
+        static DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let delay =
+            *DELAY.get_or_init(|| std::env::var("PLAYER_IMAGE_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         let client = shared.client.lock().unwrap().clone();
         let image = client.and_then(|c| fetch(&c, &url, &shared)).and_then(|bytes| decode(&bytes));
         let size = image.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4);
         let mut st = shared.state.lock().unwrap();
-        // la demande a pu être annulée entre-temps
+        // the request may have been cancelled in the meantime
         if !matches!(st.entries.get(&url), Some(Entry::Loading)) {
             continue;
         }
         match image {
             Some(img) => {
-                st.entries.insert(url.clone(), Entry::Ready(Arc::new(img), size));
-                st.lru.push_back(url);
+                st.clock += 1;
+                let used = st.clock;
+                let awaited = st.awaited.remove(&url);
+                st.entries.insert(url, Entry::Ready { image: Arc::new(img), bytes: size, used, awaited, shown: None });
                 st.bytes += size;
-                while st.bytes > CAPACITY_BYTES && st.lru.len() > 1 {
-                    let old = st.lru.pop_front().unwrap();
-                    if let Some(Entry::Ready(img, n)) = st.entries.remove(&old) {
-                        st.bytes -= n;
-                        st.evicted.push(img);
-                    }
-                }
+                st.evict(used);
             }
             None => {
                 st.entries.insert(url, Entry::Failed(std::time::Instant::now()));
@@ -173,13 +305,10 @@ fn worker(shared: Arc<Shared>) {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("gpui-player/images"))
+    Some(crate::paths::cache_dir()?.join("images"))
 }
 
-/// Nom de fichier stable pour une URL (FNV-1a 64 bits).
+/// Stable file name for a URL (64-bit FNV-1a).
 fn cache_name(url: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in url.bytes() {
@@ -188,13 +317,13 @@ fn cache_name(url: &str) -> String {
     format!("{h:016x}.jpg")
 }
 
-/// Depuis le cache disque, sinon le serveur (puis mise en cache).
+/// From the disk cache, otherwise the server (then cached).
 fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
     let path = cache_dir().map(|d| d.join(cache_name(url)));
     if let Some(p) = &path
         && let Ok(bytes) = std::fs::read(p)
     {
-        // date de modification = dernier affichage (pour le ménage)
+        // modification date = last display (for the cleanup)
         if let Ok(f) = std::fs::File::options().write(true).open(p) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
@@ -216,8 +345,8 @@ fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Ménage du cache disque : supprime les images trop anciennes, puis les moins récemment
-/// affichées tant que le total dépasse `DISK_MAX` (on redescend à 80 %).
+/// Disk cache cleanup: deletes images that are too old, then the least recently
+/// displayed ones while the total exceeds `DISK_MAX` (we go back down to 80%).
 fn prune_disk() {
     let Some(dir) = cache_dir() else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
@@ -239,7 +368,7 @@ fn prune_disk() {
     if total <= DISK_MAX {
         return;
     }
-    files.sort_by_key(|f| f.0); // les plus anciennes d'abord
+    files.sort_by_key(|f| f.0); // oldest first
     for (_, len, path) in files {
         if total <= DISK_MAX / 10 * 8 {
             break;
@@ -250,7 +379,7 @@ fn prune_disk() {
     }
 }
 
-/// JPEG/PNG/WebP → image GPUI (BGRA).
+/// JPEG/PNG/WebP → GPUI image (BGRA).
 fn decode(bytes: &[u8]) -> Option<RenderImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
     for px in rgba.chunks_exact_mut(4) {

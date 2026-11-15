@@ -1,17 +1,13 @@
-//! Accueil : en-tête « Reprendre » (le dernier élément commencé), puis les rangées
-//! Reprendre, À suivre et Ajouts récents. Squelettes pendant le chargement.
+//! Home: "Resume" header (the last started item), then the Resume,
+//! Next Up and Recently Added rows. Skeletons while loading.
 
-use gpui::{
-    AnyElement, Context, FontWeight, SharedString, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
-    white,
-};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, white};
 
-use super::{GAP, PAD_BOTTOM, PAD_X, POSTER_W, Shape, THUMB_W, cover, fmt_runtime, left_text, secondary, skeleton};
+use super::{GAP, PAD_BOTTOM, PAD_X, POSTER_W, THUMB_W, fmt_runtime, left_text, secondary, skeleton};
 use crate::browse::Browser;
 use crate::icons::Icon;
 use crate::jellyfin::Item;
 use crate::ui::format::fmt_time;
-use crate::ui::theme::{BG, c};
 use crate::ui::widgets::{Btn, button, overline, progress};
 
 const HERO_H: f32 = 340.;
@@ -21,25 +17,41 @@ impl Browser {
         if !self.home.loaded {
             return self.home_skeleton().into_any_element();
         }
+        let hero = self.home.resume.first().or(self.home.next_up.first()).cloned();
+        // Rows still far below the bottom of the window do not load their images.
+        // Estimated heights (title + cards + texts): the one-screen margin absorbs the difference.
+        let scroll = self.scroll_handle("home");
+        let limit = -(scroll.offset().y / px(1.)) + 2. * (window.viewport_size().height / px(1.));
+        let mut top = if hero.is_some() { HERO_H } else { 0. };
+        let mut on_screen = |thumbs: bool, items: &[Item]| {
+            let visible = top < limit;
+            if !items.is_empty() {
+                top += 28. + 44. + if thumbs { THUMB_W * 9. / 16. } else { POSTER_W * 1.5 } + 45.;
+            }
+            visible
+        };
         let mut rows: Vec<AnyElement> = Vec::new();
-        rows.extend(self.row("resume", "Reprendre".into(), &self.home.resume, true, None, cx));
-        rows.extend(self.row("nextup", "À suivre".into(), &self.home.next_up, true, None, cx));
+        let visible = on_screen(true, &self.home.resume);
+        rows.extend(self.row("resume", "Reprendre".into(), &self.home.resume, true, None, visible, cx));
+        let visible = on_screen(true, &self.home.next_up);
+        rows.extend(self.row("nextup", "À suivre".into(), &self.home.next_up, true, None, visible, cx));
         for (lib, items) in &self.home.latest {
             let key = format!("latest-{}", lib.id);
-            rows.extend(self.row(&key, format!("Ajouts récents — {}", lib.name), items, false, Some(lib.clone()), cx));
+            let visible = on_screen(false, items);
+            let title = format!("Ajouts récents — {}", lib.name);
+            rows.extend(self.row(&key, title, items, false, Some(lib.clone()), visible, cx));
         }
-        let hero = self.home.resume.first().or(self.home.next_up.first()).cloned();
-        let _ = window;
         div()
             .id("home")
             .size_full()
+            .track_scroll(&scroll)
             .overflow_y_scroll()
             .children(hero.map(|h| self.hero_banner(&h, cx)))
             .child(div().px(px(PAD_X)).pb(px(PAD_BOTTOM)).children(rows))
             .into_any_element()
     }
 
-    /// En-tête de l'accueil : fond, dégradés, titre, avancement, Reprendre / Détails.
+    /// Home header: backdrop, gradients, title, progress, Resume / Details.
     fn hero_banner(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let resume = item.resume_secs();
         let (play, open) = (item.clone(), item.clone());
@@ -61,23 +73,7 @@ impl Browser {
             _ => item.name.clone(),
         };
         let resume_label = if resume > 5. { format!("Reprendre à {}", fmt_time(resume)) } else { "Lire".into() };
-        div()
-            .relative()
-            .w_full()
-            .h(px(HERO_H))
-            .overflow_hidden()
-            .children(cover(self.picture(item, Shape::Backdrop)))
-            // assombrit la gauche (texte) et le bas (raccord avec la page)
-            .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(0.72)).bg(linear_gradient(
-                90.,
-                linear_color_stop(c(BG), 0.),
-                linear_color_stop(c(BG).opacity(0.), 1.),
-            )))
-            .child(div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.6)).bg(linear_gradient(
-                0.,
-                linear_color_stop(c(BG), 0.),
-                linear_color_stop(c(BG).opacity(0.), 1.),
-            )))
+        self.banner(item, HERO_H)
             .child(
                 div()
                     .absolute()
@@ -87,15 +83,12 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .child(overline("Reprendre", crate::ui::theme::accent()))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .mb_2()
-                            .text_size(px(34.))
-                            .line_height(px(38.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .child(title),
-                    )
+                    .child(div().mt(px(6.)).mb_2().child(self.title_logo(
+                        item,
+                        360.,
+                        84.,
+                        div().text_size(px(34.)).line_height(px(38.)).font_weight(FontWeight::EXTRA_BOLD).child(title),
+                    )))
                     .child(
                         div()
                             .text_size(px(13.))
@@ -138,7 +131,7 @@ impl Browser {
             .into_any_element()
     }
 
-    /// Accueil en cours de chargement : bandeau et deux rangées en squelettes.
+    /// Home while loading: banner and two rows as skeletons.
     fn home_skeleton(&self) -> impl IntoElement {
         let row = |key: &str, title_w: f32, card_w: f32, card_h: f32| {
             div().mt(px(28.)).child(skeleton(SharedString::from(format!("sk-{key}-t")), Some(title_w), 20.)).child(

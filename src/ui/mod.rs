@@ -1,4 +1,4 @@
-//! Éléments d'interface génériques, indépendants du lecteur.
+//! Generic interface elements, independent of the player.
 
 pub mod format;
 pub mod text_field;

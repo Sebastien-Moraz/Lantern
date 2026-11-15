@@ -648,10 +648,10 @@ impl BladeRenderer {
             profiling::scope!("acquire frame");
             self.surface.acquire_frame()
         };
-        // PATCH gpui-demo : le pilote peut déclarer la swapchain périmée sans que la
-        // taille change (NVIDIA + Wayland lors du passage en plein écran). GPUI ne la
-        // recréait qu'en cas de changement de taille : plus aucune image n'était
-        // affichée. On la recrée ici et on réessaie.
+        // PATCH gpui-demo: the driver can report the swapchain as stale without the
+        // size changing (NVIDIA + Wayland when entering fullscreen). GPUI only
+        // recreated it when the size changed: no frame was displayed any more.
+        // We recreate it here and retry.
         if !frame.is_valid() {
             self.wait_for_gpu();
             self.gpu.reconfigure_surface(&mut self.surface, self.surface_config);

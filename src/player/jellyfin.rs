@@ -1,13 +1,13 @@
-//! Lecture d'un élément Jellyfin : flux direct (fichier d'origine) ou transcodé par le
-//! serveur à la qualité choisie, pistes audio et sous-titres (noms et langues de Jellyfin),
-//! reprise, et suivi de lecture envoyé au serveur (début, progression, arrêt).
+//! Playback of a Jellyfin item: direct stream (original file) or transcoded by the
+//! server at the chosen quality, audio and subtitle tracks (Jellyfin's names and languages),
+//! resume, and playback reporting sent to the server (start, progress, stop).
 //!
-//! Changement de qualité (ou de piste audio d'un flux transcodé) : le flux HLS standard
-//! de Jellyfin est rouvert **tout de suite, à la position actuelle**. C'est la seule
-//! méthode mesurée comme exacte à l'image près : une liste de segments raccourcie s'ouvre
-//! plus vite mais se décale de plusieurs secondes (le serveur repart du point clé suivant
-//! sans corriger ses horodatages). Le délai restant (≈ 2 à 5 s) est le temps du serveur
-//! pour démarrer le transcodage ; la dernière image reste affichée pendant ce temps.
+//! Quality change (or audio track change on a transcoded stream): Jellyfin's standard HLS
+//! stream is reopened **right away, at the current position**. It is the only method
+//! measured as frame-exact: a shortened segment list opens faster but drifts by several
+//! seconds (the server restarts from the next keyframe without correcting its
+//! timestamps). The remaining delay (≈ 2 to 5 s) is the time the server needs to start
+//! transcoding; the last frame stays on screen meanwhile.
 
 use std::collections::HashMap;
 
@@ -16,12 +16,12 @@ use super::*;
 use crate::jellyfin::{Client, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC};
 use crate::mpv::Track;
 
-/// Intervalle d'envoi de la progression au serveur.
+/// Interval at which progress is sent to the server.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
-/// Segments HLS de 2 s (3 s par défaut) : le serveur livre le premier plus vite.
+/// 2 s HLS segments (3 s by default): the server delivers the first one sooner.
 const SEGMENT_LENGTH: &str = "&SegmentLength=2";
 
-/// Sous-titre voulu : laisser mpv choisir (langues préférées), désactivé, ou une piste.
+/// Wanted subtitle: let mpv choose (preferred languages), off, or a track.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum SubChoice {
     Auto,
@@ -29,26 +29,26 @@ pub(super) enum SubChoice {
     Track(i32),
 }
 
-/// Ce qu'il faut donner à mpv pour lire l'élément.
+/// What mpv must be given to play the item.
 struct Stream {
     url: String,
-    /// Sous-titres externes : index Jellyfin → URL.
+    /// External subtitles: Jellyfin index → URL.
     subtitles: Vec<(i32, String)>,
     play_session_id: String,
     transcoded: Option<Quality>,
-    /// Piste audio transcodée (une seule piste dans le flux), index Jellyfin.
+    /// Transcoded audio track (a single track in the stream), Jellyfin index.
     audio: Option<i32>,
-    /// Intro, générique, résumé (renseignés à la première ouverture seulement).
+    /// Intro, credits, recap (filled in on the first open only).
     segments: Vec<MediaSegment>,
-    /// Épisode suivant (bouton « Épisode suivant »).
+    /// Next episode ("Épisode suivant" button).
     next_episode: Option<Item>,
-    /// L'élément est dans une bibliothèque d'animés (option « shaders pour les animés »).
+    /// The item is in an anime library ("shaders pour les animés" option).
     anime: bool,
 }
 
-/// Réglages à appliquer une fois le fichier ouvert par mpv.
+/// Settings to apply once mpv has opened the file.
 struct PostLoad {
-    /// `file_gen` du lecteur au moment du `loadfile` : appliqué quand il augmente.
+    /// The player's `file_gen` at the time of the `loadfile`: applied once it increases.
     loaded_gen: u64,
     done: bool,
     audio: Option<i32>,
@@ -57,44 +57,44 @@ struct PostLoad {
 
 pub(super) struct JellyfinPlayback {
     pub(super) client: Client,
-    /// Fiche complète de l'élément lu.
+    /// Full record of the item being played.
     pub(super) item: Item,
-    /// Fichier d'origine (résolution, débit, pistes).
+    /// Original file (resolution, bitrate, tracks).
     pub(super) source: MediaSource,
-    /// Qualité transcodée par le serveur, `None` en lecture directe.
+    /// Quality transcoded by the server, `None` for direct play.
     pub(super) transcoded: Option<Quality>,
-    /// Piste audio du flux transcodé (index Jellyfin).
+    /// Audio track of the transcoded stream (Jellyfin index).
     transcoded_audio: Option<i32>,
-    /// Sous-titres livrés séparément : index Jellyfin → URL.
+    /// Subtitles delivered separately: Jellyfin index → URL.
     sub_urls: HashMap<i32, String>,
-    /// Ceux déjà demandés à mpv (pour ne pas les ajouter deux fois).
+    /// Those already requested from mpv (so they are not added twice).
     requested_subs: std::cell::RefCell<std::collections::HashSet<i32>>,
     post_load: PostLoad,
-    /// Rechargement en cours : la dernière image reste affichée jusqu'à la nouvelle.
+    /// Reload in progress: the last frame stays on screen until the new one.
     frozen: bool,
-    /// Numéro du dernier rechargement demandé (une réponse plus ancienne est ignorée).
+    /// Number of the last requested reload (an older response is ignored).
     reload_seq: u64,
     pub(super) report: PlaybackReport,
     last_report: Instant,
-    /// Dernière position connue (la position de mpv retombe à 0 à l'arrêt).
+    /// Last known position (mpv's position falls back to 0 on stop).
     pub(super) last_pos: f64,
-    /// Début (ticks) du segment dont le bouton « Passer » est affiché.
+    /// Start (ticks) of the segment whose "Passer" button is shown.
     shown_segment: Option<i64>,
-    /// Aperçus de la barre de progression (si le serveur en a générés).
+    /// Seek bar previews (if the server generated any).
     pub(super) trickplay: Option<Trickplay>,
-    /// Intro, générique, résumé repérés par le serveur.
+    /// Intro, credits, recap detected by the server.
     pub(super) segments: Vec<MediaSegment>,
-    /// Épisode suivant de la série, s'il y en a un.
+    /// Next episode of the series, if there is one.
     pub(super) next_episode: Option<Item>,
     _trickplay_task: Option<gpui::Task<()>>,
 }
 
-/// Valeur d'option mpv protégée (`%longueur%texte`) : virgules et `=` autorisés.
+/// Escaped mpv option value (`%length%text`): commas and `=` allowed.
 fn quoted(v: &str) -> String {
     format!("%{}%{v}", v.len())
 }
 
-/// Titre affiché (barre de titre, MPRIS) : « Série — S01E03 · Épisode » ou le film.
+/// Displayed title (title bar, MPRIS): "Series — S01E03 · Episode" or the film.
 fn display_title(item: &Item) -> String {
     match (item.kind.as_str(), &item.series_name) {
         ("Episode", Some(s)) => format!("{s} — {} · {}", item.episode_code().unwrap_or_default(), item.name),
@@ -105,7 +105,7 @@ fn display_title(item: &Item) -> String {
     }
 }
 
-/// Format de fichier d'un sous-titre externe, d'après son codec.
+/// File format of an external subtitle, from its codec.
 fn subtitle_format(codec: Option<&str>) -> &'static str {
     match codec.unwrap_or("") {
         "ass" | "ssa" => "ass",
@@ -114,14 +114,14 @@ fn subtitle_format(codec: Option<&str>) -> &'static str {
     }
 }
 
-/// Transcoder n'a de sens que si la qualité demandée est en dessous de l'original.
+/// Transcoding only makes sense if the requested quality is below the original.
 pub(super) fn needs_transcode(q: Quality, source: &MediaSource) -> bool {
     let w = source.video().and_then(|v| v.width).unwrap_or(u32::MAX);
     let bitrate = source.bitrate.unwrap_or(u64::MAX);
     q.width < w || q.bitrate < bitrate
 }
 
-/// Pistes d'un type, dans l'ordre du fichier (celui de mpv pour les pistes intégrées).
+/// Tracks of one kind, in file order (mpv's order for embedded tracks).
 fn streams<'a>(source: &'a MediaSource, kind: &str) -> Vec<&'a MediaStream> {
     let mut v: Vec<_> = source.media_streams.iter().filter(|s| s.kind == kind).collect();
     v.sort_by_key(|s| (s.is_external, s.index));
@@ -132,13 +132,13 @@ fn stream_label(s: &MediaStream) -> String {
     s.display_title.clone().or_else(|| s.language.clone()).unwrap_or_else(|| format!("Piste {}", s.index))
 }
 
-/// Sous-titre en image (PGS, VobSub…) : pas livrable en fichier séparé quand on transcode.
+/// Image subtitle (PGS, VobSub…): cannot be delivered as a separate file when transcoding.
 fn is_image_subtitle(s: &MediaStream) -> bool {
     let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
     matches!(codec.as_str(), "pgssub" | "pgs" | "dvdsub" | "dvbsub" | "vobsub" | "hdmv_pgs_subtitle")
 }
 
-/// Prépare le flux (bloquant : à appeler en fond).
+/// Prepares the stream (blocking: call it in the background).
 fn prepare(
     client: &Client,
     item: &Item,
@@ -196,7 +196,7 @@ fn prepare(
     })
 }
 
-/// Lance le fichier dans `m` (sans le sélectionner tant que `post_load` n'est pas appliqué).
+/// Starts the file in `m` (without selecting it until `post_load` has been applied).
 fn load_into(m: &Mpv, item: &Item, stream: &Stream, start: f64, paused: bool) -> Result<(), String> {
     let mut opts = vec![
         format!("force-media-title={}", quoted(&display_title(item))),
@@ -205,27 +205,27 @@ fn load_into(m: &Mpv, item: &Item, stream: &Stream, start: f64, paused: bool) ->
     if start > 1. {
         opts.push(format!("start={start:.2}"));
     }
-    m.command(&["loadfile", &stream.url, "replace", "-1", &opts.join(",")])
+    m.load_with(&stream.url, &opts.join(","))
 }
 
-/// Correspondance entre les pistes Jellyfin et celles d'un lecteur mpv, pour un flux
-/// donné (direct : toutes les pistes du fichier ; transcodé : une piste audio, et les
-/// sous-titres ajoutés séparément).
+/// Mapping between Jellyfin tracks and those of an mpv player, for a given stream
+/// (direct: all the tracks of the file; transcoded: one audio track, and the
+/// subtitles added separately).
 struct TrackMap<'a> {
     source: &'a MediaSource,
     transcoded: Option<Quality>,
     transcoded_audio: Option<i32>,
     sub_urls: &'a HashMap<i32, String>,
-    /// Sous-titres séparés déjà demandés à mpv (chargement en cours ou fini).
+    /// Separate subtitles already requested from mpv (loading in progress or finished).
     requested: &'a std::cell::RefCell<std::collections::HashSet<i32>>,
 }
 
 impl TrackMap<'_> {
-    /// Index Jellyfin → identifiant mpv de la piste, et inversement.
+    /// Jellyfin index → mpv track id, and the reverse.
     fn mpv_audio_id(&self, jf: i32, tracks: &[Track]) -> Option<i64> {
         let mpv_audio: Vec<&Track> = tracks.iter().filter(|t| t.kind == TrackKind::Audio).collect();
         if self.transcoded.is_some() {
-            // une seule piste : celle demandée au serveur
+            // a single track: the one requested from the server
             return (self.transcoded_audio == Some(jf)).then(|| mpv_audio.first().map(|t| t.id)).flatten();
         }
         let pos = streams(self.source, "Audio").iter().position(|s| s.index == jf)?;
@@ -237,14 +237,14 @@ impl TrackMap<'_> {
             return tracks.iter().find(|t| t.kind == TrackKind::Sub && t.external.as_ref() == Some(url)).map(|t| t.id);
         }
         if self.transcoded.is_some() {
-            return None; // pistes intégrées absentes du flux transcodé
+            return None; // embedded tracks are absent from the transcoded stream
         }
         let pos =
             streams(self.source, "Subtitle").into_iter().filter(|s| !s.is_external).position(|s| s.index == jf)?;
         tracks.iter().filter(|t| t.kind == TrackKind::Sub && t.external.is_none()).nth(pos).map(|t| t.id)
     }
 
-    /// Piste audio en cours (index Jellyfin).
+    /// Current audio track (Jellyfin index).
     fn current_audio(&self, tracks: &[Track]) -> Option<i32> {
         if self.transcoded.is_some() {
             return self.transcoded_audio;
@@ -253,7 +253,7 @@ impl TrackMap<'_> {
         streams(self.source, "Audio").iter().map(|s| s.index).find(|&jf| self.mpv_audio_id(jf, tracks) == Some(sel.id))
     }
 
-    /// Sous-titre en cours (index Jellyfin), `None` si désactivé.
+    /// Current subtitle (Jellyfin index), `None` if off.
     fn current_sub(&self, tracks: &[Track]) -> Option<i32> {
         let sel = tracks.iter().find(|t| t.kind == TrackKind::Sub && t.selected)?;
         streams(self.source, "Subtitle").iter().map(|s| s.index).find(|&jf| self.mpv_sub_id(jf, tracks) == Some(sel.id))
@@ -278,14 +278,14 @@ impl JellyfinPlayback {
     }
 }
 
-/// Ajoute à mpv un sous-titre livré séparément (`sub_urls`) et le sélectionne à son
-/// arrivée. Asynchrone : le serveur peut mettre longtemps à le fournir (extraction
-/// depuis le fichier vidéo, 25 s mesurées la première fois), l'interface n'attend pas.
-/// Renvoie `false` si ce sous-titre n'est pas disponible en fichier séparé.
+/// Adds a separately delivered subtitle (`sub_urls`) to mpv and selects it when it
+/// arrives. Asynchronous: the server can take a long time to provide it (extraction
+/// from the video file, 25 s measured the first time), the interface does not wait.
+/// Returns `false` if this subtitle is not available as a separate file.
 fn add_subtitle(m: &Mpv, map: &TrackMap, index: i32) -> bool {
     let Some(url) = map.sub_urls.get(&index) else { return false };
     if !map.requested.borrow_mut().insert(index) {
-        return true; // déjà en cours de chargement
+        return true; // already loading
     }
     let s = map.source.media_streams.iter().find(|s| s.kind == "Subtitle" && s.index == index);
     let title = s.map(stream_label).unwrap_or_default();
@@ -293,21 +293,26 @@ fn add_subtitle(m: &Mpv, map: &TrackMap, index: i32) -> bool {
     m.command_async(&["sub-add", url, "select", &title, &lang]).is_ok()
 }
 
-/// Pistes affichées dans les menus (d'après Jellyfin).
+/// Tracks shown in the menus (from Jellyfin).
 pub(super) struct JfTrack {
     pub(super) index: i32,
     pub(super) label: String,
     pub(super) selected: bool,
-    /// Indisponible dans le mode actuel (sous-titre en image pendant un transcodage).
+    /// Unavailable in the current mode (image subtitle during a transcode).
     pub(super) note: Option<&'static str>,
 }
 
 impl Player {
-    /// Lit `item` à partir de `start` secondes, à la qualité préférée. La fiche complète
-    /// est relue d'abord (fichier, pistes), puis le flux est préparé (transcodage éventuel).
+    /// Plays `item` from `start` seconds, at the preferred quality. The full record is
+    /// re-read first (file, tracks), then the stream is prepared (transcoding if needed).
     pub(super) fn play_jellyfin(&mut self, item: Item, start: f64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
         self.osd(format!("Chargement de « {} »…", item.name), cx);
+        // mpv's render context is created while the server prepares the stream
+        self.idle_ticks = 0;
+        if let Some(m) = &self.mpv {
+            m.prepare_render();
+        }
         let quality = self.jellyfin_quality;
         let retry_item = item.clone();
         let c = client.clone();
@@ -317,7 +322,7 @@ impl Player {
                 .spawn(async move {
                     let full = c.item(&item.id)?;
                     let mut stream = prepare(&c, &full, quality, start, None)?;
-                    // facultatif : sans plugin de détection, pas de segments
+                    // optional: without a detection plugin, no segments
                     stream.segments = c.media_segments(&full.id).unwrap_or_default();
                     stream.next_episode = c.next_episode(&full).ok().flatten();
                     if crate::prefs::get().anime_only_shaders {
@@ -354,14 +359,16 @@ impl Player {
         let shaders = !crate::prefs::get().anime_only_shaders || stream.anime;
         self.apply_playback_prefs(&m, shaders, window);
         let loaded_gen = m.state().file_gen;
+        self.ended_naturally = false;
         if let Err(e) = load_into(&m, &item, &stream, start, false) {
             self.error = Some(format!("mpv : {e}").into());
+            self.retry = Some(Retry::Jellyfin(Box::new(item), start));
             cx.notify();
             return;
         }
         self.error = None;
         self.retry = None;
-        self.st.idle = false;
+        self.mark_loading();
         let report = self.new_report(&item, &source, &stream, start);
         self.send_start(&client, &report, cx);
         let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
@@ -390,8 +397,8 @@ impl Player {
         cx.notify();
     }
 
-    /// Lance le chargement des aperçus ; la tâche rafraîchit la barre quand une vignette
-    /// est prête et libère celles sorties du cache.
+    /// Starts loading the previews; the task refreshes the bar when a thumbnail is ready
+    /// and frees those evicted from the cache.
     fn start_trickplay(
         &self,
         client: &Client,
@@ -445,16 +452,16 @@ impl Player {
         cx.background_executor()
             .spawn(async move {
                 if let Err(e) = c.report_start(&r) {
-                    eprintln!("Jellyfin : {e}");
+                    eprintln!("Jellyfin: {e}");
                 }
             })
             .detach();
         crate::jellyfin::pending::save(client.session(), report);
     }
 
-    // ------------------------------------------------------------ pistes
+    // ------------------------------------------------------------ tracks
 
-    /// Pistes audio ou sous-titres de l'élément lu, avec la sélection courante.
+    /// Audio or subtitle tracks of the item being played, with the current selection.
     pub(super) fn jellyfin_tracks(&self, kind: TrackKind) -> Vec<JfTrack> {
         let Some(j) = &self.jellyfin else { return Vec::new() };
         let (name, current) = match kind {
@@ -473,13 +480,13 @@ impl Player {
             .collect()
     }
 
-    /// Libellé de la piste en cours (menu principal).
+    /// Label of the current track (main menu).
     pub(super) fn jellyfin_track_label(&self, kind: TrackKind) -> Option<String> {
         self.jellyfin_tracks(kind).into_iter().find(|t| t.selected).map(|t| t.label)
     }
 
-    /// Choix d'une piste dans le menu. Une autre piste audio d'un flux transcodé demande
-    /// au serveur un nouveau flux : changement sans coupure, comme pour la qualité.
+    /// Track chosen in the menu. Another audio track on a transcoded stream asks the
+    /// server for a new stream: a seamless change, as for quality.
     pub(super) fn select_jellyfin_track(
         &mut self,
         kind: TrackKind,
@@ -515,8 +522,8 @@ impl Player {
         cx.notify();
     }
 
-    /// Ajoute les sous-titres (avec leur nom et leur langue) et rétablit les pistes voulues,
-    /// une fois le fichier ouvert par `m`.
+    /// Adds the subtitles (with their name and language) and restores the wanted tracks,
+    /// once `m` has opened the file.
     fn apply_post_load(m: &Mpv, map: &TrackMap, post: &mut PostLoad) -> bool {
         if post.done || m.state().file_gen <= post.loaded_gen {
             return post.done;
@@ -533,7 +540,7 @@ impl Player {
             SubChoice::Off => m.set_string("sid", "no"),
             SubChoice::Track(i) => match map.mpv_sub_id(i, &tracks) {
                 Some(id) => m.set_string("sid", &id.to_string()),
-                // sous-titre séparé : chargé en fond, sélectionné à son arrivée
+                // separate subtitle: loaded in the background, selected when it arrives
                 None if add_subtitle(m, map, i) => {}
                 None => m.set_string("sid", "no"),
             },
@@ -541,9 +548,9 @@ impl Player {
         true
     }
 
-    // ------------------------------------------------------------ qualité
+    // ------------------------------------------------------------ quality
 
-    /// Change la qualité : le flux est rouvert à la position actuelle.
+    /// Changes the quality: the stream is reopened at the current position.
     pub(super) fn set_jellyfin_quality(&mut self, q: Option<Quality>, window: &mut Window, cx: &mut Context<Self>) {
         self.jellyfin_quality = q;
         crate::jellyfin::save_quality(q);
@@ -551,7 +558,7 @@ impl Player {
         let Some(j) = &self.jellyfin else { return };
         let want = q.filter(|q| needs_transcode(*q, &j.source));
         if want == j.transcoded {
-            return; // déjà à cette qualité
+            return; // already at this quality
         }
         let label = match want {
             Some(q) => q.label(),
@@ -561,8 +568,8 @@ impl Player {
         self.reload_jellyfin(want, audio, label, window, cx);
     }
 
-    /// Rouvre l'élément en cours (qualité `q`, piste audio `audio`) à la position actuelle,
-    /// en gardant pause, sous-titres et piste audio. La dernière image reste affichée.
+    /// Reopens the current item (quality `q`, audio track `audio`) at the current position,
+    /// keeping pause, subtitles and audio track. The last frame stays on screen.
     fn reload_jellyfin(
         &mut self,
         q: Option<Quality>,
@@ -592,7 +599,7 @@ impl Player {
             let _ = this.update_in(cx, |this, _, cx| {
                 let (Some(j), Some(m)) = (&mut this.jellyfin, this.mpv.clone()) else { return };
                 if j.reload_seq != seq {
-                    return; // un autre changement a été demandé entre-temps
+                    return; // another change was requested in the meantime
                 }
                 let stream = match r {
                     Ok(s) => s,
@@ -603,7 +610,7 @@ impl Player {
                         return;
                     }
                 };
-                // fin de l'ancienne session côté serveur
+                // end of the old session on the server side
                 let mut old = j.report.clone();
                 old.position_ticks = (pos * TICKS_PER_SEC) as i64;
                 let (oc, was_transcoded) = (j.client.clone(), j.transcoded.is_some());
@@ -639,10 +646,10 @@ impl Player {
         .detach();
     }
 
-    // ------------------------------------------------------------ suivi
+    // ------------------------------------------------------------ reporting
 
-    /// Appelé régulièrement : sous-titres du fichier ouvert, préparation d'un changement,
-    /// progression envoyée au serveur (toutes les 10 s, ou tout de suite à la pause).
+    /// Called regularly: subtitles of the opened file, preparation of a change,
+    /// progress sent to the server (every 10 s, or right away on pause).
     pub(super) fn jellyfin_tick(&mut self, cx: &mut Context<Self>) {
         if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
             && !j.post_load.done
@@ -656,7 +663,7 @@ impl Player {
             }
             j.post_load = post;
         }
-        // nouvelle image arrivée : fin du gel de l'image
+        // new frame arrived: end of the frame freeze
         if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
             && j.frozen
             && j.post_load.done
@@ -666,15 +673,15 @@ impl Player {
             j.frozen = false;
         }
 
-        // entrée / sortie d'un segment : affiche ou retire le bouton « Passer »
-        // (même contrôles masqués, quand l'interface ne se redessine pas)
+        // entering / leaving a segment: shows or removes the "Passer" button
+        // (even with the controls hidden, when the interface does not redraw)
         let segment = self.current_segment().map(|s| s.start_ticks);
         if let Some(j) = &mut self.jellyfin
             && j.shown_segment != segment
         {
             j.shown_segment = segment;
             cx.notify();
-            // préférence « Passer l'intro automatiquement » (intro et résumé)
+            // "Passer l'intro automatiquement" preference (intro and recap)
             if let Some(seg) = self.current_segment().cloned()
                 && matches!(seg.kind.as_str(), "Intro" | "Recap")
                 && crate::prefs::get().auto_skip_intro
@@ -702,15 +709,15 @@ impl Player {
         j.report.is_paused = paused;
         j.report.is_muted = muted;
         j.report.volume_level = volume as i32;
-        // gardé sur disque : envoyé au prochain lancement si l'appli est tuée
+        // kept on disk: sent at the next launch if the app is killed
         crate::jellyfin::pending::save(j.client.session(), &j.report);
         let (c, r) = (j.client.clone(), j.report.clone());
         cx.background_executor().spawn(async move { c.report_progress(&r) }).detach();
     }
 
-    // ------------------------------------------------------------ intro / générique
+    // ------------------------------------------------------------ intro / credits
 
-    /// Segment en cours qu'on peut passer (intro, résumé, générique).
+    /// Current skippable segment (intro, recap, credits).
     pub(super) fn current_segment(&self) -> Option<&MediaSegment> {
         let j = self.jellyfin.as_ref()?;
         let pos = self.st.pos;
@@ -722,7 +729,7 @@ impl Player {
             .find(|s| matches!(s.kind.as_str(), "Intro" | "Outro" | "Recap") && pos >= s.start() && pos < s.end() - 1.)
     }
 
-    /// Le générique va jusqu'à la fin du fichier : le passer termine la lecture.
+    /// The credits run to the end of the file: skipping them ends playback.
     pub(super) fn segment_ends_file(&self, s: &MediaSegment) -> bool {
         s.kind == "Outro" && self.st.duration > 0. && s.end() >= self.st.duration - 3.
     }
@@ -739,12 +746,12 @@ impl Player {
         }
     }
 
-    /// Saute à la fin du segment en cours (bouton « Passer… » ou touche S).
+    /// Jumps to the end of the current segment ("Passer…" button or S key).
     pub(super) fn skip_segment(&mut self, _: &SkipSegment, window: &mut Window, cx: &mut Context<Self>) {
         let Some(seg) = self.current_segment().cloned() else { return };
         if self.segment_ends_file(&seg) {
-            // fin de l'élément : le serveur le marque « vu », puis l'épisode suivant
-            // démarre s'il y en a un, sinon on revient au catalogue
+            // end of the item: the server marks it "watched", then the next episode
+            // starts if there is one, otherwise we go back to the catalogue
             let duration = self.st.duration;
             if let Some(j) = &mut self.jellyfin {
                 j.last_pos = duration;
@@ -768,8 +775,8 @@ impl Player {
         self.osd(done, cx);
     }
 
-    /// Fin de lecture : position finale envoyée au serveur (il marque « vu » au-delà
-    /// de 90 %), transcodage arrêté, puis l'accueil du catalogue est rafraîchi.
+    /// End of playback: final position sent to the server (it marks "watched" beyond
+    /// 90 %), transcoding stopped, then the catalogue home is refreshed.
     pub(super) fn stop_jellyfin(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             m.set_freeze(false);
@@ -799,7 +806,7 @@ impl Player {
         .detach();
     }
 
-    /// À la fermeture de l'appli : envoi bloquant (le processus va s'arrêter).
+    /// On app shutdown: blocking send (the process is about to stop).
     pub(super) fn stop_jellyfin_blocking(&mut self) {
         if let Some(mut j) = self.jellyfin.take() {
             j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
@@ -812,7 +819,7 @@ impl Player {
         }
     }
 
-    /// Libellé de la qualité en cours (menu des réglages).
+    /// Label of the current quality (settings menu).
     pub(super) fn quality_label(&self) -> String {
         match &self.jellyfin {
             Some(j) => match j.transcoded {

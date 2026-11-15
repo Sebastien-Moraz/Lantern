@@ -1,9 +1,9 @@
-//! Icônes de l'interface (jeu « Lantern » : tracés de 1,8 px sur une grille de 24, extrémités
-//! arrondies), embarquées dans le binaire.
+//! Interface icons (the "Lantern" set: 1.8 px strokes on a 24 grid, rounded
+//! caps), embedded in the binary.
 //!
-//! GPUI rastérise les SVG en masque alpha et les colorie avec `text_color` : la couleur
-//! dans le SVG n'a pas d'importance. Il n'affiche pas le texte des SVG : le « 10 » des
-//! boutons ±10 s est dessiné en tracés.
+//! GPUI rasterizes SVGs into an alpha mask and tints them with `text_color`: the color
+//! in the SVG does not matter. It does not render SVG text: the "10" of the
+//! ±10 s buttons is drawn as paths.
 
 use std::borrow::Cow;
 
@@ -192,7 +192,7 @@ impl AssetSource for Assets {
     }
 }
 
-/// `cargo test dump_icons -- --ignored` écrit les SVG dans target/icons pour les vérifier.
+/// `cargo test dump_icons -- --ignored` writes the SVGs to target/icons so they can be checked.
 #[cfg(test)]
 mod tests {
     #[test]

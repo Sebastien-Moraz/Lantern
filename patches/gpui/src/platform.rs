@@ -488,6 +488,12 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
+    /// PATCH gpui-demo: requests a call to `on_request_frame` at the next display
+    /// refresh. Platforms that call it on every refresh have nothing to
+    /// do; Wayland now only does so on request (see `WaylandWindowStatePtr::frame`).
+    fn frame_requester(&self) -> Option<Rc<dyn Fn()>> {
+        None
+    }
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);

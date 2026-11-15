@@ -1,39 +1,39 @@
 [package]
-name = "gpui-demo"
+name = "lantern"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 env_logger = { version = "0.11", default-features = false }
 futures = { version = "0.3", default-features = false }
-# Wayland uniquement : on retire le backend X11 (libX11/xcb ne sont plus chargées)
+# Wayland only: the X11 backend is removed (libX11/xcb are no longer loaded)
 gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 raw-window-handle = "0.6"
-# chargement à la demande de NVML (utilisation du GPU)
+# on-demand loading of NVML (GPU usage)
 libloading = "0.8"
-# signaux (fermeture brutale pendant une lecture Jellyfin)
+# signals (abrupt termination during Jellyfin playback)
 libc = "0.2"
-# Jellyfin : API HTTP/JSON
+# Jellyfin: HTTP/JSON API
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
-# D-Bus : MPRIS (touches multimédia) et anti-veille (déjà utilisé par GPUI)
+# D-Bus: MPRIS (media keys) and sleep inhibition (already used by GPUI)
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
-# sous-surface Wayland pour la vidéo (mêmes versions que GPUI)
+# Wayland subsurface for the video (same versions as GPUI)
 wayland-client = "0.31.2"
 wayland-backend = { version = "0.3.3", features = ["client_system"] }
 wayland-protocols = { version = "0.31.2", features = ["client"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
 smallvec = "1"
 
-# xattr 0.2.3 (dépendance transitive de gpui) ne compile plus avec libc récent
+# xattr 0.2.3 (transitive dependency of gpui) no longer compiles with recent libc
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
 blade-graphics = { path = "patches/blade-graphics" }
 gpui = { path = "patches/gpui" }
 
-# Binaire plus petit => moins de pages de code en mémoire
+# Smaller binary => fewer code pages in memory
 [profile.release]
 opt-level = 3
 lto = "fat"

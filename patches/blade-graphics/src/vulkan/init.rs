@@ -215,7 +215,11 @@ unsafe fn inspect_adapter(
         true
     };
 
-    let ray_tracing = if !supported_extensions.contains(&vk::KHR_ACCELERATION_STRUCTURE_NAME)
+    // PATCH gpui-demo: never any ray tracing (GPUI does not use it). Otherwise the NVIDIA
+    // driver loads libnvidia-rtcore (≈ 20 MB) and starts one more thread for nothing.
+    let ray_tracing = if true {
+        None
+    } else if !supported_extensions.contains(&vk::KHR_ACCELERATION_STRUCTURE_NAME)
         || !supported_extensions.contains(&vk::KHR_RAY_QUERY_NAME)
     {
         log::info!("No ray tracing extensions are supported");

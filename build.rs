@@ -1,5 +1,5 @@
-//! Trouve libmpv : via pkg-config (paquet `mpv-devel`), ou via la variable
-//! d'environnement MPV_LIB_DIR (dossier contenant libmpv.so).
+//! Locates libmpv: through pkg-config (`mpv-devel` package), or through the
+//! MPV_LIB_DIR environment variable (directory containing libmpv.so).
 fn main() {
     embed_shaders();
     println!("cargo:rerun-if-env-changed=MPV_LIB_DIR");
@@ -16,13 +16,13 @@ fn main() {
             }
         }
         _ => println!(
-            "cargo:warning=libmpv introuvable via pkg-config : installe `mpv-devel` (Fedora) / `libmpv-dev` (Debian)"
+            "cargo:warning=libmpv not found via pkg-config: install `mpv-devel` (Fedora) / `libmpv-dev` (Debian)"
         ),
     }
 }
 
-/// Génère `$OUT_DIR/embedded_shaders.rs` : la liste des fichiers `shaders/*.glsl`
-/// inclus dans le binaire avec `include_bytes!`.
+/// Generates `$OUT_DIR/embedded_shaders.rs`: the list of `shaders/*.glsl` files
+/// embedded in the binary with `include_bytes!`.
 fn embed_shaders() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
     println!("cargo:rerun-if-changed={}", dir.display());

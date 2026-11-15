@@ -1,16 +1,16 @@
-//! Surimpressions de la lecture (design « Lantern ») : chargement, retour visuel des
-//! actions, messages brefs, statistiques, bandeau d'alerte, « Passer l'intro »,
-//! dialogue d'erreur.
+//! Playback overlays ("Lantern" design): loading, visual feedback for
+//! actions, brief messages, statistics, warning banner, "Skip intro",
+//! error dialog.
 
 use super::*;
 
 impl Player {
     pub(super) fn center_overlays(&self) -> impl IntoElement {
-        // pas encore d'image : en mode direct, l'image n'est pas dans GPUI (`frame`), on demande à mpv
+        // no picture yet: in direct mode the picture is not in GPUI (`frame`), so we ask mpv
         let direct = self.mpv.as_ref().is_some_and(|m| m.is_direct());
         let no_picture = if direct { !self.st.video_ready } else { self.frame.is_none() };
         let loading = !self.st.idle && (self.st.buffering || no_picture) && self.error.is_none();
-        // retour visuel : rond de 88 px qui apparaît, reste, puis grossit en s'effaçant
+        // visual feedback: an 88 px circle that appears, stays, then grows while fading out
         let flash = self.flash.map(|(seq, kind, _)| {
             let i = match kind {
                 Flash::Play => Icon::Play,
@@ -119,7 +119,7 @@ impl Player {
             })))
     }
 
-    /// Message bref (« Volume 80 % », « Shaders : … ») en haut à droite.
+    /// Brief message ("Volume 80 %", "Shaders : …") at the top right.
     pub(super) fn osd_view(&self) -> Option<impl IntoElement> {
         let (text, _) = self.osd.clone()?;
         Some(
@@ -138,7 +138,7 @@ impl Player {
         )
     }
 
-    /// Bandeau sous la barre de titre quand le GPU est indisponible (rendu logiciel).
+    /// Banner under the title bar when the GPU is unavailable (software rendering).
     pub(super) fn degraded_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let msg = crate::system::degraded()?;
         if self.banner_closed {
@@ -170,8 +170,8 @@ impl Player {
         )
     }
 
-    /// « Passer l'intro / le générique / le résumé », en bas à droite, visible pendant
-    /// tout le segment (au-dessus des contrôles quand ils sont affichés).
+    /// "Skip intro / credits / recap", at the bottom right, visible during
+    /// the whole segment (above the controls when they are shown).
     pub(super) fn skip_button(&self, controls_shown: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let seg = self.current_segment()?;
         let label = self.segment_label(seg);
@@ -200,7 +200,7 @@ impl Player {
         )
     }
 
-    /// Lecture impossible : explication, détail technique, et que faire.
+    /// Playback failed: explanation, technical detail, and what to do.
     pub(super) fn error_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let detail = self.error.clone()?;
         let transcoded = self.jellyfin_quality.is_some() && matches!(self.retry, Some(Retry::Jellyfin(..)));
@@ -271,7 +271,7 @@ impl Player {
                                             .w_full()
                                             .h(px(44.))
                                             .on_click(cx.listener(|this, _, w, cx| {
-                                                // pour cette lecture seulement : la préférence n'est pas changée
+                                                // for this playback only: the preference is not changed
                                                 this.jellyfin_quality = None;
                                                 this.retry_playback(w, cx);
                                             })),
@@ -289,7 +289,7 @@ impl Player {
         )
     }
 
-    /// Relance ce qui a échoué (dialogue d'erreur).
+    /// Restarts what failed (error dialog).
     pub(super) fn retry_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         match self.retry.take() {

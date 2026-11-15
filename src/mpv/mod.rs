@@ -1,23 +1,24 @@
-//! Intégration de libmpv.
+//! libmpv integration.
 //!
-//! GPUI dessine avec Vulkan (via blade), alors que l'API de rendu GPU de mpv
-//! est en OpenGL. Trois façons d'afficher la vidéo, de la meilleure à la pire :
-//! 1. **directe** : mpv dessine en OpenGL dans une sous-surface Wayland placée sous
-//!    la fenêtre GPUI (voir `subsurface`) — aucune copie, GPUI n'est pas redessiné ;
-//! 2. **OpenGL + relecture** : mpv dessine dans un FBO hors écran, relu en RAM puis
-//!    donné à GPUI comme image ;
-//! 3. **logiciel** : mpv dessine sur le CPU dans un buffer, donné à GPUI.
+//! GPUI draws with Vulkan (through blade), whereas mpv's GPU rendering API is
+//! OpenGL. Three ways to display the video, from best to worst:
+//! 1. **direct**: mpv draws with OpenGL into a Wayland subsurface placed below
+//!    the GPUI window (see `subsurface`) — no copy, GPUI is not redrawn;
+//! 2. **OpenGL + readback**: mpv draws into an offscreen FBO, read back into RAM and then
+//!    handed to GPUI as an image;
+//! 3. **software**: mpv draws on the CPU into a buffer, handed to GPUI.
 //!
-//! `PLAYER_RENDER=readback` ou `PLAYER_RENDER=sw` force le mode 2 ou 3.
+//! `PLAYER_RENDER=readback` or `PLAYER_RENDER=sw` forces mode 2 or 3.
 //!
-//! Threads :
-//! - mpv a ses propres threads (décodage, audio…) ;
-//! - `mpv-render` (`render`) dessine chaque image (modes 2 et 3 : la dépose dans
-//!   `latest_frame`, que l'interface récupère avec `take_frame()`) ;
-//! - `mpv-events` (`events`) tient l'état du lecteur à jour (`state()`).
+//! Threads:
+//! - mpv has its own threads (decoding, audio…);
+//! - `mpv-render` (`render`) draws each frame (modes 2 and 3: stores it in
+//!   `latest_frame`, which the UI picks up with `take_frame()`). Its render context
+//!   only exists during playback (`acquire_render` / `release_render`);
+//! - `mpv-events` (`events`) keeps the player state up to date (`state()`).
 //!
-//! Modules : `ffi` (déclarations C), `gl` (contextes EGL/OpenGL), `subsurface`
-//! (sous-surface Wayland).
+//! Modules: `ffi` (C declarations), `gl` (EGL/OpenGL contexts), `subsurface`
+//! (Wayland subsurface).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,32 +39,32 @@ use render::render_loop;
 use subsurface::VideoSurface;
 pub use subsurface::{Placement, WaylandWindow};
 
-/// Décodeurs matériels autorisés, par ordre de préférence (NVIDIA puis AMD/Intel).
-/// vulkan / vulkan-copy sont volontairement exclus (image corrompue sur NVIDIA).
+/// Allowed hardware decoders, in order of preference (NVIDIA, then AMD/Intel).
+/// vulkan / vulkan-copy are deliberately excluded (corrupted picture on NVIDIA).
 const HWDEC_COPY: &str = "nvdec-copy,vaapi-copy";
-/// Avec le rendu OpenGL : décodage sans copie, l'image reste sur le GPU.
+/// With OpenGL rendering: zero-copy decoding, the frame stays on the GPU.
 const HWDEC_GL: &str = "nvdec,vaapi,nvdec-copy,vaapi-copy";
 
-/// Cache en avance, en secondes.
+/// Read-ahead cache, in seconds.
 const CACHE_AHEAD_SECS: u32 = 180;
-/// Cache en arrière (vidéo déjà vue, pour reculer sans relire), en secondes.
+/// Back cache (video already watched, to seek backwards without re-reading), in seconds.
 const CACHE_BACK_SECS: f64 = 30.;
 
-/// Mesures du thread de rendu (pour le panneau de statistiques).
+/// Render thread measurements (for the statistics panel).
 #[derive(Default, Clone, Copy)]
 pub struct RenderStats {
-    /// Nombre total de frames rendues.
+    /// Total number of frames rendered.
     pub frames: u64,
     pub width: u32,
     pub height: u32,
-    /// Durée du dernier appel de rendu mpv, en ms : conversion + mise à l'échelle,
-    /// plus l'attente de l'heure d'affichage de la frame (mpv cadence la vidéo).
+    /// Duration of the last mpv render call, in ms: conversion + scaling,
+    /// plus the wait for the frame's display time (mpv paces the video).
     pub render_ms: f32,
-    /// Durée de la copie vers le buffer BGRA (ou de la présentation en mode direct), en ms.
+    /// Duration of the copy to the BGRA buffer (or of the presentation in direct mode), in ms.
     pub copy_ms: f32,
 }
 
-/// Une frame vidéo prête à afficher : pixels BGRA, alpha à 255.
+/// A video frame ready to display: BGRA pixels, alpha at 255.
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
@@ -74,29 +75,39 @@ pub struct VideoFrame {
 struct RenderState {
     dirty: bool,
     stop: bool,
+    /// The render thread has released everything and exited.
+    stopped: bool,
+    /// The render context is requested (playback) or not (idle: it is destroyed).
+    want_ctx: bool,
+    /// The render thread has a context ready.
+    has_ctx: bool,
+    /// Last creation failure.
+    ctx_error: Option<String>,
 }
 
 struct Shared {
     state: Mutex<RenderState>,
-    /// Taille de la zone d'affichage en pixels physiques (w << 32 | h).
+    /// Size of the display area in physical pixels (w << 32 | h).
     target: AtomicU64,
-    /// Rectangle de la vidéo dans la fenêtre (mode direct).
+    /// Rectangle of the video within the window (direct mode).
     placement: Mutex<Placement>,
-    /// Mode direct actif (sous-surface Wayland) : pas d'image à donner à GPUI.
+    /// Direct mode active (Wayland subsurface): no image to hand to GPUI.
     direct: AtomicBool,
-    /// Garder la dernière image à l'écran tant qu'aucune vidéo n'est chargée
-    /// (rechargement du flux, p.ex. changement de qualité) plutôt qu'un écran noir.
+    /// Keep the last frame on screen while no video is loaded
+    /// (stream reload, e.g. quality change) rather than a black screen.
     freeze: AtomicBool,
     wake: Condvar,
+    /// Signals the creation / destruction of the render context (`acquire_render`).
+    ctx_changed: Condvar,
     latest_frame: Mutex<Option<VideoFrame>>,
     stats: Mutex<RenderStats>,
-    /// Description du moteur de rendu (« GPU OpenGL (…) » ou « CPU (logiciel) »).
+    /// Description of the rendering backend ("GPU OpenGL (…)" or "CPU (logiciel)").
     backend: Mutex<String>,
-    /// État du lecteur (mis à jour par le thread d'événements).
+    /// Player state (updated by the event thread).
     player: Mutex<PlayerState>,
-    /// Arrêt du thread d'événements.
+    /// Stops the event thread.
     events_stop: AtomicBool,
-    /// Prévient l'interface (depuis les threads de rendu / d'événements).
+    /// Notifies the UI (from the render / event threads).
     notify: Box<dyn Fn(Change) + Send + Sync>,
 }
 
@@ -108,12 +119,12 @@ pub struct Mpv {
 }
 
 impl Mpv {
-    /// `notify` est appelé depuis un thread de fond :
-    /// - `Change::Frame` à chaque nouvelle image (en mode direct : seulement quand la
-    ///   sous-surface a bougé, pour que GPUI valide sa position) ;
-    /// - `Change::State` / `Change::Seeked` quand l'état du lecteur change.
+    /// `notify` is called from a background thread:
+    /// - `Change::Frame` on each new frame (in direct mode: only when the
+    ///   subsurface has moved, so that GPUI commits its position);
+    /// - `Change::State` / `Change::Seeked` when the player state changes.
     ///
-    /// `window` : fenêtre Wayland où créer la sous-surface vidéo (mode direct).
+    /// `window`: Wayland window in which to create the video subsurface (direct mode).
     pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<WaylandWindow>) -> Result<Self, String> {
         let raw = unsafe { mpv_create() };
         if raw.is_null() {
@@ -124,58 +135,59 @@ impl Mpv {
             let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
             check(unsafe { mpv_set_option_string(raw, k.as_ptr(), v.as_ptr()) }, k.to_str().unwrap())
         };
-        // Indispensable : la vidéo passe par l'API de rendu, pas par une fenêtre mpv.
+        // Essential: the video goes through the render API, not through an mpv window.
         opt("vo", "libmpv")?;
-        // Options de confort : un échec (option absente selon la version) n'est pas bloquant.
+        // Convenience options: a failure (option missing depending on the version) is not fatal.
         for (k, v) in [
-            // Décodage matériel, frames recopiées en RAM (ajusté ensuite si le rendu GPU
-            // est disponible). Surtout pas « auto-copy » : il choisit vulkan-copy, qui
-            // corrompt l'image (macroblocs) avec le pilote NVIDIA.
+            // Hardware decoding, frames copied back to RAM (adjusted later if GPU rendering
+            // is available). Definitely not "auto-copy": it picks vulkan-copy, which
+            // corrupts the picture (macroblocks) with the NVIDIA driver.
             ("hwdec", HWDEC_COPY),
-            ("sws-fast", "yes"), // mise à l'échelle logicielle plus rapide
-            ("idle", "yes"),     // le lecteur reste vivant sans fichier chargé
-            // fin du fichier : retour au catalogue (la reprise est gérée par Jellyfin)
+            ("sws-fast", "yes"), // faster software scaling
+            ("idle", "yes"),     // the player stays alive with no file loaded
+            // end of file: back to the catalogue (resuming is handled by Jellyfin)
             ("keep-open", "no"),
             ("save-position-on-quit", "no"),
             ("resume-playback", "no"),
             ("slang", "fr,fre,fra,en,eng"),
             ("alang", "fr,fre,fra,en,eng,ja,jpn"),
             ("input-default-bindings", "no"),
-            // Scripts Lua intégrés à mpv, inutiles ici (YouTube, console, statistiques à
-            // l'écran…) : 6 threads et quelques Mo de moins, et pas de yt-dlp lancé quand
-            // un flux échoue.
+            // Lua scripts built into mpv, useless here (YouTube, console, on-screen
+            // statistics…): 6 fewer threads and a few MB less, and no yt-dlp launched when
+            // a stream fails.
             ("ytdl", "no"),
             ("load-scripts", "no"),
             ("load-stats-overlay", "no"),
             ("load-console", "no"),
             ("load-auto-profiles", "no"),
             ("load-select", "no"),
+            ("load-context-menu", "no"),
             ("load-commands", "no"),
             ("load-positioning", "no"),
-            // Cache : jusqu'à 3 minutes d'avance. En arrière, mpv ne sait limiter qu'en
-            // octets : `limit_back_cache` convertit 30 s en octets selon le débit du fichier.
-            // cache toujours actif (par défaut, seulement pour les flux réseau : un fichier
-            // sur un partage réseau monté n'en profiterait pas, ni du cache arrière)
+            // Cache: up to 3 minutes ahead. Backwards, mpv can only limit in
+            // bytes: `limit_back_cache` converts 30 s into bytes based on the file's bitrate.
+            // cache always on (by default, only for network streams: a file
+            // on a mounted network share would not benefit from it, nor from the back cache)
             ("cache", "yes"),
             ("cache-secs", &CACHE_AHEAD_SECS.to_string()),
             ("demuxer-readahead-secs", &CACHE_AHEAD_SECS.to_string()),
             ("demuxer-max-bytes", "1GiB"),
             ("demuxer-max-back-bytes", "16MiB"),
-            // sinon le cache arrière récupère la place libre du cache avant et ignore sa limite
+            // otherwise the back cache takes over the free space of the forward cache and ignores its limit
             ("demuxer-donate-buffer", "no"),
-            // Mise à l'échelle de qualité en rendu GPU (équivalent de profile=gpu-hq)
-            // rendu logiciel (pilote GPU indisponible) : réglages légers
+            // Quality scaling with GPU rendering (equivalent of profile=gpu-hq)
+            // software rendering (GPU driver unavailable): lightweight settings
             ("profile", if crate::system::degraded().is_some() { "fast" } else { "high-quality" }),
-            // tramage adapté à la profondeur de la sortie (8 bits : évite les bandes)
+            // dithering matched to the output depth (8 bits: avoids banding)
             ("dither-depth", "auto"),
             ("terminal", "no"),
             ("osd-level", "0"),
         ] {
             if let Err(e) = opt(k, v) {
-                eprintln!("mpv: option ignorée — {e}");
+                eprintln!("mpv: option ignored — {e}");
             }
         }
-        // PLAYER_MPV_OPTS="clé=valeur,clé=valeur" : options mpv supplémentaires (diagnostic)
+        // PLAYER_MPV_OPTS="key=value,key=value": extra mpv options (diagnostics)
         if let Ok(extra) = std::env::var("PLAYER_MPV_OPTS") {
             for kv in extra.split(',') {
                 if let Some((k, v)) = kv.split_once('=') {
@@ -183,7 +195,7 @@ impl Mpv {
                 }
             }
         }
-        // PLAYER_MPV_LOG=1 : affiche les avertissements/erreurs de mpv dans le terminal
+        // PLAYER_MPV_LOG=1: prints mpv's warnings/errors to the terminal
         if std::env::var_os("PLAYER_MPV_LOG").is_some() {
             let _ = opt("terminal", "yes");
             let _ = opt("msg-level", "all=warn");
@@ -192,8 +204,8 @@ impl Mpv {
             unsafe { mpv_terminate_destroy(raw) };
             return Err(e);
         }
-        // Par précaution, FFmpeg n'écrit rien dans le terminal : ses messages contiennent
-        // les URLs des flux, donc le jeton Jellyfin.
+        // As a precaution, FFmpeg writes nothing to the terminal: its messages contain
+        // the stream URLs, hence the Jellyfin token.
         unsafe { av_log_set_level(AV_LOG_QUIET) };
 
         let shared = Arc::new(Shared {
@@ -203,6 +215,7 @@ impl Mpv {
             direct: AtomicBool::new(false),
             freeze: AtomicBool::new(false),
             wake: Condvar::new(),
+            ctx_changed: Condvar::new(),
             latest_frame: Mutex::new(None),
             stats: Mutex::new(RenderStats::default()),
             backend: Mutex::new(String::new()),
@@ -212,10 +225,9 @@ impl Mpv {
         });
 
         let thread_shared = shared.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let render_thread = std::thread::Builder::new()
             .name("mpv-render".into())
-            .spawn(move || render_loop(handle, window, thread_shared, ready_tx))
+            .spawn(move || render_loop(handle, window, thread_shared))
             .map_err(|e| e.to_string())?;
 
         for (i, (name, format)) in OBSERVED.iter().enumerate() {
@@ -228,9 +240,48 @@ impl Mpv {
             .spawn(move || event_loop(handle, event_shared))
             .map_err(|e| e.to_string())?;
 
-        let mpv = Self { handle, shared, render_thread: Some(render_thread), event_thread: Some(event_thread) };
-        ready_rx.recv().map_err(|_| "thread de rendu mort".to_string())??;
-        Ok(mpv)
+        Ok(Self { handle, shared, render_thread: Some(render_thread), event_thread: Some(event_thread) })
+    }
+
+    /// Requests the render context without waiting (it is created while the stream is being prepared).
+    pub fn prepare_render(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        if !st.want_ctx {
+            st.want_ctx = true;
+            st.ctx_error = None;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Creates the render context if it does not exist and waits until it is ready. Must be called
+    /// before any `loadfile`: without a context, mpv would open the file without video.
+    pub fn acquire_render(&self) -> Result<(), String> {
+        let mut st = self.shared.state.lock().unwrap();
+        if !st.want_ctx {
+            st.want_ctx = true;
+            st.ctx_error = None;
+            self.shared.wake.notify_one();
+        }
+        while !st.has_ctx && st.ctx_error.is_none() && !st.stop {
+            st = self.shared.ctx_changed.wait(st).unwrap();
+        }
+        match st.ctx_error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Destroys the render context (OpenGL, CUDA interop, subsurface): to be called when
+    /// the player has been idle for a while. No effect during playback.
+    pub fn release_render(&self) {
+        if !self.state().idle {
+            return;
+        }
+        let mut st = self.shared.state.lock().unwrap();
+        if st.want_ctx {
+            st.want_ctx = false;
+            self.shared.wake.notify_one();
+        }
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
@@ -240,8 +291,8 @@ impl Mpv {
         check(unsafe { mpv_command(self.handle.0, ptrs.as_mut_ptr()) }, args[0])
     }
 
-    /// Commande exécutée en fond par mpv : la fonction rend la main tout de suite.
-    /// Pour les commandes qui peuvent être longues (`sub-add` d'un fichier distant…).
+    /// Command run in the background by mpv: the function returns immediately.
+    /// For commands that can take a long time (`sub-add` of a remote file…).
     pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
         let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
@@ -250,14 +301,20 @@ impl Mpv {
     }
 
     pub fn load(&self, path_or_url: &str) -> Result<(), String> {
+        self.acquire_render()?;
         self.command(&["loadfile", path_or_url, "replace"])?;
         self.set_flag("pause", false);
         Ok(())
     }
+    /// `loadfile` with per-file options (`key=value,key=value`).
+    pub fn load_with(&self, path_or_url: &str, options: &str) -> Result<(), String> {
+        self.acquire_render()?;
+        self.command(&["loadfile", path_or_url, "replace", "-1", options])
+    }
     pub fn seek_relative(&self, secs: f64) {
         let _ = self.command(&["seek", &secs.to_string(), "relative"]);
     }
-    /// `fast` : saute à l'image clé la plus proche (pour le glisser sur la barre).
+    /// `fast`: jumps to the nearest keyframe (for dragging on the seek bar).
     pub fn seek_percent(&self, pct: f64, fast: bool) {
         let mode = if fast { "absolute-percent+keyframes" } else { "absolute-percent+exact" };
         let _ = self.command(&["seek", &format!("{:.3}", pct.clamp(0., 100.)), mode]);
@@ -273,8 +330,8 @@ impl Mpv {
         (r >= 0).then_some(v)
     }
 
-    /// Liste des pistes audio / sous-titres du fichier en cours (un seul appel à mpv :
-    /// la liste est lue en JSON, au lieu de 7 propriétés par piste).
+    /// List of the audio / subtitle tracks of the current file (a single mpv call:
+    /// the list is read as JSON, instead of 7 properties per track).
     pub fn tracks(&self) -> Vec<Track> {
         #[derive(serde::Deserialize)]
         struct Raw {
@@ -308,8 +365,8 @@ impl Mpv {
             .collect()
     }
 
-    /// Taille (pixels physiques) de la zone où la vidéo est affichée.
-    /// Le rendu est fait à cette taille (bornée), puis redessiné si elle change.
+    /// Size (physical pixels) of the area where the video is displayed.
+    /// Rendering is done at this size (capped), then redrawn if it changes.
     fn set_target_size(&self, w: u32, h: u32) {
         let v = ((w.max(2) as u64) << 32) | h.max(2) as u64;
         if self.shared.target.swap(v, Ordering::Relaxed) != v {
@@ -317,11 +374,11 @@ impl Mpv {
             self.shared.wake.notify_one();
         }
     }
-    /// Ajuste le cache arrière à `CACHE_BACK_SECS` de vidéo, d'après le débit du fichier
-    /// (mpv ne le limite qu'en octets). À appeler régulièrement : le débit est une estimation.
+    /// Adjusts the back cache to `CACHE_BACK_SECS` of video, based on the file's bitrate
+    /// (mpv only limits it in bytes). To be called regularly: the bitrate is an estimate.
     pub fn limit_back_cache(&self) {
-        // débit moyen du fichier si on le connaît, sinon le débit mesuré
-        // (un flux HLS n'a pas de taille utile : celle de sa liste de lecture, quelques Ko)
+        // average bitrate of the file if known, otherwise the measured bitrate
+        // (an HLS stream has no useful size: that of its playlist, a few kB)
         let size = self.get_i64("file-size").unwrap_or(0) as f64;
         let duration = self.get_f64("duration").unwrap_or(0.);
         let bits_per_s = if size > 10_000_000. && duration > 1. {
@@ -332,7 +389,7 @@ impl Mpv {
         if bits_per_s <= 0. {
             return;
         }
-        // +25 % de marge : le débit varie d'une scène à l'autre
+        // +25% margin: the bitrate varies from one scene to the next
         let bytes = (bits_per_s / 8. * CACHE_BACK_SECS * 1.25).clamp(1. * 1048576., 256. * 1048576.) as i64;
         let cur = self.get_i64("demuxer-max-back-bytes").unwrap_or(0);
         if (bytes - cur).abs() > cur / 10 {
@@ -340,7 +397,7 @@ impl Mpv {
         }
     }
 
-    /// Position et taille (pixels logiques) de la zone vidéo dans la fenêtre.
+    /// Position and size (logical pixels) of the video area within the window.
     pub fn set_video_rect(&self, p: Placement) {
         self.set_target_size((p.w * p.scale).round() as u32, (p.h * p.scale).round() as u32);
         let mut cur = self.shared.placement.lock().unwrap();
@@ -351,12 +408,12 @@ impl Mpv {
             self.shared.wake.notify_one();
         }
     }
-    /// La vidéo est affichée par le compositeur (sous-surface), pas par GPUI.
+    /// The video is displayed by the compositor (subsurface), not by GPUI.
     pub fn is_direct(&self) -> bool {
         self.shared.direct.load(Ordering::Relaxed)
     }
-    /// Pendant un rechargement du flux : garder la dernière image affichée (mode direct)
-    /// jusqu'à la première image du nouveau flux.
+    /// During a stream reload: keep the last displayed frame (direct mode)
+    /// until the first frame of the new stream.
     pub fn set_freeze(&self, freeze: bool) {
         self.shared.freeze.store(freeze, Ordering::Relaxed);
     }
@@ -397,15 +454,17 @@ impl Mpv {
         Some(s)
     }
 
-    /// Récupère la dernière frame rendue (s'il y en a une nouvelle).
+    /// Rendering backend of the last playback (empty until something has been played).
     pub fn backend(&self) -> String {
         self.shared.backend.lock().unwrap().clone()
     }
-    /// Les shaders GLSL ne fonctionnent qu'avec le rendu GPU.
+    /// GLSL shaders only work with GPU rendering (assumed available as long as
+    /// the render context has not been created).
     pub fn supports_shaders(&self) -> bool {
-        self.backend().starts_with("GPU") && crate::system::degraded().is_none()
+        let backend = self.shared.backend.lock().unwrap();
+        (backend.is_empty() || backend.starts_with("GPU")) && crate::system::degraded().is_none()
     }
-    /// Remplace la chaîne de shaders GLSL (chemins, `~~/` = dossier de config mpv).
+    /// Replaces the GLSL shader chain (paths, `~~/` = mpv config directory).
     pub fn set_shaders(&self, paths: &[String]) {
         let _ = self.command(&["change-list", "glsl-shaders", "clr", ""]);
         for p in paths {
@@ -413,7 +472,7 @@ impl Mpv {
         }
     }
 
-    /// État courant du lecteur (sans appel à mpv).
+    /// Current player state (without calling mpv).
     pub fn state(&self) -> PlayerState {
         self.shared.player.lock().unwrap().clone()
     }
@@ -422,6 +481,7 @@ impl Mpv {
         *self.shared.stats.lock().unwrap()
     }
 
+    /// Takes the last rendered frame (if there is a new one).
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.shared.latest_frame.lock().unwrap().take()
     }
@@ -439,25 +499,47 @@ pub struct Track {
     pub id: i64,
     pub label: String,
     pub selected: bool,
-    /// Fichier (URL) d'une piste ajoutée séparément (`sub-add`), sinon `None`.
+    /// File (URL) of a track added separately (`sub-add`), otherwise `None`.
     pub external: Option<String>,
+}
+
+impl Mpv {
+    /// Stops rendering before the program exits: the render thread releases the mpv
+    /// and OpenGL contexts, and we wait for it to finish (3 s at most).
+    ///
+    /// Without this, the program exits while this thread is still drawing: the
+    /// graphics driver and the Wayland connection are torn down underneath it, and it crashes
+    /// (`eglSwapBuffers` failing, segmentation fault while freeing the decoder).
+    pub fn shutdown(&self) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.stop = true;
+        self.shared.wake.notify_one();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !st.stopped {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            st = self.shared.ctx_changed.wait_timeout(st, left).unwrap().0;
+        }
+    }
 }
 
 impl Drop for Mpv {
     fn drop(&mut self) {
-        // 1. arrêter le thread d'événements (seul lui appelle mpv_wait_event)
+        // 1. stop the event thread (it is the only one calling mpv_wait_event)
         self.shared.events_stop.store(true, Ordering::Relaxed);
         unsafe { mpv_wakeup(self.handle.0) };
         if let Some(t) = self.event_thread.take() {
             let _ = t.join();
         }
-        // 2. arrêter le thread de rendu (il libère le contexte de rendu)
+        // 2. stop the render thread (it releases the render context)
         self.shared.state.lock().unwrap().stop = true;
         self.shared.wake.notify_one();
         if let Some(t) = self.render_thread.take() {
             let _ = t.join();
         }
-        // 3. détruire le lecteur
+        // 3. destroy the player
         unsafe { mpv_terminate_destroy(self.handle.0) };
         unsafe { av_log_set_level(AV_LOG_QUIET) };
     }

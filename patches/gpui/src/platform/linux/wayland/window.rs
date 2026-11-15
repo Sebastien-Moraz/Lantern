@@ -1,5 +1,5 @@
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
     ptr::NonNull,
     rc::Rc,
@@ -13,7 +13,7 @@ use futures::channel::oneshot::Receiver;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
-use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_client::{Proxy, QueueHandle, protocol::wl_surface};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -120,6 +120,32 @@ pub struct WaylandWindowState {
 pub struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<RefCell<Callbacks>>,
+    frame_kick: Rc<FrameKick>,
+}
+
+/// PATCH gpui-demo: on-demand frame callback (`wl_surface.frame`).
+///
+/// GPUI used to request a new callback on every callback received: the UI thread
+/// woke up on every display refresh (60 to 240 times per second) and committed
+/// the surface even when nothing changed, which also keeps the compositor busy.
+/// The callback is now only requested when there is something to draw. Kept outside
+/// `WaylandWindowState` (a `RefCell`) so that it can be called from anywhere.
+struct FrameKick {
+    surface: wl_surface::WlSurface,
+    qh: QueueHandle<WaylandClientStatePtr>,
+    /// The surface has received its first configure (before that, nothing must be committed).
+    configured: Cell<bool>,
+    /// A callback is already pending.
+    requested: Cell<bool>,
+}
+
+impl FrameKick {
+    fn request(&self) {
+        if self.configured.get() && !self.requested.replace(true) {
+            self.surface.frame(&self.qh, self.surface.id());
+            self.surface.commit();
+        }
+    }
 }
 
 impl WaylandWindowState {
@@ -312,7 +338,14 @@ impl WaylandWindow {
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
+        let frame_kick = Rc::new(FrameKick {
+            surface: surface.clone(),
+            qh: globals.qh.clone(),
+            configured: Cell::new(false),
+            requested: Cell::new(false),
+        });
         let this = Self(WaylandWindowStatePtr {
+            frame_kick,
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
                 surface.clone(),
@@ -354,14 +387,19 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self) {
-        let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
-        state.resize_throttle = false;
-        drop(state);
+        // PATCH gpui-demo: the next callback is no longer requested automatically; GPUI
+        // requests it (`frame_requester`) when the window has something to draw.
+        self.frame_kick.configured.set(true);
+        self.frame_kick.requested.set(false);
+        self.state.borrow_mut().resize_throttle = false;
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
             fun(Default::default());
+        } else {
+            // no callback on the GPUI side yet: keep the loop alive
+            drop(cb);
+            self.frame_kick.request();
         }
     }
 
@@ -384,6 +422,11 @@ impl WaylandWindowStatePtr {
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
+                    // PATCH gpui-demo: when leaving fullscreen too, we restore the remembered
+                    // windowed size (otherwise the decoration margin is lost on every
+                    // round trip, and fixing it afterwards with a resize makes
+                    // the window lose its position and its maximized state)
+                    let got_unmaximized = got_unmaximized || (state.fullscreen && !configure.fullscreen);
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
@@ -392,6 +435,8 @@ impl WaylandWindowStatePtr {
                         return;
                     } else if configure.resizing {
                         state.resize_throttle = true;
+                        // PATCH gpui-demo: the throttle is lifted at the next frame callback
+                        self.frame_kick.request();
                     }
                     if !configure.fullscreen && !configure.maximized {
                         configure.size = if got_unmaximized {
@@ -980,6 +1025,12 @@ impl PlatformWindow for WaylandWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
+        self.0.frame_kick.request();
+    }
+
+    fn frame_requester(&self) -> Option<Rc<dyn Fn()>> {
+        let kick = self.0.frame_kick.clone();
+        Some(Rc::new(move || kick.request()))
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>) {

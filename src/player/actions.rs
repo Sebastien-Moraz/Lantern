@@ -1,4 +1,4 @@
-//! Commandes du lecteur : raccourcis clavier, souris, menus.
+//! Player commands: keyboard shortcuts, mouse, menus.
 
 use super::*;
 
@@ -124,7 +124,7 @@ impl Player {
 
     pub(super) fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.st.idle && !window.is_fullscreen() {
-            // catalogue : page précédente
+            // catalogue: previous page
             self.browser.update(cx, |b, cx| b.back(cx));
         } else if self.menu != Menu::Closed {
             self.menu = Menu::Closed;
@@ -157,7 +157,7 @@ impl Player {
         cx.notify();
     }
 
-    /// Applique une chaîne de shaders, la mémorise et l'annonce.
+    /// Applies a shader chain, remembers it and announces it.
     pub(super) fn apply_shaders(&mut self, list: Vec<String>, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             m.set_shaders(&list);
@@ -193,7 +193,7 @@ impl Player {
         cx.quit();
     }
 
-    /// Touches non liées à une action : 0-9 (aller à 0-90 %), < et > (vitesse).
+    /// Keys not bound to an action: 0-9 (jump to 0-90 %), < and > (speed).
     pub(super) fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || self.st.idle {
@@ -219,8 +219,8 @@ impl Player {
         }
     }
 
-    /// Mouvements / relâchements de souris captés au niveau de la fenêtre entière
-    /// (même au-dessus des contrôles) : activité, glisser de la barre et du volume.
+    /// Mouse moves / releases captured at the level of the whole window
+    /// (even over the controls): activity, dragging the seek bar and the volume.
     pub(super) fn on_global_mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.mouse_outside = false;
         self.poke(cx);
@@ -241,8 +241,8 @@ impl Player {
         }
     }
 
-    /// La souris quitte la fenêtre : on masque les contrôles tout de suite (sauf menu
-    /// ouvert ou glisser en cours). Une touche du clavier les réaffiche brièvement.
+    /// The mouse leaves the window: the controls are hidden right away (unless a menu is
+    /// open or a drag is in progress). A key press shows them again briefly.
     pub(super) fn on_mouse_exit(&mut self, cx: &mut Context<Self>) {
         self.mouse_outside = true;
         self.hovering_controls = false;
@@ -255,10 +255,15 @@ impl Player {
         }
     }
 
-    pub(super) fn on_global_mouse_up(&mut self, _: &MouseUpEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_global_mouse_up(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some(f) = self.scrubbing.take() {
-            self.seek_to_fraction(f, false); // position exacte au relâchement
+            self.seek_to_fraction(f, false); // exact position on release
             self.st.pos = f as f64 * self.st.duration;
+            // released outside the bar (dragged past one end): the bar is no longer hovered
+            // and will not report it, so the preview must disappear here
+            if !self.seek_bounds.get().contains(&e.position) {
+                self.seek_hover_x = None;
+            }
             cx.notify();
         }
         if self.dragging_volume {

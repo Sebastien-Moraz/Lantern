@@ -121,7 +121,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// PATCH gpui-demo : faux si l'image n'a pas pu être acquise (swapchain périmée).
+    /// PATCH gpui-demo: false if the image could not be acquired (stale swapchain).
     pub fn is_valid(&self) -> bool {
         self.image_index.is_some()
     }

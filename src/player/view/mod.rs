@@ -1,4 +1,4 @@
-//! Interface du lecteur.
+//! Player interface.
 
 mod controls;
 mod menu;
@@ -8,9 +8,9 @@ mod titlebar;
 use super::*;
 
 impl Player {
-    /// `corners` : rayon des coins arrondis du bas de la fenêtre, et quels coins.
+    /// `corners`: radius of the window's rounded bottom corners, and which corners.
     fn video_layer(&self, corners: (f32, bool, bool), cx: &mut Context<Self>) -> impl IntoElement {
-        // Indique à mpv où se trouve la zone vidéo (position + taille, à chaque rendu).
+        // Tells mpv where the video area is (position + size, on every render).
         let mpv = self.mpv.clone();
         let placement = canvas(
             move |b, window, _| {
@@ -49,10 +49,10 @@ impl Player {
                 if this.st.idle || e.is_right_click() {
                     return;
                 }
-                // simple clic : lecture/pause, mais seulement après le délai du double clic ;
-                // double clic : plein écran, sans toucher à la lecture.
+                // single click: play/pause, but only after the double-click delay;
+                // double click: fullscreen, without touching playback.
                 if e.click_count() >= 2 {
-                    this.pending_click = None; // annule la pause du 1er clic
+                    this.pending_click = None; // cancels the pause from the 1st click
                     window.toggle_fullscreen();
                     return;
                 }
@@ -68,7 +68,7 @@ impl Player {
             .children(self.frame.clone().map(|f| img(f).size_full().object_fit(ObjectFit::Contain)))
     }
 
-    /// Écoute souris au niveau de la fenêtre, indépendamment de l'élément survolé.
+    /// Window-level mouse listener, independent of the hovered element.
     fn global_mouse_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         canvas(
@@ -102,7 +102,7 @@ impl Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.redraws += 1;
-        // Mode direct : la vidéo est sous la fenêtre, GPUI laisse la zone transparente.
+        // Direct mode: the video is under the window, GPUI leaves the area transparent.
         let see_through = !self.st.idle && self.mpv.as_ref().is_some_and(|m| m.is_direct());
         let video_bg = if see_through {
             transparent_black()
@@ -111,8 +111,8 @@ impl Render for Player {
         } else {
             black()
         };
-        // coins arrondis du bas de la fenêtre, que la vidéo doit suivre (rayon intérieur,
-        // dans la bordure de 1 px)
+        // rounded bottom corners of the window, which the video must follow (inner radius,
+        // inside the 1 px border)
         let video_corners = match window.window_decorations() {
             Decorations::Client { tiling } if !window.is_fullscreen() => {
                 ((ROUNDING - px(1.)) / px(1.), !(tiling.bottom || tiling.left), !(tiling.bottom || tiling.right))
@@ -142,7 +142,7 @@ impl Render for Player {
             .on_action(cx.listener(Self::toggle_stats))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
-                // molette = volume
+                // scroll wheel = volume
                 let dy = e.delta.pixel_delta(px(20.)).y / px(1.);
                 if dy.abs() > 0.5 && !this.st.idle {
                     this.set_volume(this.st.volume + if dy > 0. { 5. } else { -5. }, cx);
@@ -158,12 +158,14 @@ impl Render for Player {
             .child(self.global_mouse_listener(cx))
             .child(self.video_layer(video_corners, cx))
             .child(self.center_overlays())
-            // rien en lecture : le catalogue Jellyfin (ou la connexion)
+            // nothing playing: the Jellyfin catalog (or the login)
             .when(self.st.idle, |d| d.child(div().absolute().size_full().child(self.browser.clone())))
             .children(self.osd_view())
-            .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.top_overlay(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.bottom_controls(window, cx)))
+            // after the top bar: it covers the top of the panel and would take
+            // the clicks meant for its close button
+            .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
             .children(self.skip_button(show_ui, cx))
             .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)))
             .children(self.error_dialog(cx));
@@ -175,7 +177,7 @@ impl Render for Player {
             .flex_col()
             .font(theme::font())
             .text_size(px(14.))
-            // PLAYER_SNAP_MARKER : bordure magenta pour recadrer les captures d'écran (tests)
+            // PLAYER_SNAP_MARKER: magenta border used to crop screenshots (tests)
             .when(std::env::var_os("PLAYER_SNAP_MARKER").is_some(), |d| d.border_1().border_color(gpui::rgb(0xFF00FF)))
             .text_color(theme::c(theme::T1))
             .bg(video_bg)

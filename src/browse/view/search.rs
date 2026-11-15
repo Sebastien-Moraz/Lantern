@@ -1,4 +1,4 @@
-//! Recherche : champ (icône, effacer), nombre de résultats, grille d'affiches.
+//! Search: field (icon, clear), result count, poster grid.
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px, svg};
 
@@ -52,7 +52,7 @@ impl Browser {
                 div()
                     .flex()
                     .gap(px(GAP))
-                    .children(chunk.iter().map(|i| self.poster_card(i, "search", card, true, cx)))
+                    .children(chunk.iter().map(|i| self.poster_card(i, "search", card, true, true, cx)))
                     .into_any_element()
             })
             .collect();

@@ -1,19 +1,32 @@
-//! Cadre de fenêtre dessiné par l'appli (décorations côté client) : marge
-//! d'ombre et de redimensionnement, bordure, coins arrondis.
+//! Window frame drawn by the app (client-side decorations): shadow
+//! and resize margin, border, rounded corners.
 
 use gpui::{
     AnyElement, Bounds, BoxShadow, CursorStyle, Decorations, HitboxBehavior, MouseButton, Pixels, Point, ResizeEdge,
-    Size, Window, black, canvas, div, point, prelude::*, px, rgb, size, transparent_black,
+    Window, black, canvas, div, point, prelude::*, px, rgb, size, transparent_black,
 };
 
 pub const RESIZE_MARGIN: Pixels = px(8.);
 
 pub const ROUNDING: Pixels = px(10.);
 
-/// Quel bord / coin se trouve sous la souris ?
-fn resize_edge(pos: Point<Pixels>, m: Pixels, size: Size<Pixels>) -> Option<ResizeEdge> {
-    let (left, right) = (pos.x < m, pos.x > size.width - m);
-    let (top, bottom) = (pos.y < m, pos.y > size.height - m);
+/// Which edge / corner is under the mouse? None when the window is maximized, and
+/// never an edge stuck to the screen (tiled window).
+///
+/// The size is that of the area actually displayed (`viewport_size`): that of
+/// `window_bounds()` is, for a maximized window, the size *to restore* — anything
+/// beyond the old window was then taken for a resize edge.
+fn resize_edge(window: &Window, pos: Point<Pixels>) -> Option<ResizeEdge> {
+    if window.is_maximized() {
+        return None;
+    }
+    let tiling = match window.window_decorations() {
+        Decorations::Client { tiling } => tiling,
+        Decorations::Server => return None,
+    };
+    let (m, size) = (RESIZE_MARGIN, window.viewport_size());
+    let (left, right) = (pos.x < m && !tiling.left, pos.x > size.width - m && !tiling.right);
+    let (top, bottom) = (pos.y < m && !tiling.top, pos.y > size.height - m && !tiling.bottom);
     Some(match (top, bottom, left, right) {
         (true, _, true, _) => ResizeEdge::TopLeft,
         (true, _, _, true) => ResizeEdge::TopRight,
@@ -27,10 +40,10 @@ fn resize_edge(pos: Point<Pixels>, m: Pixels, size: Size<Pixels>) -> Option<Resi
     })
 }
 
-/// Décorations côté client : marge transparente pour l'ombre et les poignées de
-/// redimensionnement, coins arrondis. Rien de tout ça en plein écran.
-/// `see_through` : la vidéo est affichée sous la fenêtre (mode direct), le contenu
-/// est transparent à cet endroit.
+/// Client-side decorations: transparent margin for the shadow and the resize
+/// handles, rounded corners. None of that in fullscreen.
+/// `see_through`: the video is displayed under the window (direct mode), the content
+/// is transparent there.
 pub fn window_frame(window: &mut Window, content: AnyElement, see_through: bool) -> AnyElement {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return content;
@@ -49,13 +62,12 @@ pub fn window_frame(window: &mut Window, content: AnyElement, see_through: bool)
             canvas(
                 |_, window, _| {
                     window.insert_hitbox(
-                        Bounds::new(point(px(0.), px(0.)), window.window_bounds().get_bounds().size),
+                        Bounds::new(point(px(0.), px(0.)), window.viewport_size()),
                         HitboxBehavior::Normal,
                     )
                 },
                 move |_, hitbox, window, _| {
-                    let size = window.window_bounds().get_bounds().size;
-                    if let Some(edge) = resize_edge(window.mouse_position(), RESIZE_MARGIN, size) {
+                    if let Some(edge) = resize_edge(window, window.mouse_position()) {
                         window.set_cursor_style(
                             match edge {
                                 ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
@@ -71,16 +83,15 @@ pub fn window_frame(window: &mut Window, content: AnyElement, see_through: bool)
             .size_full()
             .absolute(),
         )
-        // L'ombre est un rectangle sombre peint *sous* tout le contenu : elle voilerait
-        // la vidéo affichée sous la fenêtre. On ne la peint alors que dans la marge.
+        // The shadow is a dark rectangle painted *under* all the content: it would veil
+        // the video displayed under the window. In that case we only paint it in the margin.
         .when(!tiling.is_tiled() && see_through, |d| d.child(margin_shadow()))
         .when(!tiling.top, |d| d.pt(RESIZE_MARGIN))
         .when(!tiling.bottom, |d| d.pb(RESIZE_MARGIN))
         .when(!tiling.left, |d| d.pl(RESIZE_MARGIN))
         .when(!tiling.right, |d| d.pr(RESIZE_MARGIN))
         .on_mouse_down(MouseButton::Left, |e, window, _| {
-            let size = window.window_bounds().get_bounds().size;
-            if let Some(edge) = resize_edge(e.position, RESIZE_MARGIN, size) {
+            if let Some(edge) = resize_edge(window, e.position) {
                 window.start_window_resize(edge);
             }
         })
@@ -113,7 +124,7 @@ fn window_shadow() -> Vec<BoxShadow> {
     }]
 }
 
-/// Ombre de la fenêtre limitée à la marge extérieure (4 bandes autour du cadre).
+/// Window shadow limited to the outer margin (4 strips around the frame).
 fn margin_shadow() -> impl IntoElement {
     canvas(
         |_, _, _| {},

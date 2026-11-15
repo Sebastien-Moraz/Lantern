@@ -1,4 +1,4 @@
-//! États particuliers : serveur injoignable (nouvel essai automatique).
+//! Special states: server unreachable (automatic retry).
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 

@@ -1,8 +1,8 @@
-//! Statistiques : mesures de mpv, du rendu, du GPU et du processus.
+//! Statistics: measurements from mpv, the renderer, the GPU and the process.
 
 use super::*;
 
-/// Échantillon précédent, pour calculer des débits (images/s, CPU…).
+/// Previous sample, used to compute rates (frames/s, CPU…).
 pub(super) struct StatSample {
     at: Instant,
     mpv_frames: u64,
@@ -10,32 +10,33 @@ pub(super) struct StatSample {
     cpu_ticks: u64,
 }
 
-/// Lit RSS (octets), temps CPU (ticks) et nombre de threads de notre processus.
+/// Reads the RSS (bytes), CPU time (ticks) and thread count of our process.
 fn proc_self() -> (u64, u64, u64) {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    // les champs après le nom du processus « (…) »
+    // the fields after the process name "(…)"
     let f: Vec<&str> = stat.rsplit_once(')').map(|x| x.1).unwrap_or("").split_whitespace().collect();
     let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    // f[0] = état (champ 3) : utime = champ 14 → f[11], stime → f[12], threads = champ 20 → f[17], rss = champ 24 → f[21]
+    // f[0] = state (field 3): utime = field 14 → f[11], stime → f[12], threads = field 20 → f[17],
+    // rss = field 24 → f[21]
     (num(21) * 4096, num(11) + num(12), num(17))
 }
 
-/// Nombre au début de `s` (jusqu'au prochain `,`, `}` ou `]`).
+/// Number at the start of `s` (up to the next `,`, `}` or `]`).
 fn leading_number(s: &str) -> Option<f64> {
     s.split([',', '}', ']']).next()?.trim().parse().ok()
 }
 
-/// Valeur numérique `"clé":nombre` (première occurrence) dans un texte JSON de mpv.
+/// Numeric value `"key":number` (first occurrence) in a JSON text from mpv.
 fn json_number(json: &str, key: &str) -> Option<f64> {
     leading_number(json.split(&format!("\"{key}\":")).nth(1)?)
 }
 
-/// Secondes de vidéo déjà vue encore en cache (début de la plage en cache → position).
+/// Seconds of already watched video still in the cache (start of the cached range → position).
 fn cache_behind(m: &Mpv) -> f64 {
     let (Some(pos), Some(state)) = (m.get_f64("time-pos"), m.get_string("demuxer-cache-state")) else {
         return 0.;
     };
-    // la plage en cache qui contient la position actuelle (JSON : "seekable-ranges":[{"start":…,"end":…}])
+    // the cached range that contains the current position (JSON: "seekable-ranges":[{"start":…,"end":…}])
     state
         .split("\"start\":")
         .skip(1)
@@ -45,7 +46,7 @@ fn cache_behind(m: &Mpv) -> f64 {
 }
 
 impl Player {
-    /// Recalcule les statistiques (environ deux fois par seconde quand elles sont affichées).
+    /// Recomputes the statistics (about twice a second while they are displayed).
     pub(super) fn update_stats(&mut self, window: &Window) {
         let Some(m) = &self.mpv else { return };
         let now = Instant::now();
@@ -56,7 +57,7 @@ impl Player {
         let Some(prev) = prev else { return };
         let dt = (now - prev.at).as_secs_f64().max(1e-3);
         let per_s = |a: u64, b: u64| a.saturating_sub(b) as f64 / dt;
-        let clk = 100.; // sysconf(_SC_CLK_TCK) vaut 100 sous Linux
+        let clk = 100.; // sysconf(_SC_CLK_TCK) is 100 on Linux
 
         let gs = |k: &str| m.get_string(k).unwrap_or_else(|| "—".into());
         let gf = |k: &str| m.get_f64(k);
@@ -66,7 +67,7 @@ impl Player {
             None => "non mesurable".to_string(),
             Some(g) => {
                 let u = g.sample();
-                let mo = |b: u64| b as f64 / 1048576.;
+                let mib = |b: u64| b as f64 / 1048576.;
                 let mut parts = Vec::new();
                 if let Some(sm) = u.process {
                     parts.push(format!("lecteur {sm} %"));
@@ -78,12 +79,12 @@ impl Player {
                 match (u.process_vram, u.vram) {
                     (Some(p), Some((used, tot))) => parts.push(format!(
                         "VRAM {:.0} Mo (total {:.1}/{:.0} Go)",
-                        mo(p),
-                        mo(used) / 1024.,
-                        mo(tot) / 1024.
+                        mib(p),
+                        mib(used) / 1024.,
+                        mib(tot) / 1024.
                     )),
                     (None, Some((used, tot))) => {
-                        parts.push(format!("VRAM {:.1}/{:.0} Go", mo(used) / 1024., mo(tot) / 1024.))
+                        parts.push(format!("VRAM {:.1}/{:.0} Go", mib(used) / 1024., mib(tot) / 1024.))
                     }
                     _ => {}
                 }
@@ -92,7 +93,7 @@ impl Player {
         };
         let _ = window;
 
-        // Lecture : directe / transcodée / fichier local (jamais l'URL : elle contient le jeton)
+        // Playback: direct / transcoded / local file (never the URL: it contains the token)
         let playback = match &self.jellyfin {
             Some(j) => match j.transcoded {
                 Some(q) => format!("Transcodée par le serveur · {}", q.label()),
@@ -166,7 +167,7 @@ impl Player {
             ),
         ];
         if self.log_stats {
-            // détails techniques en plus, dans le terminal seulement
+            // extra technical details, in the terminal only
             v.push(("Moteur", m.backend()));
             v.push((
                 "Rendu mpv",

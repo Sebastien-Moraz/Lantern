@@ -1,12 +1,12 @@
-//! Sous-surface Wayland pour la vidéo (« option 1 », zéro copie).
+//! Wayland subsurface for the video ("option 1", zero copy).
 //!
-//! On crée une `wl_surface` enfant de la fenêtre GPUI, placée *sous* elle. mpv y
-//! dessine directement en OpenGL (EGL) ; le compositeur superpose les deux couches :
-//! la vidéo en dessous, l'interface GPUI (transparente à l'endroit de la vidéo) au-dessus.
-//! Une nouvelle image vidéo ne déclenche donc aucun redessin de GPUI ni aucune copie.
+//! We create a `wl_surface` that is a child of the GPUI window, placed *below* it. mpv
+//! draws into it directly with OpenGL (EGL); the compositor stacks the two layers:
+//! the video underneath, the GPUI interface (transparent where the video is) on top.
+//! A new video frame therefore triggers neither a GPUI redraw nor any copy.
 //!
-//! On partage la connexion Wayland de GPUI (`Backend::from_foreign_display`) avec
-//! notre propre file d'événements, utilisée uniquement par le thread de rendu.
+//! We share GPUI's Wayland connection (`Backend::from_foreign_display`) with
+//! our own event queue, used only by the render thread.
 
 use std::ffi::c_void;
 
@@ -34,16 +34,16 @@ unsafe extern "C" {
     fn wl_egl_window_destroy(win: *mut WlEglWindow);
 }
 
-/// Pointeurs de la fenêtre GPUI (`wl_display*`, `wl_surface*`), transmis au thread de rendu.
+/// Pointers of the GPUI window (`wl_display*`, `wl_surface*`), passed to the render thread.
 #[derive(Clone, Copy)]
 pub struct WaylandWindow {
     pub display: *mut c_void,
     pub surface: *mut c_void,
 }
-// Les objets libwayland peuvent être utilisés depuis n'importe quel thread.
+// libwayland objects can be used from any thread.
 unsafe impl Send for WaylandWindow {}
 
-/// Rectangle de la vidéo dans la fenêtre, en pixels logiques, + facteur d'échelle.
+/// Rectangle of the video within the window, in logical pixels, + scale factor.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Placement {
     pub x: f32,
@@ -51,7 +51,7 @@ pub struct Placement {
     pub w: f32,
     pub h: f32,
     pub scale: f32,
-    /// Rayon des coins arrondis du bas (pixels logiques), et quels coins.
+    /// Radius of the bottom rounded corners (logical pixels), and which corners.
     pub radius: f32,
     pub round_left: bool,
     pub round_right: bool,
@@ -101,9 +101,9 @@ pub struct VideoSurface {
     egl_window: *mut WlEglWindow,
     display: *mut c_void,
     applied: Option<Placement>,
-    /// Taille du buffer en pixels physiques.
+    /// Buffer size in physical pixels.
     pub buffer_size: (i32, i32),
-    /// Coins du bas à rendre transparents : (rayon en pixels physiques, gauche, droite).
+    /// Bottom corners to make transparent: (radius in physical pixels, left, right).
     pub corners: (f32, bool, bool),
 }
 
@@ -127,9 +127,9 @@ impl VideoSurface {
         let surface = compositor.create_surface(&qh, ());
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
         subsurface.place_below(&parent);
-        // la vidéo se met à jour à son rythme, sans attendre les commits de GPUI
+        // the video updates at its own pace, without waiting for GPUI's commits
         subsurface.set_desync();
-        // les clics traversent la vidéo et vont à GPUI
+        // clicks go through the video and reach GPUI
         let empty = compositor.create_region(&qh, ());
         surface.set_input_region(Some(&empty));
         empty.destroy();
@@ -162,37 +162,37 @@ impl VideoSurface {
         self.egl_window as *mut c_void
     }
 
-    /// La zone vidéo est connue (sinon rien à dessiner).
+    /// The video area is known (otherwise nothing to draw).
     pub fn placed(&self) -> bool {
         self.applied.is_some()
     }
 
-    /// Traite les événements reçus sur notre file (sinon ils s'accumulent).
+    /// Processes the events received on our queue (otherwise they pile up).
     pub fn dispatch(&mut self) {
         let _ = self.queue.dispatch_pending(&mut self.globals);
     }
 
-    /// Place et dimensionne la sous-surface. Renvoie `true` si quelque chose a changé.
-    /// Les nouveaux réglages s'appliquent au prochain `eglSwapBuffers` (taille) et au
-    /// prochain commit de la fenêtre GPUI (position).
+    /// Positions and sizes the subsurface. Returns `true` if anything changed.
+    /// The new settings take effect at the next `eglSwapBuffers` (size) and at the
+    /// next commit of the GPUI window (position).
     pub fn apply(&mut self, p: Placement) -> bool {
         if self.applied == Some(p) || p.w < 1. || p.h < 1. || p.scale <= 0. {
             return false;
         }
         self.applied = Some(p);
-        // Arrondi vers l'extérieur : le débordement est caché sous l'interface GPUI (opaque).
+        // Rounded outwards: the overflow is hidden under the (opaque) GPUI interface.
         let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
         let w = ((p.x + p.w).ceil() as i32 - x).max(1);
         let h = ((p.y + p.h).ceil() as i32 - y).max(1);
         self.subsurface.set_position(x, y);
 
         let (bw, bh) = match &self.viewport {
-            // Buffer en pixels physiques, affiché à la taille logique : net à toutes les échelles.
+            // Buffer in physical pixels, displayed at the logical size: sharp at every scale.
             Some(vp) => {
                 vp.set_destination(w, h);
                 (((w as f32) * p.scale).round() as i32, ((h as f32) * p.scale).round() as i32)
             }
-            // Sans wp_viewporter : échelle entière seulement.
+            // Without wp_viewporter: integer scale only.
             None => {
                 let s = p.scale.round().max(1.) as i32;
                 self.surface.set_buffer_scale(s);
@@ -205,8 +205,8 @@ impl VideoSurface {
         let r = if p.round_left || p.round_right { p.radius.max(0.) } else { 0. };
         self.corners = (r * bw as f32 / w as f32, p.round_left, p.round_right);
 
-        // La vidéo est opaque (sauf les coins arrondis) : le compositeur peut ignorer
-        // ce qu'il y a dessous.
+        // The video is opaque (except the rounded corners): the compositor can ignore
+        // what lies underneath.
         let qh = self.queue.handle();
         let region = self.compositor.create_region(&qh, ());
         let rc = r.ceil() as i32;
@@ -220,7 +220,7 @@ impl VideoSurface {
 
 impl Drop for VideoSurface {
     fn drop(&mut self) {
-        // Le contexte EGL (et sa surface) doit déjà être détruit.
+        // The EGL context (and its surface) must already be destroyed.
         unsafe { wl_egl_window_destroy(self.egl_window) };
         if let Some(vp) = self.viewport.take() {
             vp.destroy();

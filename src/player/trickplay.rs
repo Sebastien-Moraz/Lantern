@@ -1,12 +1,12 @@
-//! Aperçus au survol de la barre de progression (« trickplay » de Jellyfin).
+//! Previews shown when hovering the seek bar (Jellyfin's "trickplay").
 //!
-//! Le serveur fournit des planches JPEG de 10 × 10 vignettes (320 × 180 px, une toutes
-//! les 10 s). Décodée, une planche pèse 23 Mo : on ne garde donc en mémoire que les
-//! JPEG (≈ 300 Ko chacun, tous téléchargés au début de la lecture), la dernière planche
-//! décodée, et un petit cache de vignettes découpées prêtes pour GPUI.
+//! The server provides JPEG sheets of 10 × 10 thumbnails (320 × 180 px, one every
+//! 10 s). Once decoded, a sheet weighs 23 MB: so we only keep in memory the
+//! JPEGs (≈ 300 kB each, all downloaded when playback starts), the last decoded
+//! sheet, and a small cache of cropped thumbnails ready for GPUI.
 //!
-//! Un thread par lecture : il traite la dernière vignette demandée (pendant qu'on
-//! survole la barre, les demandes intermédiaires sont sautées) et s'arrête avec `Trickplay`.
+//! One thread per playback: it handles the last requested thumbnail (while the
+//! bar is being hovered, intermediate requests are skipped) and stops with `Trickplay`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -17,28 +17,28 @@ use image::RgbaImage;
 
 use crate::jellyfin::{Client, TrickplayInfo};
 
-/// Vignettes découpées gardées (230 Ko chacune en 320 × 180).
+/// Cropped thumbnails kept (230 kB each at 320 × 180).
 const THUMB_CACHE: usize = 64;
 
 #[derive(Default)]
 struct Cache {
     thumbs: HashMap<u32, Arc<RenderImage>>,
     order: VecDeque<u32>,
-    /// Vignettes sorties du cache, à libérer côté GPUI (`cx.drop_image`).
+    /// Thumbnails evicted from the cache, to be released on the GPUI side (`cx.drop_image`).
     evicted: Vec<Arc<RenderImage>>,
-    /// Vignette demandée en dernier (le thread ne traite que celle-là).
+    /// Last requested thumbnail (the thread only handles that one).
     wanted: Option<u32>,
 }
 
 pub(super) struct Trickplay {
     pub(super) info: TrickplayInfo,
     cache: Arc<Mutex<Cache>>,
-    /// Réveille le thread ; le fermer (en détruisant `Trickplay`) l'arrête.
+    /// Wakes the thread; closing it (by dropping `Trickplay`) stops the thread.
     wake: Sender<()>,
 }
 
 impl Trickplay {
-    /// `on_ready` est appelé depuis le thread quand une vignette est prête.
+    /// `on_ready` is called from the thread when a thumbnail is ready.
     pub(super) fn new(
         client: Client,
         item_id: String,
@@ -55,14 +55,14 @@ impl Trickplay {
         Self { info, cache, wake }
     }
 
-    /// Numéro de la vignette montrant l'instant `secs`.
+    /// Index of the thumbnail showing the time `secs`.
     fn index_at(&self, secs: f64) -> u32 {
         let i = (secs * 1000. / self.info.interval.max(1) as f64).floor().max(0.) as u32;
         i.min(self.info.thumbnail_count.saturating_sub(1))
     }
 
-    /// Vignette de l'instant `secs` si elle est prête ; sinon la demande et renvoie la
-    /// plus proche déjà prête (l'aperçu ne clignote pas pendant le survol).
+    /// Thumbnail for the time `secs` if it is ready; otherwise requests it and returns the
+    /// closest one already ready (the preview does not flicker while hovering).
     pub(super) fn thumb(&self, secs: f64) -> Option<Arc<RenderImage>> {
         let index = self.index_at(secs);
         let mut c = self.cache.lock().unwrap();
@@ -84,7 +84,7 @@ impl Trickplay {
         std::mem::take(&mut self.cache.lock().unwrap().evicted)
     }
 
-    /// Toutes les vignettes encore en mémoire (à libérer à la fin de la lecture).
+    /// All the thumbnails still in memory (to be released when playback ends).
     pub(super) fn take_all(&self) -> Vec<Arc<RenderImage>> {
         let mut c = self.cache.lock().unwrap();
         c.order.clear();
@@ -110,16 +110,16 @@ fn worker(
     let fetch = |n: u32| client.trickplay_sheet(&item_id, &source_id, info.width, n).ok();
 
     loop {
-        // une vignette est-elle demandée ?
+        // is a thumbnail requested?
         let wanted = cache.lock().unwrap().wanted;
         let Some(index) = wanted else {
-            // rien à faire : on avance le téléchargement des planches, sinon on attend
+            // nothing to do: make progress on downloading the sheets, otherwise wait
             if let Some(n) = (0..sheet_count).find(|n| !sheets.contains_key(n)) {
                 match fetch(n) {
                     Some(b) => {
                         sheets.insert(n, b);
                     }
-                    None => return, // serveur injoignable : pas d'aperçus
+                    None => return, // server unreachable: no previews
                 }
                 if wake.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
                     return;
@@ -127,7 +127,7 @@ fn worker(
                 continue;
             }
             if wake.recv().is_err() {
-                return; // lecture terminée
+                return; // playback ended
             }
             continue;
         };
@@ -168,10 +168,10 @@ fn worker(
     }
 }
 
-/// Découpe la vignette n° `pos` d'une planche décodée → image GPUI (BGRA).
+/// Crops thumbnail number `pos` out of a decoded sheet → GPUI image (BGRA).
 fn crop(sheet: &RgbaImage, info: &TrickplayInfo, pos: u32) -> Option<RenderImage> {
     let (x, y) = ((pos % info.tile_width) * info.width, (pos / info.tile_width) * info.height);
-    // la dernière planche peut être plus petite ; l'image réelle prime sur les métadonnées
+    // the last sheet may be smaller; the actual image takes precedence over the metadata
     let w = info.width.min(sheet.width().checked_sub(x)?);
     let h = info.height.min(sheet.height().checked_sub(y)?);
     if w == 0 || h == 0 {

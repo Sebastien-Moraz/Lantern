@@ -1,4 +1,4 @@
-#![allow(mismatched_lifetime_syntaxes)] // PATCH gpui-demo : avertissements du code amont
+#![allow(mismatched_lifetime_syntaxes)] // PATCH gpui-demo: warnings from upstream code
 #![allow(
     // We don't use syntax sugar where it's not necessary.
     clippy::match_like_matches_macro,

@@ -1,10 +1,10 @@
-//! Thread `mpv-events` : reçoit les notifications de mpv (propriétés observées,
-//! fichier chargé, saut terminé) et tient `PlayerState` à jour.
+//! `mpv-events` thread: receives mpv's notifications (observed properties,
+//! file loaded, seek finished) and keeps `PlayerState` up to date.
 
 use super::*;
 
-/// État du lecteur, tenu à jour par les notifications de mpv (thread `mpv-events`) :
-/// le lire ne coûte qu'un verrou, aucun appel à mpv.
+/// Player state, kept up to date by mpv's notifications (`mpv-events` thread):
+/// reading it only costs a lock, no call to mpv.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
     pub idle: bool,
@@ -18,15 +18,18 @@ pub struct PlayerState {
     pub paused_for_cache: bool,
     pub seeking: bool,
     pub core_idle: bool,
-    /// mpv a configuré la sortie vidéo (au moins une image prête).
+    /// mpv has configured the video output (at least one frame ready).
     pub video_ready: bool,
-    /// Fin du fichier atteinte (le lecteur reste sur la dernière image).
-    pub eof: bool,
-    /// Fin de la zone préchargée, en secondes.
+    /// Incremented when a file ends by itself (played to the end).
+    pub eof_gen: u64,
+    /// Incremented when a file stops on an error (`error` says which one).
+    pub error_gen: u64,
+    pub error: String,
+    /// End of the buffered range, in seconds.
     pub cache_end: f64,
-    /// Incrémenté quand la liste des pistes change.
+    /// Incremented when the track list changes.
     pub tracks_gen: u64,
-    /// Incrémenté à chaque fichier chargé.
+    /// Incremented for each file loaded.
     pub file_gen: u64,
 }
 
@@ -45,7 +48,9 @@ impl Default for PlayerState {
             seeking: false,
             core_idle: true,
             video_ready: false,
-            eof: false,
+            eof_gen: 0,
+            error_gen: 0,
+            error: String::new(),
             cache_end: 0.,
             tracks_gen: 0,
             file_gen: 0,
@@ -53,18 +58,18 @@ impl Default for PlayerState {
     }
 }
 
-/// Ce qui a changé, signalé à l'interface.
+/// What changed, reported to the UI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Change {
-    /// Nouvelle image vidéo (mode relecture), ou sous-surface déplacée (mode direct).
+    /// New video frame (readback mode), or subsurface moved (direct mode).
     Frame,
-    /// Un état important a changé (pause, titre, volume…), pas seulement la position.
+    /// An important piece of state changed (pause, title, volume…), not just the position.
     State,
-    /// Saut dans la vidéo terminé.
+    /// Seek in the video finished.
     Seeked,
 }
 
-/// Propriétés observées : (nom, format). L'index sert d'identifiant.
+/// Observed properties: (name, format). The index is used as the identifier.
 pub(super) const OBSERVED: &[(&str, c_int)] = &[
     ("idle-active", MPV_FORMAT_FLAG),
     ("time-pos", MPV_FORMAT_DOUBLE),
@@ -80,10 +85,16 @@ pub(super) const OBSERVED: &[(&str, c_int)] = &[
     ("vo-configured", MPV_FORMAT_FLAG),
     ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
     ("track-list", MPV_FORMAT_NONE),
-    ("eof-reached", MPV_FORMAT_FLAG),
 ];
 
-/// Attend les notifications de mpv et tient `PlayerState` à jour.
+/// Replaces `*slot` with `v`; `true` if the value changed.
+fn set<T: PartialEq>(slot: &mut T, v: T) -> bool {
+    let changed = *slot != v;
+    *slot = v;
+    changed
+}
+
+/// Waits for mpv's notifications and keeps `PlayerState` up to date.
 pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
     while !shared.events_stop.load(Ordering::Relaxed) {
         let ev = unsafe { &*mpv_wait_event(handle.0, -1.) };
@@ -91,6 +102,20 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
             EVENT_SHUTDOWN => break,
             EVENT_FILE_LOADED => {
                 shared.player.lock().unwrap().file_gen += 1;
+                (shared.notify)(Change::State);
+            }
+            EVENT_END_FILE => {
+                let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                let mut st = shared.player.lock().unwrap();
+                match end.reason {
+                    END_FILE_EOF => st.eof_gen += 1,
+                    END_FILE_ERROR => {
+                        st.error_gen += 1;
+                        st.error = err_str(end.error);
+                    }
+                    _ => continue, // stop requested, file replaced
+                }
+                drop(st);
                 (shared.notify)(Change::State);
             }
             EVENT_PLAYBACK_RESTART => (shared.notify)(Change::Seeked),
@@ -101,35 +126,42 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                 let flag = || present && unsafe { *(prop.data as *const c_int) } != 0;
                 let num = |default: f64| if present { unsafe { *(prop.data as *const f64) } } else { default };
                 let mut st = shared.player.lock().unwrap();
-                let before = st.clone();
-                match name {
-                    "idle-active" => st.idle = !present || flag(),
-                    "time-pos" => st.pos = num(0.),
-                    "duration" => st.duration = num(0.),
-                    "pause" => st.paused = flag(),
-                    "volume" => st.volume = num(100.),
-                    "mute" => st.muted = flag(),
-                    "speed" => st.speed = num(1.),
+                let st = &mut *st;
+                // the position and the cache change constantly: the UI re-reads them at its own pace
+                let important = match name {
+                    "idle-active" => set(&mut st.idle, !present || flag()),
+                    "time-pos" => {
+                        st.pos = num(0.);
+                        false
+                    }
+                    "duration" => set(&mut st.duration, num(0.)),
+                    "pause" => set(&mut st.paused, flag()),
+                    "volume" => set(&mut st.volume, num(100.)),
+                    "mute" => set(&mut st.muted, flag()),
+                    "speed" => set(&mut st.speed, num(1.)),
                     "media-title" => {
-                        st.title = if present {
+                        let title = if present {
                             let p = unsafe { *(prop.data as *const *const c_char) };
                             unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
                         } else {
                             String::new()
-                        }
+                        };
+                        set(&mut st.title, title)
                     }
-                    "paused-for-cache" => st.paused_for_cache = flag(),
-                    "seeking" => st.seeking = flag(),
-                    "core-idle" => st.core_idle = flag(),
-                    "vo-configured" => st.video_ready = flag(),
-                    "eof-reached" => st.eof = flag(),
-                    "demuxer-cache-time" => st.cache_end = num(0.),
-                    "track-list" => st.tracks_gen += 1,
-                    _ => {}
-                }
-                // la position et le cache changent sans cesse : l'interface les relit à son rythme
-                let important = !matches!(name, "time-pos" | "demuxer-cache-time") && *st != before;
-                drop(st);
+                    "paused-for-cache" => set(&mut st.paused_for_cache, flag()),
+                    "seeking" => set(&mut st.seeking, flag()),
+                    "core-idle" => set(&mut st.core_idle, flag()),
+                    "vo-configured" => set(&mut st.video_ready, flag()),
+                    "demuxer-cache-time" => {
+                        st.cache_end = num(0.);
+                        false
+                    }
+                    "track-list" => {
+                        st.tracks_gen += 1;
+                        true
+                    }
+                    _ => false,
+                };
                 if important {
                     (shared.notify)(Change::State);
                 }

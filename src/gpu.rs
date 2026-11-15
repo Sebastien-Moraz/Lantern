@@ -1,9 +1,9 @@
-//! Utilisation du GPU pour le panneau de statistiques.
+//! GPU usage for the statistics panel.
 //!
-//! - NVIDIA : NVML (`libnvidia-ml.so.1`, fourni avec le pilote), chargée à la demande.
-//!   Donne la charge du GPU entier, celle de *notre* processus (calcul + décodeur
-//!   vidéo) et la mémoire vidéo.
-//! - AMD : `gpu_busy_percent` dans sysfs (charge globale uniquement).
+//! - NVIDIA: NVML (`libnvidia-ml.so.1`, shipped with the driver), loaded on demand.
+//!   Gives the load of the whole GPU, that of *our* process (compute + video
+//!   decoder) and the video memory.
+//! - AMD: `gpu_busy_percent` in sysfs (overall load only).
 
 use std::ffi::c_void;
 
@@ -28,7 +28,7 @@ struct Memory {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-#[allow(dead_code)] // champs imposés par la structure C de NVML
+#[allow(dead_code)] // fields imposed by NVML's C struct
 struct ProcessSample {
     pid: u32,
     timestamp: u64,
@@ -49,18 +49,18 @@ struct ProcessInfo {
 
 const NVML_SUCCESS: i32 = 0;
 const NVML_ERROR_INSUFFICIENT_SIZE: i32 = 7;
-/// Valeur renvoyée quand la mémoire d'un processus n'est pas connue.
+/// Value returned when a process's memory is not known.
 const NVML_VALUE_NOT_AVAILABLE: u64 = u64::MAX;
 
 #[derive(Default, Clone, Copy)]
 pub struct GpuUsage {
-    /// Charge du GPU entier (tous les programmes), en %.
+    /// Load of the whole GPU (all programs), in %.
     pub total: u32,
-    /// Part de notre processus (unités de calcul), en %.
+    /// Share of our process (compute units), in %.
     pub process: Option<u32>,
-    /// Charge du décodeur vidéo matériel (NVDEC), en %. Le pilote ne la donne pas par processus.
+    /// Load of the hardware video decoder (NVDEC), in %. The driver does not report it per process.
     pub decoder: Option<u32>,
-    /// Mémoire vidéo : utilisée par notre processus, utilisée au total, totale (octets).
+    /// Video memory: used by our process, used overall, total (bytes).
     pub process_vram: Option<u64>,
     pub vram: Option<(u64, u64)>,
 }
@@ -132,8 +132,8 @@ unsafe fn nvml_sample(lib: &Library, dev: Device, last_ts: &mut u64) -> Option<G
             out.vram = Some((m.used, m.total));
         }
 
-        // Charge par processus : NVML garde un historique d'échantillons, on lit ceux
-        // apparus depuis la dernière lecture et on fait la moyenne des nôtres.
+        // Per-process load: NVML keeps a history of samples; we read those that
+        // appeared since the last read and average ours.
         if let Ok(proc_util) = lib
             .get::<extern "C" fn(Device, *mut ProcessSample, *mut u32, u64) -> i32>(b"nvmlDeviceGetProcessUtilization")
         {
@@ -169,7 +169,7 @@ unsafe fn nvml_sample(lib: &Library, dev: Device, last_ts: &mut u64) -> Option<G
             }
         }
 
-        // Mémoire vidéo de notre processus (contexte OpenGL/Vulkan = « graphique »).
+        // Video memory of our process (OpenGL/Vulkan context = "graphics").
         if let Ok(procs) = lib.get::<extern "C" fn(Device, *mut u32, *mut ProcessInfo) -> i32>(
             b"nvmlDeviceGetGraphicsRunningProcesses_v3",
         ) {

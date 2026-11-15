@@ -92,6 +92,8 @@ impl DispatchPhase {
 }
 
 struct WindowInvalidatorInner {
+    /// PATCH gpui-demo: requests a frame from the platform when the window becomes dirty.
+    pub request_frame: Option<Rc<dyn Fn()>>,
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
@@ -106,6 +108,7 @@ impl WindowInvalidator {
     pub fn new() -> Self {
         WindowInvalidator {
             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
+                request_frame: None,
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
@@ -118,6 +121,9 @@ impl WindowInvalidator {
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             inner.dirty = true;
+            if let Some(request_frame) = &inner.request_frame {
+                request_frame();
+            }
             cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
@@ -130,7 +136,16 @@ impl WindowInvalidator {
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        self.inner.borrow_mut().dirty = dirty
+        let mut inner = self.inner.borrow_mut();
+        inner.dirty = dirty;
+        if dirty && let Some(request_frame) = &inner.request_frame {
+            request_frame();
+        }
+    }
+
+    /// PATCH gpui-demo: see `PlatformWindow::frame_requester`.
+    pub fn set_frame_requester(&self, request_frame: Option<Rc<dyn Fn()>>) {
+        self.inner.borrow_mut().request_frame = request_frame;
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -862,6 +877,8 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// PATCH gpui-demo: see `PlatformWindow::frame_requester`.
+    frame_requester: Option<Rc<dyn Fn()>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
@@ -1015,7 +1032,12 @@ impl Window {
                 });
             }
         }));
+        // PATCH gpui-demo: on-demand frames (see `PlatformWindow::frame_requester`)
+        let frame_requester = platform_window.frame_requester();
+        invalidator.set_frame_requester(frame_requester.clone());
         platform_window.on_request_frame(Box::new({
+            let frame_requester = frame_requester.clone();
+            let pending_frame_callbacks = next_frame_callbacks.clone();
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
             let active = active.clone();
@@ -1034,12 +1056,12 @@ impl Window {
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
-                let needs_present = request_frame_options.require_presentation
-                    || needs_present.get()
-                    || (active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                // PATCH gpui-demo: GPUI used to re-present the scene for 1 s after each
+                // input (mouse, keyboard) to keep the display at its maximum refresh rate:
+                // the whole window redrawn on every refresh, for nothing here.
+                let _ = (&active, &last_input_timestamp);
+                let needs_present =
+                    request_frame_options.require_presentation || needs_present.get();
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
@@ -1063,6 +1085,14 @@ impl Window {
                         window.complete_frame();
                     })
                     .log_err();
+
+                // PATCH gpui-demo: another frame only if there is still something to
+                // draw (window dirty again, animation in progress).
+                if let Some(request_frame) = &frame_requester
+                    && (invalidator.is_dirty() || !pending_frame_callbacks.borrow().is_empty())
+                {
+                    request_frame();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1245,6 +1275,7 @@ impl Window {
             active,
             hovered,
             needs_present,
+            frame_requester,
             last_input_timestamp,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
@@ -1643,6 +1674,10 @@ impl Window {
     /// Schedule the given closure to be run directly after the current frame is rendered.
     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
+        // PATCH gpui-demo: these callbacks go out with the next frame, which must be requested
+        if let Some(request_frame) = &self.frame_requester {
+            request_frame();
+        }
     }
 
     /// Schedule a frame to be drawn on the next animation frame.

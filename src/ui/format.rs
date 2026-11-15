@@ -1,4 +1,4 @@
-//! Mise en forme des durées, vitesses et débits.
+//! Formatting of durations, speeds and bitrates.
 
 pub fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.) as u64;
@@ -17,7 +17,7 @@ pub fn fmt_rate(bits_per_s: f64) -> String {
     if bits_per_s >= 1e6 { format!("{:.1} Mb/s", bits_per_s / 1e6) } else { format!("{:.0} kb/s", bits_per_s / 1e3) }
 }
 
-/// Nombre avec espace fine des milliers (« 1 248 »).
+/// Number with a thin space as thousands separator ("1 248").
 pub fn thousands(n: u32) -> String {
     let s = n.to_string();
     let mut out = String::new();

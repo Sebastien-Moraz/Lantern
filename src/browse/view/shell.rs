@@ -1,5 +1,5 @@
-//! Navigation latérale : Accueil, Rechercher, bibliothèques (avec leur nombre de
-//! titres), fichiers locaux, préférences, compte. Icônes seules sous 900 px de large.
+//! Side navigation: Home, Search, libraries (with their number of
+//! titles), local files, preferences, account. Icons only below 900 px wide.
 
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, svg};
 
@@ -10,7 +10,7 @@ use crate::jellyfin::Item;
 use crate::ui::theme::{ERR, LANTERN, LINE, OK, S0, S2, S3, T1, T2, T3, accent, c};
 use crate::ui::widgets::{icon, icon_button};
 
-/// Icône d'une bibliothèque : films, séries, animés (étoile), sinon dossier.
+/// Icon of a library: films, series, anime (star), otherwise a folder.
 fn library_icon(lib: &Item) -> Icon {
     let name = lib.name.to_lowercase();
     if name.contains("anim") {
@@ -26,7 +26,7 @@ fn library_icon(lib: &Item) -> Icon {
 
 pub(super) use crate::ui::format::thousands;
 
-/// Entrée de navigation (40 px) : icône, libellé, compteur facultatif.
+/// Navigation entry (40 px): icon, label, optional counter.
 fn nav_item(
     id: impl Into<gpui::ElementId>,
     i: Icon,
@@ -125,7 +125,7 @@ impl Browser {
             .flex_col()
             .gap(px(2.))
             .overflow_y_scroll()
-            // plein écran : logo et sortie du plein écran en tête
+            // fullscreen: logo and exit-fullscreen at the top
             .when(window.is_fullscreen() && !compact, |d| {
                 d.child(
                     div()
@@ -180,7 +180,7 @@ impl Browser {
                         )
                         .on_click(go(Nav::Prefs)),
                     )
-                    // compte : ouvre les préférences (changer de compte ou de serveur)
+                    // account: opens the preferences (switch account or server)
                     .child(
                         div()
                             .id("account")

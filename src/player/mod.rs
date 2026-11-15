@@ -1,9 +1,9 @@
-//! Le lecteur : état, synchronisation avec mpv, auto-masquage des contrôles.
+//! The player: state, synchronisation with mpv, auto-hiding of the controls.
 //!
-//! - `actions` : commandes (clavier, souris, menus) ;
-//! - `jellyfin` : lecture depuis un serveur Jellyfin et suivi de lecture ;
-//! - `stats` : panneau de statistiques ;
-//! - `view` : l'interface.
+//! - `actions`: commands (keyboard, mouse, menus);
+//! - `jellyfin`: playback from a Jellyfin server and playback reporting;
+//! - `stats`: statistics panel;
+//! - `view`: the interface.
 
 mod actions;
 mod jellyfin;
@@ -22,7 +22,7 @@ use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
     FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, RenderImage, SharedString, Size, Transformation, Window, actions, black, canvas, div, img,
+    ObjectFit, Pixels, RenderImage, SharedString, Transformation, Window, actions, black, canvas, div, img,
     linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
 };
 
@@ -36,18 +36,24 @@ use crate::{desktop, gpu, shaders};
 
 pub use actions::*;
 
-/// Délai pour distinguer un simple clic d'un double clic sur la vidéo
-/// (même valeur que GPUI sous Linux, sinon un double clic lent mettrait en pause).
+/// Delay used to tell a single click from a double click on the video
+/// (same value as GPUI on Linux, otherwise a slow double click would pause).
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-/// Délai d'inactivité de la souris avant de masquer les contrôles.
-/// Délai réglable dans les préférences (« Masquer les contrôles après »).
+/// Mouse inactivity delay before hiding the controls.
+/// Delay adjustable in the preferences ("Masquer les contrôles après").
 fn hide_after() -> Duration {
     Duration::from_millis(crate::prefs::get().hide_after_ms as u64)
 }
 
+/// Idle time (catalogue shown) before releasing mpv's render context: 30 `tick`s
+/// of 150 ms. Long enough to chain an episode or restart playback without recreating it.
+const RELEASE_RENDER_AFTER_TICKS: u32 = 30;
+/// Time given to mpv to leave idle after a `loadfile`.
+const LOAD_GRACE: Duration = Duration::from_secs(2);
+
 const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
-/// État du lecteur, relu régulièrement depuis mpv.
+/// Player state, re-read regularly from mpv.
 #[derive(Default, Clone, PartialEq)]
 struct Status {
     idle: bool,
@@ -59,13 +65,13 @@ struct Status {
     speed: f64,
     title: String,
     buffering: bool,
-    /// mpv a affiché au moins une image du fichier en cours (mode direct).
+    /// mpv has displayed at least one frame of the current file (direct mode).
     video_ready: bool,
-    /// Fin de la zone déjà téléchargée / préchargée, en secondes.
+    /// End of the already downloaded / preloaded range, in seconds.
     cache_end: f64,
 }
 
-/// Lecture à relancer après une erreur.
+/// Playback to restart after an error.
 #[derive(Clone)]
 enum Retry {
     Jellyfin(Box<crate::jellyfin::Item>, f64),
@@ -93,12 +99,12 @@ enum Flash {
 
 pub struct Player {
     focus: FocusHandle,
-    /// Chaîne de shaders GLSL active (chemins mpv, dans l'ordre).
+    /// Active GLSL shader chain (mpv paths, in order).
     active_shaders: Vec<String>,
-    /// Shaders intégrés au binaire (dossier shaders/ du projet).
+    /// Shaders embedded in the binary (the project's shaders/ folder).
     available_shaders: Vec<String>,
     show_stats: bool,
-    /// Affiche les stats dans le terminal (variable d'environnement PLAYER_STATS=1).
+    /// Prints the stats to the terminal (PLAYER_STATS=1 environment variable).
     log_stats: bool,
     stats: Vec<(&'static str, String)>,
     stat_sample: Option<StatSample>,
@@ -106,7 +112,7 @@ pub struct Player {
     redraws: u64,
     mpv: Option<Arc<Mpv>>,
     error: Option<SharedString>,
-    /// Ce qui a échoué en dernier (bouton « Réessayer » du dialogue d'erreur).
+    /// What failed last ("Réessayer" button of the error dialog).
     retry: Option<Retry>,
     frame: Option<Arc<RenderImage>>,
     st: Status,
@@ -114,52 +120,59 @@ pub struct Player {
     menu: Menu,
     show_remaining: bool,
 
-    // --- auto-masquage des contrôles
+    // --- auto-hiding of the controls
     last_activity: Instant,
     controls_visible: bool,
     hovering_controls: bool,
-    /// La souris est sortie de la fenêtre : les contrôles se masquent aussitôt.
+    /// The mouse has left the window: the controls hide immediately.
     mouse_outside: bool,
-    /// Pause différée d'un simple clic sur la vidéo (annulée par un double clic).
+    /// Deferred pause from a single click on the video (cancelled by a double click).
     pending_click: Option<gpui::Task<()>>,
 
-    // --- barre de progression / volume
+    // --- seek bar / volume
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     vol_bounds: Rc<Cell<Bounds<Pixels>>>,
     seek_hover_x: Option<Pixels>,
-    /// Position (0..1) pendant qu'on fait glisser la barre de progression.
+    /// Position (0..1) while the seek bar is being dragged.
     scrubbing: Option<f32>,
     dragging_volume: bool,
 
-    // --- retours visuels
+    // --- visual feedback
     flash: Option<(usize, Flash, Instant)>,
     flash_seq: usize,
     osd: Option<(SharedString, Instant)>,
 
-    /// Clic enfoncé sur la barre du haut : le prochain mouvement déplace la fenêtre.
+    /// Button pressed on the top bar: the next move drags the window.
     should_move: bool,
-    /// Taille de la fenêtre avant le plein écran, rétablie à la sortie (sinon GPUI
-    /// perd la marge des décorations : 16 px de moins à chaque aller-retour).
-    windowed_size: Option<Size<Pixels>>,
-    was_fullscreen: bool,
-    /// Mesure de l'utilisation GPU, ouverte au premier affichage des statistiques.
+    /// GPU usage measurement, opened the first time the statistics are shown.
     gpu: Option<Option<gpu::Gpu>>,
-    /// MPRIS + anti-veille.
+    /// MPRIS + sleep inhibition.
     desktop: Option<desktop::Desktop>,
-    /// Catalogue Jellyfin, affiché quand rien n'est en lecture.
+    /// Jellyfin catalogue, shown when nothing is playing.
     browser: Entity<crate::browse::Browser>,
-    /// Lecture Jellyfin en cours (suivi envoyé au serveur).
+    /// Current Jellyfin playback (reporting sent to the server).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
-    /// Qualité choisie (transcodage par le serveur), `None` : originale.
+    /// Chosen quality (transcoding by the server), `None`: original.
     jellyfin_quality: Option<crate::jellyfin::Quality>,
-    /// Dernières générations vues (pistes, fichier) : relire quand elles changent.
+    /// Last generations seen (tracks, file): re-read when they change.
     tracks_gen: u64,
     file_gen: u64,
-    /// Bandeau « rendu logiciel » fermé par l'utilisateur.
+    /// "Software rendering" banner closed by the user.
     banner_closed: bool,
-    /// Épisode dont la fin a déjà lancé le suivant (une seule fois).
+    /// Episode whose end has already started the next one (only once).
     autoplayed_for: Option<String>,
-    /// Images à retirer de l'atlas de GPUI au prochain `tick` (qui a accès à la fenêtre).
+    /// A file has just been played to the end (the next episode can follow on).
+    ended_naturally: bool,
+    /// Last generations seen (natural end, playback error).
+    eof_gen: u64,
+    error_gen: u64,
+    /// Current local file ("Réessayer" button if playback fails).
+    last_local: Option<String>,
+    /// `loadfile` sent: until mpv has taken it into account, it still reports itself as idle.
+    loading_since: Option<Instant>,
+    /// Number of `tick`s spent idle (the render context is released after a delay).
+    idle_ticks: u32,
+    /// Images to remove from GPUI's atlas at the next `tick` (which has access to the window).
     images_to_drop: Vec<Arc<RenderImage>>,
     ticks: u32,
     _tasks: Vec<gpui::Task<()>>,
@@ -170,7 +183,7 @@ impl Player {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
-        // mpv signale les nouvelles images et les changements d'état depuis ses threads.
+        // mpv signals new frames and state changes from its own threads.
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
         let wayland = wayland_window(window);
         let (mpv, error) = match Mpv::new(
@@ -186,7 +199,7 @@ impl Player {
         let desktop = mpv.clone().map(desktop::Desktop::start);
         let frames = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
-                // on regroupe les notifications en attente
+                // batch the pending notifications
                 let mut pending = vec![first];
                 while let Ok(c) = rx.try_recv() {
                     pending.push(c);
@@ -222,9 +235,13 @@ impl Player {
                 }
             }
         });
-        // Mémorise la position si l'appli est quittée (reprise au prochain lancement).
+        // Saves the position if the app is quit (resume at the next launch).
         cx.on_app_quit(|this, _| {
             this.stop_jellyfin_blocking();
+            // rendering stops cleanly before the program ends
+            if let Some(m) = &this.mpv {
+                m.shutdown();
+            }
             async {}
         })
         .detach();
@@ -235,7 +252,7 @@ impl Player {
                 this.play_jellyfin((**item).clone(), *start, window, cx)
             }
             crate::browse::BrowseEvent::PlayLocal(source) => {
-                // chemin relatif (glisser-déposer, presse-papiers) → absolu
+                // relative path (drag and drop, clipboard) → absolute
                 let source = if crate::recent::is_url(source) {
                     source.clone()
                 } else {
@@ -256,7 +273,7 @@ impl Player {
         .detach();
 
         if let Err(e) = shaders::install() {
-            eprintln!("Extraction des shaders impossible : {e}");
+            eprintln!("Could not extract shaders: {e}");
         }
         let active_shaders = shaders::load_active();
         if let Some(m) = &mpv
@@ -297,8 +314,6 @@ impl Player {
             flash_seq: 0,
             osd: None,
             should_move: false,
-            windowed_size: None,
-            was_fullscreen: false,
             gpu: None,
             desktop,
             browser,
@@ -308,6 +323,12 @@ impl Player {
             file_gen: 0,
             banner_closed: false,
             autoplayed_for: None,
+            ended_naturally: false,
+            eof_gen: 0,
+            error_gen: 0,
+            last_local: None,
+            loading_since: None,
+            idle_ticks: 0,
             images_to_drop: Vec::new(),
             ticks: 0,
             _tasks: vec![frames, ticker],
@@ -316,7 +337,7 @@ impl Player {
         if args.iter().any(|a| a == "--fullscreen" || a == "-f") {
             window.toggle_fullscreen();
         }
-        // --jellyfin-play <id> [secondes] : lit directement un élément du serveur
+        // --jellyfin-play <id> [seconds]: plays a server item directly
         if let Some(i) = args.iter().position(|a| a == "--jellyfin-play")
             && let Some(id) = args.get(i + 1)
         {
@@ -333,7 +354,7 @@ impl Player {
     }
 
     fn show_new_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // mode direct : la sous-surface vidéo a bougé, GPUI doit valider sa position
+        // direct mode: the video subsurface has moved, GPUI must commit its position
         if self.mpv.as_ref().is_some_and(|m| m.is_direct()) {
             window.refresh();
             return;
@@ -341,7 +362,7 @@ impl Player {
         let Some(f) = self.mpv.as_ref().and_then(|m| m.take_frame()) else { return };
         let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) else { return };
         let new = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
-        // Libère la texture GPU de la frame précédente.
+        // Frees the GPU texture of the previous frame.
         if let Some(old) = self.frame.replace(new) {
             cx.drop_image(old, Some(window));
         }
@@ -355,28 +376,28 @@ impl Player {
         }
     }
 
-    /// Appelé toutes les 150 ms : relit l'état de mpv, gère l'auto-masquage.
+    /// Called every 150 ms: re-reads mpv's state, handles auto-hiding.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ticks = self.ticks.wrapping_add(1);
         for img in std::mem::take(&mut self.images_to_drop) {
             cx.drop_image(img, Some(window));
         }
-        let fullscreen = window.is_fullscreen();
-        if fullscreen != self.was_fullscreen {
-            self.was_fullscreen = fullscreen;
-            if !fullscreen
-                && let Some(size) = self.windowed_size
-                && window.viewport_size() != size
-            {
-                window.resize(size);
+        // PLAYER_UI=quitat:<s> (diagnostic): quits normally after <s> seconds
+        if debug_ui_value("quitat:").is_some_and(|at| self.ticks as f64 * 0.15 >= at) {
+            cx.quit();
+        }
+        // PLAYER_UI=fscycle[,maxfirst] (diagnostic): maximises, then enters and leaves fullscreen
+        if debug_ui("fscycle") {
+            match self.ticks {
+                10 if debug_ui("maxfirst") => window.zoom_window(),
+                25 | 45 => window.toggle_fullscreen(),
+                _ => {}
             }
-        } else if !fullscreen && !window.is_maximized() {
-            self.windowed_size = Some(window.viewport_size());
         }
         let mut changed = false;
 
         changed |= self.sync_state(window, cx);
-        // PLAYER_UI (captures de vérification) : menu, statistiques, survol de la barre
+        // PLAYER_UI (verification screenshots): menu, statistics, seek bar hover
         if !self.st.idle && self.ticks == 20 {
             if debug_ui("menu") {
                 self.menu = Menu::Main;
@@ -384,21 +405,19 @@ impl Player {
             if debug_ui("stats") && !self.show_stats {
                 self.show_stats = true;
             }
-            // pauseat:<s> : pause sur une image précise (comparaison de rendus)
-            if let Some(t) = std::env::var("PLAYER_UI").ok().and_then(|v| {
-                v.split(',').find_map(|p| p.strip_prefix("pauseat:").and_then(|t| t.parse::<f64>().ok()))
-            }) && let Some(m) = &self.mpv
+            // pauseat:<s>: pauses on a precise frame (render comparison)
+            if let Some(t) = debug_ui_value("pauseat:")
+                && let Some(m) = &self.mpv
             {
                 m.set_flag("pause", true);
                 let _ = m.command(&["seek", &format!("{t}"), "absolute+exact"]);
             }
             changed = true;
         }
-        if let Some(f) = std::env::var("PLAYER_UI")
-            .ok()
-            .and_then(|v| v.split(',').find_map(|p| p.strip_prefix("seek:").and_then(|f| f.parse::<f32>().ok())))
-            && !self.st.idle
+        if !self.st.idle
+            && let Some(f) = debug_ui_value("seek:")
         {
+            let f = f as f32;
             let b = self.seek_bounds.get();
             if b.size.width > px(0.) {
                 self.seek_hover_x = Some(b.origin.x + b.size.width * f);
@@ -406,7 +425,18 @@ impl Player {
             }
         }
         self.jellyfin_tick(cx);
-        self.autoplay_next(window, cx);
+
+        // Idle for a while: mpv's render context is released (OpenGL, CUDA).
+        if self.st.idle {
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+            if self.idle_ticks == RELEASE_RENDER_AFTER_TICKS
+                && let Some(m) = &self.mpv
+            {
+                m.release_render();
+            }
+        } else {
+            self.idle_ticks = 0;
+        }
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
             self.update_stats(window);
@@ -434,14 +464,18 @@ impl Player {
         }
     }
 
-    /// Recopie l'état de mpv (tenu à jour par ses notifications, sans appel à mpv).
-    /// Renvoie `true` s'il faut redessiner : la position n'est prise en compte qu'à la
-    /// seconde près, et seulement si les contrôles sont visibles.
+    /// Copies mpv's state (kept up to date by its notifications, without calling mpv).
+    /// Returns `true` if a redraw is needed: the position only counts to the nearest
+    /// second, and only if the controls are visible.
     fn sync_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(m) = self.mpv.clone() else { return false };
         let ps = m.state();
+        // `loadfile` just sent: mpv may not have left idle yet
+        if !ps.idle || self.loading_since.is_some_and(|t| t.elapsed() > LOAD_GRACE) {
+            self.loading_since = None;
+        }
         let st = Status {
-            idle: ps.idle,
+            idle: ps.idle && self.loading_since.is_none(),
             pos: ps.pos,
             duration: ps.duration,
             paused: ps.paused,
@@ -453,15 +487,26 @@ impl Player {
             video_ready: ps.video_ready,
             cache_end: ps.cache_end,
         };
+        if ps.eof_gen != self.eof_gen {
+            self.eof_gen = ps.eof_gen;
+            self.ended_naturally = true;
+        }
+        if ps.error_gen != self.error_gen {
+            self.error_gen = ps.error_gen;
+            self.playback_failed(ps.error, cx);
+        }
         if st.idle && !self.st.idle {
             self.clear_frame(window, cx);
-            self.stop_jellyfin(cx);
+            // played to the end: the next episode follows on, otherwise back to the catalogue
+            if !(std::mem::take(&mut self.ended_naturally) && self.autoplay_next(window, cx)) {
+                self.stop_jellyfin(cx);
+            }
         }
         if ps.tracks_gen != self.tracks_gen {
             self.tracks_gen = ps.tracks_gen;
             self.tracks = m.tracks();
         }
-        // cache arrière : recalculé à chaque fichier, puis toutes les ~5 s (débit estimé)
+        // back cache: recomputed for each file, then every ~5 s (estimated bitrate)
         if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
             self.file_gen = ps.file_gen;
             m.limit_back_cache();
@@ -500,13 +545,15 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         self.stop_jellyfin(cx);
         self.clear_frame(window, cx);
-        // fichier local : la bibliothèque est inconnue, les shaders s'appliquent
+        // local file: the library is unknown, shaders apply
         self.apply_playback_prefs(&m, true, window);
+        self.ended_naturally = false;
         match m.load(source) {
             Ok(()) => {
                 self.error = None;
                 self.retry = None;
-                self.st.idle = false;
+                self.last_local = Some(source.to_string());
+                self.mark_loading();
             }
             Err(e) => {
                 self.error = Some(e.into());
@@ -520,9 +567,9 @@ impl Player {
 }
 
 impl Player {
-    /// Préférences appliquées à chaque nouvelle lecture : langues, sous-titres, vitesse,
-    /// reprise (fichiers locaux), shaders, plein écran, statistiques.
-    /// `shaders` : la vidéo a droit aux shaders (option « Animés seulement »).
+    /// Preferences applied to each new playback: languages, subtitles, speed,
+    /// resume (local files), shaders, fullscreen, statistics.
+    /// `shaders`: the video is eligible for shaders ("Animés seulement" option).
     pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, shaders: bool, window: &mut Window) {
         use crate::prefs::SubPref;
         let p = crate::prefs::get();
@@ -531,7 +578,7 @@ impl Player {
             SubPref::None => ("fr,fre,fra,en,eng", "no", "default", "yes"),
             SubPref::French => ("fr,fre,fra,en,eng", "auto", "default", "yes"),
             SubPref::English => ("en,eng,fr,fre,fra", "auto", "default", "yes"),
-            // seulement les passages traduits (piste « forcée ») dans la langue de l'audio
+            // only the translated passages ("forced" track) in the audio language
             SubPref::ForcedOnly => (p.audio_lang.mpv_alang(), "auto", "no", "always"),
         };
         m.set_string("slang", slang);
@@ -551,35 +598,70 @@ impl Player {
         }
     }
 
-    /// Fin d'un épisode : l'épisode suivant démarre (préférence « Enchaîner »).
-    fn autoplay_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ended = self.mpv.as_ref().is_some_and(|m| m.state().eof);
-        if !ended || !crate::prefs::get().autoplay_next {
-            return;
+    /// A `loadfile` has just been sent to mpv: the player is no longer idle.
+    pub(super) fn mark_loading(&mut self) {
+        self.st.idle = false;
+        self.idle_ticks = 0;
+        self.loading_since = Some(Instant::now());
+    }
+
+    /// mpv gave up playback on an error (unreadable file, dropped stream…):
+    /// error dialog, with what is needed to retry at the last position.
+    fn playback_failed(&mut self, detail: String, cx: &mut Context<Self>) {
+        self.retry = match &self.jellyfin {
+            Some(j) => Some(Retry::Jellyfin(Box::new(j.item.clone()), j.last_pos)),
+            None => self.last_local.clone().map(Retry::Local),
+        };
+        self.error = Some(detail.into());
+        cx.notify();
+    }
+
+    /// End of an episode: the next episode starts ("Enchaîner" preference).
+    /// Returns `true` if a playback was started.
+    fn autoplay_next(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !crate::prefs::get().autoplay_next {
+            return false;
         }
-        let Some(j) = self.jellyfin.as_ref() else { return };
-        let Some(next) = j.next_episode.clone() else { return };
+        let Some(j) = self.jellyfin.as_ref() else { return false };
+        let Some(next) = j.next_episode.clone() else { return false };
         if self.autoplayed_for.as_deref() == Some(j.item.id.as_str()) {
-            return;
+            return false;
         }
         self.autoplayed_for = Some(j.item.id.clone());
-        // la position finale est envoyée au serveur (épisode marqué vu) par stop_jellyfin
+        // the final position is sent to the server (episode marked watched) by stop_jellyfin
+        // (mpv's duration may already have dropped to 0: then the record's, otherwise the
+        // last known position, close to the end)
         let duration = self.st.duration;
         if let Some(j) = &mut self.jellyfin {
-            j.last_pos = duration;
+            let end = if duration > 0. { duration } else { j.item.runtime_secs().unwrap_or(0.) };
+            if end > 0. {
+                j.last_pos = end;
+            }
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
         self.play_jellyfin(next, start, window, cx);
+        true
     }
 }
 
-/// `PLAYER_UI=controls,menu,stats,seek:0.4` : états d'interface forcés, pour vérifier
-/// le rendu par des captures d'écran (sans souris).
-fn debug_ui(flag: &str) -> bool {
-    std::env::var("PLAYER_UI").is_ok_and(|v| v.split(',').any(|p| p == flag))
+/// `PLAYER_UI` (read only once: these functions are called on every `tick`).
+fn debug_ui_spec() -> &'static str {
+    static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| std::env::var("PLAYER_UI").unwrap_or_default())
 }
 
-/// Pointeurs Wayland de la fenêtre GPUI, pour y attacher la sous-surface vidéo.
+/// `PLAYER_UI=controls,menu,stats,seek:0.4`: forced interface states, to check
+/// the rendering with screenshots (without a mouse).
+fn debug_ui(flag: &str) -> bool {
+    debug_ui_spec().split(',').any(|p| p == flag)
+}
+
+/// Numeric value of a `PLAYER_UI` setting (`seek:0.4`, `pauseat:12`).
+fn debug_ui_value(prefix: &str) -> Option<f64> {
+    debug_ui_spec().split(',').find_map(|p| p.strip_prefix(prefix)?.parse().ok())
+}
+
+/// Wayland pointers of the GPUI window, to attach the video subsurface to it.
 fn wayland_window(window: &Window) -> Option<crate::mpv::WaylandWindow> {
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     let RawWindowHandle::Wayland(w) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {

@@ -1,6 +1,6 @@
-//! Composants de base du design « Lantern » : boutons, puces, contrôle segmenté,
-//! interrupteur, étiquettes, barres d'avancement. États : survol (accent ×1,14,
-//! fond éclairci ailleurs), appui (accent ×0,86), désactivé (opacité 38 %).
+//! Base components of the "Lantern" design: buttons, chips, segmented control,
+//! toggle, tags, progress bars. States: hover (accent ×1.14,
+//! lightened background elsewhere), pressed (accent ×0.86), disabled (38% opacity).
 
 use gpui::{
     AnimationExt, Div, FontWeight, Hsla, MouseButton, SharedString, Stateful, Svg, Transformation, div, percentage,
@@ -18,15 +18,15 @@ pub fn icon(i: Icon, sz: f32) -> Svg {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Btn {
-    /// Action principale : fond accent.
+    /// Main action: accent background.
     Primary,
-    /// Fond surface 3.
+    /// Surface 3 background.
     Secondary,
-    /// Texte seul, fond au survol.
+    /// Text only, background on hover.
     Ghost,
 }
 
-/// Bouton texte (40 px de haut, rayon 8), avec une icône facultative.
+/// Text button (40 px high, radius 8), with an optional icon.
 pub fn button(
     id: impl Into<gpui::ElementId>,
     kind: Btn,
@@ -61,7 +61,7 @@ pub fn button(
         .child(label.into())
 }
 
-/// Bouton icône carré (36 px, ou 44 px en lecture).
+/// Square icon button (36 px, or 44 px during playback).
 pub fn icon_button(id: impl Into<gpui::ElementId>, i: Icon, large: bool) -> Stateful<Div> {
     let size = if large { 44. } else { 36. };
     let color = if large { white() } else { c(T2) };
@@ -80,12 +80,12 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, i: Icon, large: bool) -> Stat
         .child(svg().path(i.path()).size(px(if large { 24. } else { 20. })).flex_none())
 }
 
-/// Variante active (icône à l'accent), p.ex. sous-titres activés.
+/// Active variant (icon in the accent color), e.g. subtitles enabled.
 pub fn icon_button_on(id: impl Into<gpui::ElementId>, i: Icon, large: bool, on: bool) -> Stateful<Div> {
     icon_button(id, i, large).when(on, |d| d.text_color(accent()))
 }
 
-/// Puce de filtre (« Non vus », genres).
+/// Filter chip ("Non vus", genres).
 pub fn chip(
     id: impl Into<gpui::ElementId>,
     i: Option<Icon>,
@@ -114,12 +114,12 @@ pub fn chip(
         .child(label.into())
 }
 
-/// Contrôle segmenté : conteneur (fond surface 2) …
+/// Segmented control: container (surface 2 background) …
 pub fn segmented() -> Div {
     div().flex().flex_none().bg(c(S2)).rounded(px(8.)).p(px(3.))
 }
 
-/// … et l'un de ses choix.
+/// … and one of its choices.
 pub fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -136,7 +136,7 @@ pub fn segment(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, o
         .child(label.into())
 }
 
-/// Étiquette (genres) : 24 px, fond blanc à 10 %.
+/// Tag (genres): 24 px, 10% white background.
 pub fn tag(label: impl Into<SharedString>) -> Div {
     div()
         .h(px(24.))
@@ -150,7 +150,7 @@ pub fn tag(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-/// Interrupteur (préférences).
+/// Toggle (preferences).
 pub fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> Stateful<Div> {
     let a = accent();
     div()
@@ -167,7 +167,7 @@ pub fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> Stateful<Div> {
         .child(div().size(px(20.)).rounded(px(10.)).bg(if on { c(0x04181E) } else { c(T1) }))
 }
 
-/// Pastille numérotée (épisodes non vus) ou « vu ».
+/// Numbered badge (unwatched episodes) or "watched".
 pub fn count_badge(n: u32) -> Div {
     div()
         .min_w(px(24.))
@@ -195,7 +195,7 @@ pub fn seen_badge() -> Div {
         .child(icon(Icon::Check, 14.))
 }
 
-/// Barre d'avancement (4 px) ; `track` = couleur du rail.
+/// Progress bar (4 px); `track` = color of the rail.
 pub fn progress(fraction: f32, track: Hsla) -> Div {
     div()
         .h(px(4.))
@@ -205,12 +205,12 @@ pub fn progress(fraction: f32, track: Hsla) -> Div {
         .child(div().h_full().w(relative(fraction.clamp(0., 1.))).rounded(px(2.)).bg(accent()))
 }
 
-/// Sur-titre (« REPRENDRE », sections de la navigation) : petites capitales grasses.
+/// Overline ("REPRENDRE", navigation sections): bold small capitals.
 pub fn overline(text: &str, color: Hsla) -> Div {
     div().text_size(px(11.)).font_weight(FontWeight::EXTRA_BOLD).text_color(color).child(text.to_uppercase())
 }
 
-/// Petit indicateur d'attente (16 px).
+/// Small waiting indicator (16 px).
 pub fn mini_spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
     svg().path(Icon::Spinner.path()).size(px(16.)).flex_none().text_color(accent()).with_animation(
         id,
@@ -219,10 +219,10 @@ pub fn mini_spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
     )
 }
 
-// ------------------------------------------------------------ fenêtre
+// ------------------------------------------------------------ window
 
-/// Bouton de la barre de titre (44 × 38). On stoppe la propagation du clic souris
-/// pour que la barre de titre ne lance pas un déplacement de fenêtre.
+/// Title bar button (44 × 38). We stop the propagation of the mouse click
+/// so that the title bar does not start a window move.
 pub fn window_button(id: &'static str, i: Icon, close: bool) -> Stateful<Div> {
     div()
         .id(id)
