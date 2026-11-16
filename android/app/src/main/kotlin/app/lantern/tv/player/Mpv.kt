@@ -9,6 +9,7 @@
 package app.lantern.tv.player
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +20,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.jdtech.mpv.MPVLib
 import java.io.File
+import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /** A track of the file being played, as mpv sees it. */
 data class Track(
@@ -30,9 +33,14 @@ data class Track(
     val external: String?,
 )
 
-class Mpv(context: Context) : MPVLib.EventObserver {
+class Mpv(private val context: Context) : MPVLib.EventObserver {
     private val lib = MPVLib.create(context) ?: error("libmpv could not be created")
     private val main = Handler(Looper.getMainLooper())
+
+    /** Runs the commands that wait for the network, then the destruction of the player. */
+    private val slow = Executors.newSingleThreadExecutor()
+
+    @Volatile
     private var destroyed = false
 
     // file being opened: between START_FILE and FILE_LOADED (mpv's thread only)
@@ -66,6 +74,24 @@ class Mpv(context: Context) : MPVLib.EventObserver {
     /** Frame rate of the video (0 while unknown), and the surface it is drawn into. */
     private var fps = 0.0
     private var surface: Surface? = null
+
+    /**
+     * The file is opened but kept paused while the screen changes its frame rate: the
+     * picture goes black for a second or two, and what plays meanwhile would be lost.
+     * `holdId` tells the delayed releases of an earlier file from those of this one.
+     */
+    private var holding = false
+    private var holdId = 0
+    private val displays = context.getSystemService(DisplayManager::class.java)
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+
+        // the new mode is set: the TV still needs a moment to lock onto the signal
+        override fun onDisplayChanged(displayId: Int) {
+            if (holding && fps > 0) releaseIn(1200)
+        }
+    }
 
     init {
         // the font of the subtitles: Android has no font lookup mpv can use
@@ -101,6 +127,7 @@ class Mpv(context: Context) : MPVLib.EventObserver {
         }
         lib.init()
         lib.addObserver(this)
+        displays?.registerDisplayListener(displayListener, main)
         // (as whole seconds: one event per second instead of one per frame)
         lib.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_INT64)
         lib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
@@ -134,18 +161,15 @@ class Mpv(context: Context) : MPVLib.EventObserver {
     override fun eventProperty(property: String, value: Double) {
         when (property) {
             "duration" -> ui { duration = value }
-            "container-fps" -> ui {
-                fps = value
-                matchFrameRate()
-            }
+            "container-fps" -> ui { frameRateKnown(value) }
             "video-params/aspect" -> ui { if (value > 0.1) aspect = value.toFloat() }
         }
     }
 
     override fun eventProperty(property: String, value: Boolean) {
         when (property) {
-            "pause" -> ui { paused = value }
-            "paused-for-cache" -> ui { buffering = value || !loaded }
+            "pause" -> ui { if (!holding) paused = value }
+            "paused-for-cache" -> ui { buffering = value || !loaded || holding }
             "eof-reached" -> ui { ended = value }
         }
     }
@@ -166,9 +190,12 @@ class Mpv(context: Context) : MPVLib.EventObserver {
             MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 opened = true
                 readTracks()
+                // (0: no frame rate, an audio file for instance)
+                val rate = lib.getPropertyDouble("container-fps") ?: 0.0
                 ui {
                     loaded = true
-                    buffering = false
+                    buffering = holding
+                    if (fps <= 0) frameRateKnown(rate)
                 }
             }
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
@@ -213,6 +240,44 @@ class Mpv(context: Context) : MPVLib.EventObserver {
         }
     }
 
+    /** The frame rate of the opened file is known: the screen is asked to follow. */
+    private fun frameRateKnown(value: Double) {
+        fps = value
+        matchFrameRate()
+        // no change of mode to wait for: plays at once; otherwise once it is done
+        // (or after a moment, should the system decide not to change)
+        if (holding) releaseIn(if (modeSwitchExpected()) 2500 else 0)
+    }
+
+    /**
+     * `true` when asking for the video's frame rate will make the screen change its mode
+     * with a visible interruption: the user allows it, the current mode does not suit
+     * the video, and another one does.
+     */
+    private fun modeSwitchExpected(): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT < 31 || fps < 1) return false
+        if (displays?.matchContentFrameRateUserPreference != DisplayManager.MATCH_CONTENT_FRAMERATE_ALWAYS) return false
+        val display = context.display ?: return false
+        // (a multiple suits too: 30 images per second on a 60 Hz screen)
+        fun suits(rate: Float) = (1..4).any { abs(rate - it * fps) < 0.02 * it }
+        val mode = display.mode
+        !suits(mode.refreshRate) && display.supportedModes.any {
+            it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight && suits(it.refreshRate)
+        }
+    }.getOrDefault(false)
+
+    /** Starts the playback held by `load`, in `delay` milliseconds at the latest. */
+    private fun releaseIn(delay: Long) {
+        val id = holdId
+        main.postDelayed({
+            if (!destroyed && holding && id == holdId) {
+                holding = false
+                buffering = !loaded
+                lib.setPropertyBoolean("pause", false)
+            }
+        }, delay)
+    }
+
     /** Playback statistics (label, value), read from mpv. Slow: call off the main thread. */
     fun stats(): List<Pair<String, String>> {
         if (destroyed) return emptyList()
@@ -252,13 +317,25 @@ class Mpv(context: Context) : MPVLib.EventObserver {
         subtitle = ""
         duration = 0.0
         tracks = emptyList()
+        paused = false
+        // held until the frame rate of the video is known and the screen has followed
+        holding = true
+        holdId++
+        releaseIn(6000)
         lib.setOptionString("start", if (start > 1) "%.2f".format(java.util.Locale.ROOT, start) else "none")
-        lib.setPropertyBoolean("pause", false)
+        lib.setPropertyBoolean("pause", true)
         lib.command(arrayOf("loadfile", url))
     }
 
     fun pause(value: Boolean) {
-        if (!destroyed) lib.setPropertyBoolean("pause", value)
+        if (destroyed) return
+        // (the user decides: the playback is no longer held)
+        if (holding) {
+            holding = false
+            buffering = !loaded
+            paused = value
+        }
+        lib.setPropertyBoolean("pause", value)
     }
 
     fun seekTo(secs: Double) {
@@ -278,9 +355,15 @@ class Mpv(context: Context) : MPVLib.EventObserver {
         if (!destroyed) lib.setPropertyString("sid", id?.toString() ?: "no")
     }
 
-    /** Adds a subtitle delivered as a separate file, and shows it once it is loaded. */
+    /**
+     * Adds a subtitle delivered as a separate file, and shows it once it is loaded. mpv
+     * only answers once the file is downloaded, and the server may take several seconds
+     * to extract it from the video: never from the main thread.
+     */
     fun addSubtitle(url: String, title: String, language: String) {
-        if (!destroyed) lib.command(arrayOf("sub-add", url, "select", title, language))
+        slow.execute {
+            if (!destroyed) runCatching { lib.command(arrayOf("sub-add", url, "select", title, language)) }
+        }
     }
 
     // ------------------------------------------------------------ surface
@@ -313,9 +396,13 @@ class Mpv(context: Context) : MPVLib.EventObserver {
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        displays?.unregisterDisplayListener(displayListener)
         lib.removeObserver(this)
         runCatching { lib.setPropertyString("vo", "null") }
         runCatching { lib.detachSurface() }
-        lib.destroy()
+        // (ends the playback at once, and with it a subtitle download still in progress)
+        runCatching { lib.command(arrayOf("stop")) }
+        slow.execute { lib.destroy() }
+        slow.shutdown()
     }
 }

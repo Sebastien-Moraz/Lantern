@@ -31,6 +31,9 @@ class LanternApp : Application() {
 sealed class Screen {
     /** Card that had the focus, given back when the screen is shown again. */
     var focusKey: String? = null
+
+    /** The screen is shown again and `focusKey` has not got the focus back yet. */
+    var restoring = false
 }
 
 class HomeScreen : Screen() {

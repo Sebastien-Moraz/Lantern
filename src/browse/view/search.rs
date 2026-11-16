@@ -57,10 +57,9 @@ impl Browser {
             })
             .collect();
 
-        div()
+        let page = div()
             .id("search")
             .size_full()
-            .overflow_y_scroll()
             .px(px(PAD_X))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
@@ -76,7 +75,7 @@ impl Browser {
                     .text_color(secondary())
                     .child(s)
             }))
-            .child(div().flex().flex_col().gap(px(ROW_GAP)).children(rows))
-            .into_any_element()
+            .child(div().flex().flex_col().gap(px(ROW_GAP)).children(rows));
+        self.scrolling(page, cx)
     }
 }

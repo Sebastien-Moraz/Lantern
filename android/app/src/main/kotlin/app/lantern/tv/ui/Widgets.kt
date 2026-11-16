@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -51,9 +52,17 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -61,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -154,7 +164,15 @@ fun Modifier.screenFocus(screen: Screen, key: String, default: Boolean = false, 
             runCatching { requester.requestFocus() }
         }
     }
-    return this.focusRequester(requester).onFocusChanged { if (it.isFocused) screen.focusKey = key }
+    return this.focusRequester(requester).onFocusChanged {
+        // a screen being replaced by another one still sees its focus move, when the
+        // focused control is removed: only the screen on display records it
+        if (!it.isFocused || App.stack.lastOrNull() !== screen) return@onFocusChanged
+        // shown again: the system first gives the focus to the first control of the
+        // screen, which must not replace the one to give it back to
+        if (key == screen.focusKey) screen.restoring = false
+        if (!screen.restoring || screen.focusKey == null) screen.focusKey = key
+    }
 }
 
 /** A control the remote can reach: grows and gets a white border when focused. */
@@ -181,7 +199,7 @@ fun Focusable(
                 scaleY = zoom
             }
             .clip(shape)
-            .border(2.dp, if (focused) T1 else Color.Transparent, shape)
+            .then(if (focused) Modifier.border(2.dp, T1, shape) else Modifier)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
         content = { content(focused) },
     )
@@ -208,7 +226,11 @@ fun PillButton(
     }
 }
 
-/** Text field: pressing OK on it opens the on-screen keyboard. */
+/**
+ * Text field: pressing OK on it opens the on-screen keyboard. The arrows leave the
+ * field (a text field would otherwise keep them for its cursor): up and down always,
+ * left and right once the cursor is at that end of the text.
+ */
 @Composable
 fun Field(
     value: String,
@@ -221,9 +243,16 @@ fun Field(
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(8.dp)
+    val focus = LocalFocusManager.current
+    // (the text with its cursor; `value` may also be changed from outside)
+    var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    if (field.text != value) field = TextFieldValue(value, TextRange(value.length))
     BasicTextField(
-        value = value,
-        onValueChange = onChange,
+        value = field,
+        onValueChange = {
+            field = it
+            if (it.text != value) onChange(it.text)
+        },
         singleLine = true,
         textStyle = TextStyle(color = T1, fontSize = 16.sp, fontFamily = figtree()),
         cursorBrush = SolidColor(ACCENT),
@@ -237,7 +266,19 @@ fun Field(
             imeAction = ImeAction.Done,
         ),
         keyboardActions = KeyboardActions(onDone = { onDone() }),
-        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        modifier = modifier
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent {
+                val direction = when (it.key) {
+                    Key.DirectionUp -> FocusDirection.Up
+                    Key.DirectionDown -> FocusDirection.Down
+                    Key.DirectionLeft if field.selection.max == 0 -> FocusDirection.Left
+                    Key.DirectionRight if field.selection.min == field.text.length -> FocusDirection.Right
+                    else -> return@onPreviewKeyEvent false
+                }
+                if (it.type == KeyEventType.KeyDown) focus.moveFocus(direction)
+                true
+            },
         decorationBox = { inner ->
             Box(
                 Modifier
@@ -313,6 +354,25 @@ private fun BoxScope.PlayedMark(item: Item) {
     }
 }
 
+private val PLACEHOLDER = ColorPainter(S2)
+
+/**
+ * Image filling a card; a plain surface while it loads or when there is none (drawn in
+ * its place, not under it: every layer of a card is filled again at each frame of a scroll).
+ */
+@Composable
+private fun CardImage(url: String?) {
+    AsyncImage(
+        url,
+        null,
+        Modifier.fillMaxSize(),
+        placeholder = PLACEHOLDER,
+        error = PLACEHOLDER,
+        fallback = PLACEHOLDER,
+        contentScale = ContentScale.Crop,
+    )
+}
+
 val POSTER_W = 112.dp
 val LANDSCAPE_W = 204.dp
 
@@ -321,8 +381,7 @@ val LANDSCAPE_W = 204.dp
 fun PosterCard(item: Item, modifier: Modifier = Modifier, onFocus: () -> Unit = {}, onClick: () -> Unit) {
     Column(modifier.width(POSTER_W)) {
         Focusable(onClick, Modifier.size(POSTER_W, POSTER_W * 1.5f), onFocus = onFocus) {
-            Box(Modifier.fillMaxSize().background(S2))
-            AsyncImage(App.client.posterUrl(item), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            CardImage(App.client.posterUrl(item))
             PlayedMark(item)
             CardProgress(item.progress)
         }
@@ -343,8 +402,7 @@ fun LandscapeCard(
 ) {
     Column(modifier.width(LANDSCAPE_W)) {
         Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), onFocus = onFocus) {
-            Box(Modifier.fillMaxSize().background(S2))
-            AsyncImage(App.client.landscapeUrl(item), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            CardImage(App.client.landscapeUrl(item))
             PlayedMark(item)
             CardProgress(item.progress)
         }

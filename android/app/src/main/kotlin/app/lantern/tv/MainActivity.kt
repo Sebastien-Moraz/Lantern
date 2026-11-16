@@ -9,6 +9,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,6 +25,7 @@ import app.lantern.tv.ui.Library
 import app.lantern.tv.ui.Login
 import app.lantern.tv.ui.Player
 import app.lantern.tv.ui.Search
+import kotlinx.coroutines.delay
 
 /** Changes each time the catalogue may have changed (playback ended, "watched" toggled). */
 var catalogueVersion by mutableIntStateOf(0)
@@ -72,6 +75,15 @@ private fun Root() {
     // (the player draws nothing behind the video: no background)
     Box(Modifier.fillMaxSize().background(if (screen is PlayerScreen) androidx.compose.ui.graphics.Color.Transparent else BG)) {
         key(screen) {
+            if (screen != null) {
+                // covered by another screen, then shown again: its focus is to be given back
+                // (given up after a moment: the control may be gone)
+                DisposableEffect(Unit) { onDispose { screen.restoring = true } }
+                LaunchedEffect(Unit) {
+                    delay(800)
+                    screen.restoring = false
+                }
+            }
             when (screen) {
                 null -> Login()
                 is HomeScreen -> Home(screen)

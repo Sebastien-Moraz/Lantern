@@ -130,8 +130,11 @@ pub struct Browser {
     /// Scroll of a library's grid (scrollbar on the right).
     pub(crate) grid_scroll: gpui::UniformListScrollHandle,
     /// Scrollbar drag in progress: offset between the mouse and the top of the thumb.
-    pub(crate) scroll_drag: Option<gpui::Pixels>,
-    /// Scroll position of the home rows.
+    pub(crate) scroll_drag: Option<(gpui::ScrollHandle, gpui::Pixels)>,
+    /// Scrollbar drawn by the last render, with the height of the scrolled area and
+    /// the maximum scroll it was drawn from.
+    pub(crate) scrollbar_shown: std::cell::RefCell<Option<(gpui::ScrollHandle, (f32, f32))>>,
+    /// Scroll position of the pages and of the home rows.
     row_scroll: std::cell::RefCell<std::collections::HashMap<String, gpui::ScrollHandle>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<gpui::Task<()>>,
@@ -222,6 +225,7 @@ impl Browser {
             row_scroll: Default::default(),
             grid_scroll: gpui::UniformListScrollHandle::new(),
             scroll_drag: None,
+            scrollbar_shown: Default::default(),
             main_width: Default::default(),
             scale: std::cell::Cell::new(1.),
             local_only: false,
@@ -250,6 +254,14 @@ impl Browser {
     /// New grid: back to the top.
     fn reset_grid_scroll(&self) {
         self.grid_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
+    }
+
+    /// New page: back to the top (the handle may have served a page left earlier).
+    fn reset_page_scroll(&self) {
+        let key = format!("page-{}", self.stack.len());
+        if let Some(handle) = self.row_scroll.borrow().get(&key) {
+            handle.set_offset(gpui::Point::default());
+        }
     }
 
     fn client(&self) -> Option<Client> {
@@ -519,6 +531,7 @@ impl Browser {
         self.images.cancel_pending();
         self.nav_gen += 1;
         self.stack.push(page);
+        self.reset_page_scroll();
         cx.notify();
     }
 
@@ -771,6 +784,7 @@ impl Browser {
                 if let Some(Page::Search { results, loading }) = this.stack.last_mut() {
                     *loading = false;
                     *results = r.unwrap_or_default();
+                    this.reset_page_scroll(); // new results: back to the top
                 }
             },
         );
@@ -839,6 +853,9 @@ impl Browser {
                 self.pref_shaders = crate::shaders::load_active();
                 self.stack.push(Page::Prefs);
             }
+        }
+        if !self.stack.is_empty() {
+            self.reset_page_scroll();
         }
         cx.notify();
     }

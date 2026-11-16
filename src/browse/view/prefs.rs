@@ -308,10 +308,9 @@ impl Browser {
                 }),
         );
 
-        div()
+        let page = div()
             .id("prefs")
             .size_full()
-            .overflow_y_scroll()
             .px(px(PAD_X))
             .pt(px(PAD_TOP))
             .pb(px(PAD_BOTTOM))
@@ -343,7 +342,7 @@ impl Browser {
                     .child(interface)
                     .child(div().mt_8().mb_3().child(section_title("Serveur")))
                     .child(server),
-            )
-            .into_any_element()
+            );
+        self.scrolling(page, cx)
     }
 }

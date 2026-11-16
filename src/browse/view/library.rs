@@ -1,10 +1,7 @@
 //! Library: title and number of titles, sort (name, date added, year, direction),
 //! filters (unwatched, genres), poster grid loaded as you scroll.
 
-use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Pixels, SharedString, Window, div, prelude::*, px,
-    uniform_list,
-};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
 
 use super::shell::thousands;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
@@ -30,81 +27,7 @@ pub(super) fn grid_row_height(card: f32) -> f32 {
     card * 1.5 + 8. + 20. + 17. + ROW_GAP
 }
 
-/// Width of the scrollbar's clickable area, and minimum height of the thumb.
-const SCROLLBAR_W: f32 = 14.;
-const THUMB_MIN_H: f32 = 48.;
-
-/// Geometry of the grid's scrollbar: (top of the track, height of the
-/// track, top of the thumb within the track, height of the thumb, maximum scroll).
-fn scrollbar_geometry(handle: &gpui::ScrollHandle) -> Option<(Pixels, f32, f32, f32, f32)> {
-    let bounds = handle.bounds();
-    let view_h = bounds.size.height / px(1.);
-    let max = handle.max_offset().height / px(1.);
-    if view_h <= 0. || max <= 1. {
-        return None; // everything fits on screen (or not measured yet)
-    }
-    let thumb_h = (view_h * view_h / (view_h + max)).max(THUMB_MIN_H).min(view_h);
-    let at = (-(handle.offset().y / px(1.)) / max).clamp(0., 1.);
-    Some((bounds.origin.y, view_h, at * (view_h - thumb_h), thumb_h, max))
-}
-
 impl Browser {
-    /// Scrollbar to the right of the grid: a thumb to drag; a click in the
-    /// track brings the thumb there.
-    fn grid_scrollbar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let handle = self.grid_scroll.0.borrow().base_handle.clone();
-        let (_, _, thumb_top, thumb_h, _) = scrollbar_geometry(&handle)?;
-        let dragging = self.scroll_drag.is_some();
-        Some(
-            div()
-                .id("grid-scrollbar")
-                .occlude()
-                .group("grid-scrollbar")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(4.))
-                .w(px(SCROLLBAR_W))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        let handle = this.grid_scroll.0.borrow().base_handle.clone();
-                        let Some((track_top, _, thumb_top, thumb_h, _)) = scrollbar_geometry(&handle) else { return };
-                        let y = (e.position.y - track_top) / px(1.);
-                        // on the thumb: hold it where it was grabbed; elsewhere in the
-                        // track: it centers itself under the mouse
-                        let grab =
-                            if (thumb_top..thumb_top + thumb_h).contains(&y) { y - thumb_top } else { thumb_h / 2. };
-                        this.scroll_drag = Some(px(grab));
-                        this.drag_grid_scrollbar(e.position.y, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(thumb_top))
-                        .right(px(3.))
-                        .w(px(6.))
-                        .h(px(thumb_h))
-                        .rounded(px(3.))
-                        .bg(gpui::white().opacity(if dragging { 0.5 } else { 0.22 }))
-                        .group_hover("grid-scrollbar", |s| s.bg(gpui::white().opacity(0.5))),
-                ),
-        )
-    }
-
-    /// Scrollbar drag: the grid follows the mouse (`y` coordinate in the window).
-    pub(in crate::browse) fn drag_grid_scrollbar(&mut self, y: Pixels, cx: &mut Context<Self>) {
-        let Some(grab) = self.scroll_drag else { return };
-        let handle = self.grid_scroll.0.borrow().base_handle.clone();
-        let Some((track_top, view_h, _, thumb_h, max)) = scrollbar_geometry(&handle) else { return };
-        let room = (view_h - thumb_h).max(1.);
-        let at = (((y - track_top - grab) / px(1.)) / room).clamp(0., 1.);
-        handle.set_offset(gpui::point(handle.offset().x, px(-at * max)));
-        cx.notify();
-    }
-
     pub(super) fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Library { lib, items, total, loading, query, genres }) = self.stack.last() else {
             return div().into_any_element();
@@ -249,7 +172,8 @@ impl Browser {
             .track_scroll(self.grid_scroll.clone())
             .size_full()
             .pb(px(PAD_BOTTOM));
-            div().flex_1().min_h_0().relative().child(grid).children(self.grid_scrollbar(cx)).into_any_element()
+            let handle = self.grid_scroll.0.borrow().base_handle.clone();
+            div().flex_1().min_h_0().relative().child(grid).children(self.scrollbar(&handle, cx)).into_any_element()
         };
 
         div().size_full().flex().flex_col().child(header).child(body).into_any_element()

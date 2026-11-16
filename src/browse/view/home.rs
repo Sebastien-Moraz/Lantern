@@ -20,7 +20,7 @@ impl Browser {
         let hero = self.home.resume.first().or(self.home.next_up.first()).cloned();
         // Rows still far below the bottom of the window do not load their images.
         // Estimated heights (title + cards + texts): the one-screen margin absorbs the difference.
-        let scroll = self.scroll_handle("home");
+        let scroll = self.page_scroll();
         let limit = -(scroll.offset().y / px(1.)) + 2. * (window.viewport_size().height / px(1.));
         let mut top = if hero.is_some() { HERO_H } else { 0. };
         let mut on_screen = |thumbs: bool, items: &[Item]| {
@@ -41,14 +41,12 @@ impl Browser {
             let title = format!("Ajouts récents — {}", lib.name);
             rows.extend(self.row(&key, title, items, false, Some(lib.clone()), visible, cx));
         }
-        div()
+        let page = div()
             .id("home")
             .size_full()
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
             .children(hero.map(|h| self.hero_banner(&h, cx)))
-            .child(div().px(px(PAD_X)).pb(px(PAD_BOTTOM)).children(rows))
-            .into_any_element()
+            .child(div().px(px(PAD_X)).pb(px(PAD_BOTTOM)).children(rows));
+        self.scrolling(page, cx)
     }
 
     /// Home header: backdrop, gradients, title, progress, Resume / Details.

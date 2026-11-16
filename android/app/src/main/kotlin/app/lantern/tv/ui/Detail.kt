@@ -156,7 +156,12 @@ private fun Seasons(screen: DetailScreen, series: Item) {
                     val current = season.id == screen.season
                     Focusable({
                         screen.season = season.id
-                        scope.launch { attempt { screen.episodes = App.client.episodes(series.id, season.id) } }
+                        scope.launch {
+                            attempt {
+                                screen.episodes = App.client.episodes(series.id, season.id)
+                                screen.episodeRow.scrollToItem(0)
+                            }
+                        }
                     }, Modifier.screenFocus(screen, "season|${season.id}"), scale = 1.04f) { focused ->
                         Box(Modifier.background(if (focused) T1 else if (current) S3 else Color(0x1FFFFFFF)).padding(horizontal = 14.dp, vertical = 7.dp)) {
                             Txt(season.name, size = 13.sp, weight = FontWeight.SemiBold, color = if (focused) BG else if (current) T1 else T2, maxLines = 1)

@@ -2,7 +2,7 @@
 // additions). The upper part of the screen describes the card that has the focus.
 package app.lantern.tv.ui
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
@@ -28,12 +28,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -55,6 +57,7 @@ import app.lantern.tv.jellyfin.Item
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Loads the rows of the home page (all requests at the same time). */
@@ -88,6 +91,14 @@ fun openItem(item: Item, play: Boolean = false) {
 @Composable
 fun Home(screen: HomeScreen) {
     var focused by remember { mutableStateOf<Item?>(null) }
+    // The card described in the upper part of the screen: the focused one, once the
+    // focus rests on it. Changing the large backdrop at every step of a held key
+    // would cost more than the device's graphics chip can draw in a frame.
+    var described by remember { mutableStateOf<Item?>(null) }
+    LaunchedEffect(focused) {
+        if (described != null) delay(220)
+        if (focused != null) described = focused
+    }
     LaunchedEffect(catalogueVersion) {
         attempt({ screen.error = it }) {
             val data = loadHome()
@@ -96,6 +107,8 @@ fun Home(screen: HomeScreen) {
             if (screen.focusKey !in keys + listOf("search", "signout")) screen.focusKey = null
             screen.error = null
             screen.data = data
+            // (nothing described yet, the focus being in the top bar: the first card)
+            if (described == null) described = data.rows.firstOrNull()?.items?.firstOrNull()
         }
     }
 
@@ -106,10 +119,10 @@ fun Home(screen: HomeScreen) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        Backdrop(focused)
+        Backdrop(described)
         Column(Modifier.fillMaxSize()) {
             TopBar(screen, data)
-            Hero(focused, Modifier.height(168.dp))
+            Hero(described, Modifier.height(168.dp))
             if (data.rows.isEmpty()) {
                 Notice("Rien à afficher pour l'instant : choisis une bibliothèque.")
             }
@@ -135,21 +148,44 @@ fun Home(screen: HomeScreen) {
     }
 }
 
-/** Backdrop of the focused item, in the upper right part, fading into the page. */
+/**
+ * Backdrop of the described item, in the upper right part, fading into the page.
+ * A new image fades in over the previous one once it is loaded (the images are drawn
+ * with their own opacity: no intermediate surface for the graphics chip to fill).
+ */
 @Composable
 private fun Backdrop(item: Item?) {
+    val url = item?.let { App.client.backdropUrl(it) }
+    var shown by remember { mutableStateOf<String?>(null) }
+    var incoming by remember { mutableStateOf<String?>(null) }
+    var loaded by remember { mutableStateOf<String?>(null) }
+    val fade = remember { Animatable(0f) }
+    LaunchedEffect(url) {
+        if (url == null) shown = null
+        incoming = url.takeIf { it != shown }
+        fade.snapTo(0f)
+    }
+    LaunchedEffect(incoming, loaded) {
+        val next = incoming ?: return@LaunchedEffect
+        if (loaded != next) return@LaunchedEffect
+        fade.animateTo(1f, tween(300))
+        shown = next
+        incoming = null
+        fade.snapTo(0f)
+    }
     Box(Modifier.fillMaxSize()) {
-        Crossfade(item?.let { App.client.backdropUrl(it) }, animationSpec = tween(350), label = "backdrop") { url ->
-            Box(Modifier.fillMaxSize()) {
-                if (url != null) {
-                    AsyncImage(
-                        url,
-                        null,
-                        Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).height(330.dp),
-                        contentScale = ContentScale.Crop,
-                        alignment = Alignment.TopCenter,
-                    )
-                }
+        for (image in listOfNotNull(shown, incoming)) {
+            // (keyed: the image that has faded in stays in place, without being loaded again)
+            key(image) {
+                AsyncImage(
+                    image,
+                    null,
+                    Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).height(330.dp),
+                    contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter,
+                    alpha = if (image == incoming) fade.value else 1f,
+                    onSuccess = { loaded = image },
+                )
             }
         }
         Box(
@@ -184,11 +220,23 @@ private fun TopBar(screen: HomeScreen, data: HomeData) {
         PillButton("Recherche", { App.open(SearchScreen()) }, Modifier.screenFocus(screen, "search"))
         Spacer(Modifier.weight(1f))
         Txt(App.client.session.userName, size = 13.sp, color = T3)
-        PillButton("Déconnexion", {
-            val client = App.client
-            App.scope.launch { client.logout() }
-            App.signOut()
-        }, Modifier.screenFocus(screen, "signout"))
+        // signing in again with a remote is tedious: a second press confirms
+        var confirming by remember { mutableStateOf(false) }
+        LaunchedEffect(confirming) {
+            if (confirming) {
+                delay(5000)
+                confirming = false
+            }
+        }
+        PillButton(if (confirming) "Confirmer la déconnexion" else "Déconnexion", {
+            if (!confirming) {
+                confirming = true
+            } else {
+                val client = App.client
+                App.scope.launch { client.logout() }
+                App.signOut()
+            }
+        }, Modifier.screenFocus(screen, "signout").onFocusChanged { if (!it.isFocused) confirming = false })
     }
 }
 

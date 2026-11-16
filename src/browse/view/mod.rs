@@ -8,6 +8,7 @@ mod library;
 mod local;
 mod login;
 mod prefs;
+mod scrollbar;
 mod search;
 mod shell;
 mod states;
@@ -331,6 +332,7 @@ impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.scale.set(window.scale_factor());
         self.images.begin_pass();
+        *self.scrollbar_shown.borrow_mut() = None;
         let root = div().size_full().flex().bg(c(BG)).text_color(c(theme::T1));
         if self.client.is_none() && !self.local_only {
             return root.child(self.login_page(cx));
@@ -358,11 +360,12 @@ impl Render for Browser {
                 }
             },
             // scrollbar drag: tracked across the whole window
-            move |_, _, window, _| {
+            move |_, _, window, cx| {
+                entity.read(cx).refresh_stale_scrollbar(window);
                 let e = entity.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
                     if phase == gpui::DispatchPhase::Bubble && ev.pressed_button == Some(gpui::MouseButton::Left) {
-                        e.update(cx, |this, cx| this.drag_grid_scrollbar(ev.position.y, cx));
+                        e.update(cx, |this, cx| this.drag_scrollbar(ev.position.y, cx));
                     }
                 });
                 let e = entity.clone();

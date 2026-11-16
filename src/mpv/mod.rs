@@ -60,10 +60,14 @@ const HWDEC_COPY: &str = "d3d11va-copy,nvdec-copy";
 #[cfg(target_os = "linux")]
 const HWDEC_GL: &str = "nvdec,vaapi,nvdec-copy,vaapi-copy";
 
-/// Read-ahead cache, in seconds.
-const CACHE_AHEAD_SECS: u32 = 180;
+/// Read-ahead cache, in seconds: enough to ride out a network hiccup. More would only
+/// hold memory (a 4K file takes 8 to 10 MB per second).
+const CACHE_AHEAD_SECS: u32 = 60;
 /// Back cache (video already watched, to seek backwards without re-reading), in seconds.
-const CACHE_BACK_SECS: f64 = 30.;
+const CACHE_BACK_SECS: f64 = 20.;
+/// Upper limits of both caches, whatever the bitrate of the file.
+const CACHE_AHEAD_MAX: &str = "384MiB";
+const CACHE_BACK_MAX_MIB: f64 = 128.;
 
 /// Render thread measurements (for the statistics panel).
 #[derive(Default, Clone, Copy)]
@@ -183,14 +187,14 @@ impl Mpv {
             ("load-context-menu", "no"),
             ("load-commands", "no"),
             ("load-positioning", "no"),
-            // Cache: up to 3 minutes ahead. Backwards, mpv can only limit in
-            // bytes: `limit_back_cache` converts 30 s into bytes based on the file's bitrate.
+            // Cache: up to one minute ahead. Backwards, mpv can only limit in
+            // bytes: `limit_back_cache` converts 20 s into bytes based on the file's bitrate.
             // cache always on (by default, only for network streams: a file
             // on a mounted network share would not benefit from it, nor from the back cache)
             ("cache", "yes"),
             ("cache-secs", &CACHE_AHEAD_SECS.to_string()),
             ("demuxer-readahead-secs", &CACHE_AHEAD_SECS.to_string()),
-            ("demuxer-max-bytes", "1GiB"),
+            ("demuxer-max-bytes", CACHE_AHEAD_MAX),
             ("demuxer-max-back-bytes", "16MiB"),
             // otherwise the back cache takes over the free space of the forward cache and ignores its limit
             ("demuxer-donate-buffer", "no"),
@@ -463,7 +467,8 @@ impl Mpv {
             return;
         }
         // +25% margin: the bitrate varies from one scene to the next
-        let bytes = (bits_per_s / 8. * CACHE_BACK_SECS * 1.25).clamp(1. * 1048576., 256. * 1048576.) as i64;
+        let bytes =
+            (bits_per_s / 8. * CACHE_BACK_SECS * 1.25).clamp(1. * 1048576., CACHE_BACK_MAX_MIB * 1048576.) as i64;
         let cur = self.get_i64("demuxer-max-back-bytes").unwrap_or(0);
         if (bytes - cur).abs() > cur / 10 {
             self.set_string("demuxer-max-back-bytes", &bytes.to_string());

@@ -227,14 +227,13 @@ impl Browser {
             .child(div().mt_4().h(px(1.)).bg(c(LINE)))
             .child(div().mt_4().child(self.tech_info(item)));
 
-        div()
+        let page = div()
             .id("detail")
             .size_full()
             .bg(self.page_tint(item))
-            .overflow_y_scroll()
             .pb(px(PAD_BOTTOM))
-            .child(self.item_header(item, info, cx))
-            .into_any_element()
+            .child(self.item_header(item, info, cx));
+        self.scrolling(page, cx)
     }
 
     /// "Informations techniques": video, audio and subtitle tracks, file.
@@ -362,15 +361,14 @@ impl Browser {
             .map(|e| self.episode_row(e, current.as_deref() == Some(e.id.as_str()), cx).into_any_element())
             .collect();
 
-        div()
+        let page = div()
             .id("series")
             .size_full()
             .bg(self.page_tint(series))
-            .overflow_y_scroll()
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(series, info, cx))
-            .child(div().mt_8().px(px(PAD_X)).child(tabs).child(div().flex().flex_col().gap_1().children(list)))
-            .into_any_element()
+            .child(div().mt_8().px(px(PAD_X)).child(tabs).child(div().flex().flex_col().gap_1().children(list)));
+        self.scrolling(page, cx)
     }
 
     /// Episode: thumbnail (progress, watched), "1. Title", duration, synopsis on 3 lines.

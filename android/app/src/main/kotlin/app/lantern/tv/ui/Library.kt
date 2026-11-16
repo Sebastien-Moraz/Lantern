@@ -15,12 +15,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -35,19 +32,20 @@ import kotlinx.coroutines.delay
 /** Posters are loaded page by page, as the grid is scrolled. */
 private const val PAGE = 120
 
+/** `takesFocus`: the first poster gets the focus when nothing of the screen had it. */
 @Composable
-private fun PosterGrid(screen: Screen, state: LazyGridState, items: List<Item>, modifier: Modifier = Modifier) {
+private fun PosterGrid(screen: Screen, state: LazyGridState, items: List<Item>, takesFocus: Boolean = true) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(7),
         state = state,
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = EDGE, end = EDGE, top = 10.dp, bottom = 40.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
             Box(contentAlignment = Alignment.Center) {
-                PosterCard(item, Modifier.screenFocus(screen, item.id, default = index == 0)) { openItem(item) }
+                PosterCard(item, Modifier.screenFocus(screen, item.id, default = takesFocus && index == 0)) { openItem(item) }
             }
         }
     }
@@ -97,10 +95,6 @@ fun Library(screen: LibraryScreen) {
 
 @Composable
 fun Search(screen: SearchScreen) {
-    val field = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        if (screen.focusKey == null) runCatching { field.requestFocus() }
-    }
     // the search starts once typing pauses
     LaunchedEffect(screen.term) {
         val term = screen.term.trim()
@@ -121,10 +115,11 @@ fun Search(screen: SearchScreen) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Txt("Recherche", size = 24.sp, weight = FontWeight.ExtraBold)
-            Field(screen.term, { screen.term = it }, "Titre d'un film ou d'une série", Modifier.width(420.dp).focusRequester(field))
+            Field(screen.term, { screen.term = it }, "Titre d'un film ou d'une série", Modifier.width(420.dp).screenFocus(screen, "field", default = true))
         }
         when {
-            screen.results.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.results)
+            // (the results appear while typing: the focus stays in the field)
+            screen.results.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.results, takesFocus = false)
             screen.searching -> Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
             screen.term.trim().length >= 2 -> Notice("Aucun résultat.")
             else -> Notice("Saisis au moins deux lettres.")

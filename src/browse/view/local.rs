@@ -115,44 +115,37 @@ impl Browser {
             })
             .collect();
 
-        div()
-            .id("local")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(PAD_X))
-            .pt(px(PAD_TOP))
-            .pb(px(PAD_BOTTOM))
-            .child(
-                div()
-                    .max_w(px(850.))
-                    .flex()
-                    .flex_col()
-                    .child(page_title("Fichiers locaux"))
-                    .child(
-                        div()
-                            .mt_1()
-                            .text_color(secondary())
-                            .child("Lis une vidéo de cet ordinateur ou un flux réseau, sans passer par le serveur."),
-                    )
-                    .child(
-                        div()
-                            .mt_5()
-                            .flex()
-                            .gap(px(10.))
-                            .child(
-                                button("open-file", Btn::Primary, Some(Icon::Folder), "Ouvrir un fichier…")
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx))),
-                            )
-                            .child(
-                                button("paste-url", Btn::Secondary, Some(Icon::Link), "Coller une URL")
-                                    .on_click(cx.listener(|this, _, _, cx| this.paste_url(cx))),
-                            ),
-                    )
-                    .child(drop_zone)
-                    .when(!recents.is_empty(), |d| {
-                        d.child(div().mt_8().mb_2().child(section_title("Récents"))).children(recents)
-                    }),
-            )
-            .into_any_element()
+        let page = div().id("local").size_full().px(px(PAD_X)).pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).child(
+            div()
+                .max_w(px(850.))
+                .flex()
+                .flex_col()
+                .child(page_title("Fichiers locaux"))
+                .child(
+                    div()
+                        .mt_1()
+                        .text_color(secondary())
+                        .child("Lis une vidéo de cet ordinateur ou un flux réseau, sans passer par le serveur."),
+                )
+                .child(
+                    div()
+                        .mt_5()
+                        .flex()
+                        .gap(px(10.))
+                        .child(
+                            button("open-file", Btn::Primary, Some(Icon::Folder), "Ouvrir un fichier…")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx))),
+                        )
+                        .child(
+                            button("paste-url", Btn::Secondary, Some(Icon::Link), "Coller une URL")
+                                .on_click(cx.listener(|this, _, _, cx| this.paste_url(cx))),
+                        ),
+                )
+                .child(drop_zone)
+                .when(!recents.is_empty(), |d| {
+                    d.child(div().mt_8().mb_2().child(section_title("Récents"))).children(recents)
+                }),
+        );
+        self.scrolling(page, cx)
     }
 }
