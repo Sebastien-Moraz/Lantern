@@ -51,7 +51,16 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         leftScreen++
+        stoppedAt = System.currentTimeMillis()
     }
+
+    /** Back to the front after a while: the catalogue catches up with the server. */
+    override fun onStart() {
+        super.onStart()
+        if (stoppedAt > 0 && System.currentTimeMillis() - stoppedAt > 10_000) catalogueVersion++
+    }
+
+    private var stoppedAt = 0L
 
     /**
      * Test builds only: `adb shell am start -n … --es server … --es token … --es user …`
@@ -72,6 +81,15 @@ class MainActivity : ComponentActivity() {
 private fun Root() {
     val screen = App.stack.lastOrNull()
     BackHandler(enabled = App.stack.size > 1 && screen !is PlayerScreen) { App.back() }
+    // catalogue on screen: refreshed every minute (new episodes, watched marks), in place
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(screen is PlayerScreen) {
+        if (screen is PlayerScreen) return@LaunchedEffect
+        while (true) {
+            delay(60_000)
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) catalogueVersion++
+        }
+    }
     // (the player draws nothing behind the video: no background)
     Box(Modifier.fillMaxSize().background(if (screen is PlayerScreen) androidx.compose.ui.graphics.Color.Transparent else BG)) {
         key(screen) {

@@ -152,20 +152,23 @@ impl Player {
             let _ = m.command(&["stop"]);
         }
         self.stop_jellyfin(cx);
+        self.preparing = false;
+        self.play_seq += 1; // an episode being prepared will not start
         self.st.idle = true;
         self.clear_frame(window, cx);
         cx.notify();
     }
 
-    /// Applies a shader chain, remembers it and announces it.
+    /// Applies a shader chain, remembers it for this kind of video (anime or not)
+    /// and announces it.
     pub(super) fn apply_shaders(&mut self, list: Vec<String>, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             m.set_shaders(&list);
         }
-        shaders::save_active(&list);
+        shaders::save(self.shader_category, &list);
         self.active_shaders = list;
         let label = self.shaders_label();
-        self.osd(format!("Shaders : {label}"), cx);
+        self.osd(format!("Shaders ({}) : {label}", self.shader_category.label()), cx);
     }
 
     pub(super) fn shaders_label(&self) -> String {

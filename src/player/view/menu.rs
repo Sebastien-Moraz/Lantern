@@ -1,5 +1,5 @@
-//! Settings menu: quality (Jellyfin), statistics, shaders, speed, audio tracks
-//! and subtitles.
+//! Settings menu: quality (Jellyfin), statistics, shaders, speed, sound processing,
+//! audio tracks and subtitles.
 
 use super::*;
 
@@ -45,6 +45,18 @@ impl Player {
         };
         let check = |on: bool| {
             div().size(px(20.)).flex_none().children(on.then(|| icon(Icon::Check, 20.).text_color(accent())))
+        };
+
+        let section = |t: &'static str| {
+            div()
+                .px(px(10.))
+                .pt(px(10.))
+                .pb_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::c(theme::T3))
+                .child(t.to_uppercase())
+                .into_any_element()
         };
 
         // tracks: Jellyfin's own (names, languages) during Jellyfin playback
@@ -109,6 +121,7 @@ impl Player {
                             Menu::Subs,
                             cx,
                         ),
+                        row("m-sound", Icon::Headphones, "Son", crate::prefs::sound().label(), Menu::Sound, cx),
                         row("m-speed", Icon::Speed, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
                         row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
                         stats_row,
@@ -147,6 +160,78 @@ impl Player {
                 }
                 v
             }
+            Menu::Sound => {
+                let sound = crate::prefs::sound();
+                // a choice with its explanation; the setting is kept for the next videos
+                let choice = |id: &'static str,
+                              on: bool,
+                              title: &'static str,
+                              desc: &'static str,
+                              change: fn(&mut crate::audio::Sound),
+                              cx: &mut Context<Self>| {
+                    item(id.into())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::prefs::update(|p| change(&mut p.sound));
+                            cx.notify();
+                        }))
+                        .child(check(on))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(title)
+                                .child(div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(desc)),
+                        )
+                        .into_any_element()
+                };
+                use crate::audio::Output;
+                let headphones = sound.output == Output::Headphones;
+                let spatial = if self.spatial_available {
+                    "Les pistes 5.1 et 7.1 sont placées autour de toi"
+                } else {
+                    "Spatialisation indisponible avec cette version de mpv"
+                };
+                vec![
+                    header("Son", cx).into_any_element(),
+                    section("SORTIE"),
+                    choice(
+                        "snd-spk",
+                        !headphones,
+                        "Enceintes",
+                        "Le son sort tel qu'il est",
+                        |s| s.output = Output::Speakers,
+                        cx,
+                    ),
+                    choice("snd-hp", headphones, "Casque", spatial, |s| s.output = Output::Headphones, cx),
+                    section("TRAITEMENTS"),
+                    choice(
+                        "snd-dialogue",
+                        sound.dialogue,
+                        "Renfort des dialogues",
+                        "Les voix des pistes 5.1 et 7.1 ressortent davantage",
+                        |s| s.dialogue = !s.dialogue,
+                        cx,
+                    ),
+                    choice(
+                        "snd-night",
+                        sound.night,
+                        "Mode nuit",
+                        "Moins d'écart entre passages faibles et forts",
+                        |s| s.night = !s.night,
+                        cx,
+                    ),
+                    choice(
+                        "snd-norm",
+                        sound.normalize,
+                        "Normalisation du volume",
+                        "Même niveau d'une vidéo à l'autre",
+                        |s| s.normalize = !s.normalize,
+                        cx,
+                    ),
+                ]
+            }
             Menu::Speed => {
                 let mut v = vec![header("Vitesse de lecture", cx).into_any_element()];
                 for (i, s) in SPEEDS.into_iter().enumerate() {
@@ -169,17 +254,6 @@ impl Player {
                 v
             }
             Menu::Shaders => {
-                let section = |t: &'static str| {
-                    div()
-                        .px(px(10.))
-                        .pt(px(10.))
-                        .pb_1()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::c(theme::T3))
-                        .child(t.to_uppercase())
-                        .into_any_element()
-                };
                 let mut v = vec![header("Shaders", cx).into_any_element()];
                 if !self.mpv.as_ref().is_some_and(|m| m.supports_shaders()) {
                     v.push(
@@ -373,8 +447,8 @@ impl Player {
             .absolute()
             .bottom(px(112.))
             .right(px(24.))
-            .w(px(if self.menu == Menu::Shaders { 360. } else { 328. }))
-            .max_h(px(if self.menu == Menu::Shaders { 520. } else { 420. }))
+            .w(px(if matches!(self.menu, Menu::Shaders | Menu::Sound) { 360. } else { 328. }))
+            .max_h(px(if matches!(self.menu, Menu::Shaders | Menu::Sound) { 520. } else { 420. }))
             .overflow_y_scroll()
             .p_2()
             .rounded(px(12.))

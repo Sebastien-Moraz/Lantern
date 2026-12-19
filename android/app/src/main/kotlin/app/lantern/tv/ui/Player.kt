@@ -72,6 +72,7 @@ import app.lantern.tv.App
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.jellyfin.Carry
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.MediaSegment
@@ -81,9 +82,13 @@ import app.lantern.tv.jellyfin.PlaybackReport
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.TICKS_PER_SEC
+import app.lantern.tv.jellyfin.Tracks
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.leftScreen
 import app.lantern.tv.player.Mpv
+import app.lantern.tv.player.PASSTHROUGH_IN_MPV
+import app.lantern.tv.player.Sound
+import app.lantern.tv.player.passthroughFormats
 import app.lantern.tv.player.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -151,15 +156,32 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         )
     }
 
-    /** Tracks the server would pick for this user. An image subtitle is replaced by its text twin. */
+    /** A subtitle was chosen by hand: it no longer follows the audio track. */
+    var subByHand = false
+
+    /** Choices made by hand earlier in this series. */
+    private fun carry(): Carry? = App.carry?.takeIf { it.first == item.seriesId }?.second
+
+    /** Tracks to start with (see `Tracks.pick`): never an image subtitle, which would need a transcode. */
     fun defaults(): Wish {
-        val sub = subtitles.firstOrNull { it.index == source.defaultSubtitleStreamIndex }
-        val text = if (sub?.isImageSubtitle == true) {
-            subtitles.firstOrNull { !it.isImageSubtitle && it.language == sub.language && it.isForced == sub.isForced }
-        } else {
-            sub
-        }
-        return Wish(audio.firstOrNull { it.index == source.defaultAudioStreamIndex }, text)
+        val (a, s) = Tracks.pick(source, carry())
+        return Wish(a, s?.takeIf { !it.isImageSubtitle })
+    }
+
+    /** Subtitle going with the audio track `a` (forced for French audio, full otherwise). */
+    fun subtitleFor(a: MediaStream): MediaStream? =
+        Tracks.pick(source, Carry(audio = Tracks.lang(a))).second?.takeIf { !it.isImageSubtitle }
+
+    /** A track chosen by hand: kept for the next episodes of the series. */
+    fun rememberAudio(a: MediaStream) {
+        val series = item.seriesId ?: return
+        App.carry = series to (carry() ?: Carry()).copy(audio = Tracks.lang(a) ?: carry()?.audio)
+    }
+
+    fun rememberSubtitle(s: MediaStream?) {
+        subByHand = true
+        val series = item.seriesId ?: return
+        App.carry = series to (carry() ?: Carry()).copy(sub = Tracks.subWish(s))
     }
 
     fun report(mpv: Mpv, finished: Boolean = false) = PlaybackReport(
@@ -205,7 +227,7 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
-private enum class Menu { Audio, Subtitles, Quality }
+private enum class Menu { Audio, Subtitles, Quality, Sound }
 
 /** A line of a menu. */
 private class Choice(val label: String, val current: Boolean, val onClick: () -> Unit)
@@ -235,7 +257,7 @@ fun Player(screen: PlayerScreen) {
 
     /** Ends a stream on the server: final position, and the transcoding if there is one. */
     suspend fun close(p: Playback, report: PlaybackReport) {
-        runCatching { p.client.reportStopped(report) }
+        if (runCatching { p.client.reportStopped(report) }.isFailure) App.keepPendingStop(report)
         if (report.playMethod == "Transcode") p.client.stopTranscoding(report.playSessionId)
     }
 
@@ -269,7 +291,8 @@ fun Player(screen: PlayerScreen) {
                 }
                 val p = Playback(client, item, source)
                 playback = p
-                open(p, App.quality, start ?: item.resumeSecs, null, null, p.defaults())
+                val wish = p.defaults()
+                open(p, App.quality, start ?: item.resumeSecs, wish.audio, null, wish)
                 launch { runCatching { p.segments = client.mediaSegments(item.id) } }
                 if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
             }
@@ -291,8 +314,13 @@ fun Player(screen: PlayerScreen) {
         App.back()
     }
 
+    // the "Son" setting, applied before the first file and each time it changes
+    val formats = remember { passthroughFormats(context) }
+    LaunchedEffect(App.sound) { mpv.applySound(App.sound, formats) }
+
     LaunchedEffect(Unit) {
         runCatching { root.requestFocus() }
+        mpv.applySound(App.sound, formats)
         play(screen.itemId, screen.start)
     }
 
@@ -352,11 +380,15 @@ fun Player(screen: PlayerScreen) {
     LaunchedEffect(mpv.ended) {
         if (!mpv.ended) return@LaunchedEffect
         val next = playback?.next
-        if (next != null) play(next.id, 0.0) else leave()
+        if (next != null) play(next.id, null) else leave()
     }
 
     LaunchedEffect(mpv.failed) {
         if (mpv.failed) error = "le fichier n'a pas pu être ouvert"
+    }
+
+    LaunchedEffect(mpv.cutOff) {
+        if (mpv.cutOff) error = "la lecture s'est arrêtée à ${fmtTime(mpv.pos)} : la connexion au serveur a sans doute été perdue"
     }
 
     // statistics refreshed every second while shown (read off the main thread)
@@ -458,7 +490,7 @@ fun Player(screen: PlayerScreen) {
             AndroidKeyEvent.KEYCODE_MEDIA_STOP -> { if (event.type == KeyEventType.KeyDown) leave(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (event.type == KeyEventType.KeyDown) seekBy(30.0); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { if (event.type == KeyEventType.KeyDown) seekBy(-30.0); true }
-            AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) current?.next?.let { play(it.id, 0.0) }; true }
+            AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) current?.next?.let { play(it.id, null) }; true }
             else -> false
         }
         if (handled) {
@@ -547,7 +579,7 @@ fun Player(screen: PlayerScreen) {
                 barFocused = rootFocused,
                 buttons = buttons,
                 onMenu = { menu = it },
-                onNext = { current?.next?.let { play(it.id, 0.0) } },
+                onNext = { current?.next?.let { play(it.id, null) } },
                 onRestart = { mpv.seekTo(0.0) },
                 onStats = { showStats = !showStats },
                 onUp = { runCatching { root.requestFocus() } },
@@ -618,15 +650,27 @@ fun Player(screen: PlayerScreen) {
             val (title, choices) = when (open) {
                 Menu.Audio -> "Audio" to current.audio.map { a ->
                     Choice(a.label, a == (nowAudio ?: current.audio.firstOrNull())) {
-                        if (quality == null) current.selectAudio(mpv, a) else reload(quality, a, stream.burned, text, "Changement de piste audio…")
+                        current.rememberAudio(a)
+                        // subtitles follow the audio, unless chosen by hand
+                        val follow = !current.subByHand
+                        val sub = if (follow) current.subtitleFor(a) else text
+                        when {
+                            quality != null -> reload(quality, a, if (follow) null else stream.burned, sub, "Changement de piste audio…")
+                            else -> {
+                                current.selectAudio(mpv, a)
+                                if (follow) current.selectText(mpv, sub)
+                            }
+                        }
                     }
                 }
                 Menu.Subtitles -> "Sous-titres" to listOf(
                     Choice("Désactivés", nowSub == null) {
+                        current.rememberSubtitle(null)
                         if (stream?.burned != null) reload(App.quality, nowAudio, null, null, "Sous-titres désactivés…") else current.selectText(mpv, null)
                     },
                 ) + current.subtitles.map { sub ->
                     Choice(sub.label + if (sub.isImageSubtitle) " (incrusté par le serveur)" else "", sub == nowSub) {
+                        current.rememberSubtitle(sub)
                         when {
                             // image subtitle: only the server can draw it, into a transcoded picture
                             sub.isImageSubtitle -> reload(quality ?: App.quality, nowAudio, sub, null, "Sous-titres incrustés par le serveur…")
@@ -634,6 +678,28 @@ fun Player(screen: PlayerScreen) {
                             else -> current.selectText(mpv, sub)
                         }
                     }
+                }
+                Menu.Sound -> {
+                    val sound = App.sound
+                    val amp = "Ampli / barre de son : flux d'origine · " +
+                        if (formats.isEmpty()) "aucun format accepté" else formats.joinToString(", ") { it.uppercase() }
+                    // (the two output choices only exist when this libmpv can do passthrough)
+                    val output = if (!PASSTHROUGH_IN_MPV) emptyList() else listOf(
+                        Choice(amp, sound.passthrough && !sound.decoded) {
+                            App.chooseSound(Sound(passthrough = true))
+                        },
+                        Choice("Décodé par l'appareil", !sound.passthrough && !sound.decoded) {
+                            App.chooseSound(Sound(passthrough = false))
+                        },
+                    )
+                    "Son" to output + listOf(
+                        Choice("Renfort des dialogues (stéréo)", sound.dialogue) {
+                            App.chooseSound(sound.copy(dialogue = !sound.dialogue))
+                        },
+                        Choice("Mode nuit (stéréo)", sound.night) {
+                            App.chooseSound(sound.copy(night = !sound.night))
+                        },
+                    )
                 }
                 Menu.Quality -> "Qualité" to listOf(
                     Choice("Originale · ${current.source.resolutionLabel.orEmpty()}", quality == null) {
@@ -647,7 +713,7 @@ fun Player(screen: PlayerScreen) {
                     }
                 }
             }
-            ChoiceMenu(title, choices) {
+            ChoiceMenu(title, choices, wide = open == Menu.Sound) {
                 menu = null
                 wantButtons = true
             }
@@ -724,6 +790,7 @@ private fun Controls(
                     PillButton("Sous-titres", { onMenu(Menu.Subtitles) }, slot())
                 }
                 PillButton("Qualité", { onMenu(Menu.Quality) }, slot())
+                PillButton("Son", { onMenu(Menu.Sound) })
                 PillButton("Recommencer", onRestart)
                 if (playback?.next != null) {
                     PillButton("Épisode suivant", onNext)
@@ -736,7 +803,7 @@ private fun Controls(
 
 /** Panel on the right: a list of choices, the current one having the focus. */
 @Composable
-private fun ChoiceMenu(title: String, choices: List<Choice>, onClose: () -> Unit) {
+private fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = false, onClose: () -> Unit) {
     val focus = remember { FocusRequester() }
     // (the choice that has the focus when the menu opens: it must not move afterwards)
     val initial = remember { choices.indexOfFirst { it.current }.coerceAtLeast(0) }
@@ -747,7 +814,7 @@ private fun ChoiceMenu(title: String, choices: List<Choice>, onClose: () -> Unit
             Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .width(340.dp)
+                .width(if (wide) 400.dp else 340.dp)
                 .background(S1.copy(alpha = 0.96f))
                 .padding(horizontal = 22.dp, vertical = 30.dp)
                 .verticalScroll(rememberScrollState())

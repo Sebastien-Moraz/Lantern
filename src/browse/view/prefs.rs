@@ -20,15 +20,19 @@ const QUALITY_CHOICES: [(Option<Quality>, &str); 4] = [
     (Some(Quality { width: 854, height: 480, bitrate: 2_000_000 }), "480p"),
 ];
 
-/// Shader presets offered: (label, preset name in `shaders::PRESETS`).
-const SHADER_CHOICES: [(&str, Option<&str>); 6] = [
+/// Shader presets offered for anime: (label, preset name in `shaders::PRESETS`).
+const ANIME_SHADERS: [(&str, Option<&str>); 6] = [
     ("Aucun", None),
     ("Anime4K A", Some("Anime4K A (HQ)")),
-    ("A+A", Some("Anime4K A+A (HQ) — ton réglage")),
+    ("A+A", Some(shaders::ANIME_DEFAULT)),
     ("B", Some("Anime4K B (HQ)")),
     ("C", Some("Anime4K C (HQ)")),
     ("FSRCNNX", Some("FSRCNNX x2")),
 ];
+
+/// For live-action films and series (Anime4K would smear their textures).
+const FILM_SHADERS: [(&str, Option<&str>); 3] =
+    [("Aucun", None), ("FSRCNNX + Krig", Some(shaders::FILMS)), ("FSRCNNX seul", Some("FSRCNNX x2"))];
 
 fn shader_paths(name: Option<&str>) -> Vec<String> {
     name.and_then(|n| shaders::PRESETS.iter().find(|p| p.name == n)).map(|p| p.paths()).unwrap_or_default()
@@ -59,6 +63,22 @@ fn row(title: &str, sub: Option<&str>, control: impl IntoElement, first: bool) -
 }
 
 impl Browser {
+    /// Shader presets of a kind of video, the current one highlighted.
+    fn shader_choices(
+        &self,
+        category: shaders::Category,
+        choices: &'static [(&'static str, Option<&'static str>)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let current = &self.pref_shaders[(category == shaders::Category::Other) as usize];
+        segmented().children(choices.iter().map(move |(label, name)| {
+            let name = *name;
+            let on = shader_paths(name) == *current;
+            segment(SharedString::from(format!("sh-{category:?}-{label}")), label.to_string(), on)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_default_shaders(category, shader_paths(name), cx)))
+        }))
+    }
+
     /// Segmented control for a preference.
     fn pref_segments<T: PartialEq + Copy + 'static>(
         &self,
@@ -146,8 +166,6 @@ impl Browser {
             );
 
         // ------------------------------------------------------------ playback
-        let shader_current =
-            SHADER_CHOICES.iter().position(|(_, n)| shader_paths(*n) == self.pref_shaders).map(|i| SHADER_CHOICES[i].1);
         let playback = card()
             .child(row(
                 "Qualité",
@@ -159,7 +177,7 @@ impl Browser {
             ))
             .child(row(
                 "Langue audio",
-                Some("Piste choisie quand elle existe, sinon celle par défaut du fichier."),
+                Some("Reconnue aussi au titre de la piste (« VFF », « Japonais »). Jamais l'audiodescription."),
                 self.pref_segments("al", &AudioLang::ALL, p.audio_lang, cx, |this, v, cx| {
                     prefs::update(|p| p.audio_lang = v);
                     this.prefs_changed(cx);
@@ -168,7 +186,7 @@ impl Browser {
             ))
             .child(row(
                 "Sous-titres",
-                Some("Appliqués à chaque nouvelle lecture."),
+                Some("Français : seulement les passages traduits si l'audio est en français, complets sinon. Un choix fait pendant un épisode vaut pour les suivants."),
                 self.pref_segments("st", &SubPref::ALL, p.subtitles, cx, |this, v, cx| {
                     prefs::update(|p| p.subtitles = v);
                     this.prefs_changed(cx);
@@ -188,19 +206,15 @@ impl Browser {
                 false,
             ))
             .child(row(
-                "Shaders",
-                Some("Préréglage chargé à l'ouverture d'une vidéo."),
-                segmented().children(SHADER_CHOICES.iter().map(|(label, name)| {
-                    let name = *name;
-                    segment(SharedString::from(format!("sh-{label}")), label.to_string(), shader_current == Some(name))
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_default_shaders(shader_paths(name), cx)))
-                })),
+                "Agrandissement des animés",
+                Some("Bibliothèques dont le nom contient « anim ». Anime4K est fait pour le dessin animé."),
+                self.shader_choices(shaders::Category::Anime, &ANIME_SHADERS, cx),
                 false,
             ))
             .child(row(
-                "Shaders pour la bibliothèque Animés seulement",
-                Some("Les films et séries en prises de vues réelles restent sans shader."),
-                self.pref_toggle("t-anime", p.anime_only_shaders, cx, |p, v| p.anime_only_shaders = v),
+                "Agrandissement des films et séries",
+                Some("FSRCNNX affine les contours, KrigBilateral les couleurs. Actif quand l'image est agrandie de plus de 1,3×."),
+                self.shader_choices(shaders::Category::Other, &FILM_SHADERS, cx),
                 false,
             ))
             .child(row(
@@ -228,6 +242,36 @@ impl Browser {
                     prefs::update(|p| p.hide_after_ms = v);
                     this.prefs_changed(cx);
                 }),
+                false,
+            ));
+
+        // ------------------------------------------------------------ sound
+        let sound = card()
+            .child(row(
+                "Sortie",
+                Some("Au casque, les pistes 5.1 et 7.1 sont placées autour de toi au lieu d'être réduites en stéréo."),
+                self.pref_segments("snd-out", &crate::audio::Output::ALL, p.sound.output, cx, |this, v, cx| {
+                    prefs::update(|p| p.sound.output = v);
+                    this.prefs_changed(cx);
+                }),
+                true,
+            ))
+            .child(row(
+                "Renfort des dialogues",
+                Some("Les voix des pistes 5.1 et 7.1 ressortent davantage."),
+                self.pref_toggle("t-dialogue", p.sound.dialogue, cx, |p, v| p.sound.dialogue = v),
+                false,
+            ))
+            .child(row(
+                "Mode nuit",
+                Some("Moins d'écart entre les passages faibles et les passages forts."),
+                self.pref_toggle("t-night", p.sound.night, cx, |p, v| p.sound.night = v),
+                false,
+            ))
+            .child(row(
+                "Normalisation du volume",
+                Some("Même niveau d'une vidéo à l'autre."),
+                self.pref_toggle("t-norm", p.sound.normalize, cx, |p, v| p.sound.normalize = v),
                 false,
             ));
 
@@ -338,6 +382,8 @@ impl Browser {
                     .child(appearance)
                     .child(div().mt_8().mb_3().child(section_title("Lecture — valeurs par défaut")))
                     .child(playback)
+                    .child(div().mt_8().mb_3().child(section_title("Son")))
+                    .child(sound)
                     .child(div().mt_8().mb_3().child(section_title("Interface")))
                     .child(interface)
                     .child(div().mt_8().mb_3().child(section_title("Serveur")))

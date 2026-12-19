@@ -400,6 +400,12 @@ impl Mpv {
         let (name, v) = (CString::new(name).unwrap(), CString::new(v).unwrap());
         unsafe { mpv_set_property_string(self.handle.0, name.as_ptr(), v.as_ptr()) };
     }
+    /// Replaces the audio filter chain (`af`, empty for none). `false` if mpv refuses
+    /// it (a filter missing from this build): the previous chain stays in place.
+    pub fn set_audio_filters(&self, af: &str) -> bool {
+        let (name, v) = (CString::new("af").unwrap(), CString::new(af).unwrap());
+        unsafe { mpv_set_property_string(self.handle.0, name.as_ptr(), v.as_ptr()) >= 0 }
+    }
     pub fn get_i64(&self, name: &str) -> Option<i64> {
         let name = CString::new(name).unwrap();
         let mut v = 0i64;

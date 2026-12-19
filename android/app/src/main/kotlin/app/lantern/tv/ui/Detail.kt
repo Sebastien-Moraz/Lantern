@@ -44,10 +44,13 @@ fun Detail(screen: DetailScreen) {
             val item = App.client.item(screen.itemId)
             screen.item = item
             if (item.kind == "Series") {
+                val previousNext = screen.nextUp?.seasonId
                 screen.nextUp = App.client.seriesNextUp(item.id)
                 screen.seasons = App.client.seasons(item.id)
-                // opens on the season of the next episode to watch
-                val season = screen.season ?: screen.nextUp?.seasonId ?: screen.seasons.firstOrNull()?.id
+                // opens on the season of the next episode to watch, and follows it when it
+                // moves on to the next season (unless a season was picked by hand)
+                val followsNext = screen.season == null || (!screen.seasonByHand && screen.season == previousNext)
+                val season = (if (followsNext) screen.nextUp?.seasonId else null) ?: screen.season ?: screen.seasons.firstOrNull()?.id
                 screen.season = season
                 if (season != null) screen.episodes = App.client.episodes(item.id, season)
             }
@@ -156,6 +159,7 @@ private fun Seasons(screen: DetailScreen, series: Item) {
                     val current = season.id == screen.season
                     Focusable({
                         screen.season = season.id
+                        screen.seasonByHand = true
                         scope.launch {
                             attempt {
                                 screen.episodes = App.client.episodes(series.id, season.id)

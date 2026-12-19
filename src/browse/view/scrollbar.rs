@@ -2,7 +2,7 @@
 //! the track brings the thumb there.
 
 use gpui::{
-    AnyElement, Context, Div, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, MouseButton, MouseDownEvent, Pixels, ScrollHandle, Stateful, div, prelude::*, px,
 };
 
 use crate::browse::Browser;
@@ -104,13 +104,11 @@ impl Browser {
     }
 
     /// The page was laid out with another height than the one its scrollbar was
-    /// drawn from (first display, content just loaded): draw again.
-    pub(super) fn refresh_stale_scrollbar(&self, window: &mut Window) {
-        if let Some((handle, (view_h, max))) = self.scrollbar_shown.borrow().as_ref() {
+    /// drawn from (first display, content just loaded): it must be drawn again.
+    pub(super) fn scrollbar_is_stale(&self) -> bool {
+        self.scrollbar_shown.borrow().as_ref().is_some_and(|(handle, (view_h, max))| {
             let (now_h, now_max) = extent(handle);
-            if (now_h - view_h).abs() > 0.5 || (now_max - max).abs() > 0.5 {
-                window.refresh();
-            }
-        }
+            (now_h - view_h).abs() > 0.5 || (now_max - max).abs() > 0.5
+        })
     }
 }

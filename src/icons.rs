@@ -47,6 +47,7 @@ pub enum Icon {
     Retry,
     Bolt,
     Audio,
+    Headphones,
     Speed,
     Wand,
     Hd,
@@ -124,6 +125,9 @@ impl Icon {
             Icon::Retry => r##"<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5"/><path d="M20 4v4.5h-4.5"/>"##,
             Icon::Bolt => r##"<path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/>"##,
             Icon::Audio => r##"<path d="M5 10v4M9 6v12M13 9v6M17 4v16M21 10v4"/>"##,
+            Icon::Headphones => {
+                r##"<path d="M4.5 14.5V12a7.5 7.5 0 0 1 15 0v2.5"/><rect x="3" y="14" width="4.5" height="6.5" rx="1.8"/><rect x="16.5" y="14" width="4.5" height="6.5" rx="1.8"/>"##
+            }
             Icon::Speed => r##"<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13l4-5"/>"##,
             Icon::Wand => r##"<path d="M5 19L16 8M14 6l4 4M18 14v4M16 16h4M7 4v3M5.5 5.5h3"/>"##,
             Icon::Hd => {
@@ -136,7 +140,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 40] = [
+    pub const ALL: [Icon; 41] = [
         Icon::Home,
         Icon::Logo,
         Icon::Search,
@@ -173,6 +177,7 @@ impl Icon {
         Icon::Retry,
         Icon::Bolt,
         Icon::Audio,
+        Icon::Headphones,
         Icon::Speed,
         Icon::Wand,
         Icon::Hd,

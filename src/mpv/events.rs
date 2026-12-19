@@ -31,6 +31,8 @@ pub struct PlayerState {
     pub tracks_gen: u64,
     /// Incremented for each file loaded.
     pub file_gen: u64,
+    /// Channel layout of the audio track as decoded ("stereo", "5.1(side)"…), empty without one.
+    pub audio_layout: String,
 }
 
 impl Default for PlayerState {
@@ -54,6 +56,7 @@ impl Default for PlayerState {
             cache_end: 0.,
             tracks_gen: 0,
             file_gen: 0,
+            audio_layout: String::new(),
         }
     }
 }
@@ -85,6 +88,7 @@ pub(super) const OBSERVED: &[(&str, c_int)] = &[
     ("vo-configured", MPV_FORMAT_FLAG),
     ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
     ("track-list", MPV_FORMAT_NONE),
+    ("audio-params/channels", MPV_FORMAT_STRING),
 ];
 
 /// Replaces `*slot` with `v`; `true` if the value changed.
@@ -125,6 +129,13 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                 let present = prop.format != MPV_FORMAT_NONE && !prop.data.is_null();
                 let flag = || present && unsafe { *(prop.data as *const c_int) } != 0;
                 let num = |default: f64| if present { unsafe { *(prop.data as *const f64) } } else { default };
+                let text = || {
+                    if !present {
+                        return String::new();
+                    }
+                    let p = unsafe { *(prop.data as *const *const c_char) };
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                };
                 let mut st = shared.player.lock().unwrap();
                 let st = &mut *st;
                 // the position and the cache change constantly: the UI re-reads them at its own pace
@@ -139,15 +150,8 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                     "volume" => set(&mut st.volume, num(100.)),
                     "mute" => set(&mut st.muted, flag()),
                     "speed" => set(&mut st.speed, num(1.)),
-                    "media-title" => {
-                        let title = if present {
-                            let p = unsafe { *(prop.data as *const *const c_char) };
-                            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-                        } else {
-                            String::new()
-                        };
-                        set(&mut st.title, title)
-                    }
+                    "media-title" => set(&mut st.title, text()),
+                    "audio-params/channels" => set(&mut st.audio_layout, text()),
                     "paused-for-cache" => set(&mut st.paused_for_cache, flag()),
                     "seeking" => set(&mut st.seeking, flag()),
                     "core-idle" => set(&mut st.core_idle, flag()),

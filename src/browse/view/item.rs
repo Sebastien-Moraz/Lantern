@@ -102,7 +102,7 @@ impl Browser {
                             .overflow_hidden()
                             .bg(c(S2))
                             .shadow_lg()
-                            .children(cover(self.picture(item, Shape::Poster))),
+                            .children(cover(self.picture(item, Shape::Poster), 8.)),
                     )
                     .child(info.flex_1().min_w_0()),
             )
@@ -298,10 +298,13 @@ impl Browser {
             .clone()
             .or_else(|| episodes.iter().find(|e| !e.played()).cloned())
             .or_else(|| episodes.first().cloned());
+        // "Reprendre là où je me suis arrêté" preference, as for the episode rows
+        let resume = crate::prefs::get().resume;
+        let at = move |n: &Item| if resume { n.resume_secs() } else { 0. };
         let resume_label = next.as_ref().map(|n| {
             let code = n.episode_code().unwrap_or_default();
-            if n.resume_secs() > 5. {
-                format!("Reprendre {code} à {}", fmt_time(n.resume_secs()))
+            if at(n) > 5. {
+                format!("Reprendre {code} à {}", fmt_time(at(n)))
             } else if code.is_empty() {
                 "Lire".to_string()
             } else {
@@ -316,7 +319,7 @@ impl Browser {
             .flex()
             .gap(px(10.))
             .children(next.zip(resume_label).map(|(n, label)| {
-                let at = n.resume_secs();
+                let at = at(&n);
                 button("series-play", Btn::Primary, Some(Icon::Play), label)
                     .on_click(cx.listener(move |this, _, _, cx| this.play(n.clone(), at, cx)))
             }))
@@ -401,7 +404,7 @@ impl Browser {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
-                    .children(cover(self.picture(e, Shape::Thumb)))
+                    .children(cover(self.picture(e, Shape::Thumb), 8.))
                     .child(
                         div()
                             .absolute()

@@ -167,6 +167,25 @@ impl Player {
                 other => other.to_string(),
             }
         );
+        // what the "Son" setting does to this track ("5.1(side) → casque spatialisé · nuit")
+        let sound = match &self.sound_applied {
+            Some((sound, layout)) if !layout.is_empty() => {
+                let af = crate::audio::filters(*sound, layout, self.spatial_available);
+                let mut parts: Vec<&str> = Vec::new();
+                for (filter, what) in [
+                    ("sofalizer", "casque spatialisé"),
+                    ("pan=", "dialogues renforcés"),
+                    ("acompressor", "mode nuit"),
+                    ("loudnorm", "normalisé"),
+                ] {
+                    if af.contains(filter) {
+                        parts.push(what);
+                    }
+                }
+                format!("{layout} → {}", if parts.is_empty() { "sans traitement".into() } else { parts.join(" · ") })
+            }
+            _ => "—".into(),
+        };
         let frames = gi("estimated-frame-number").max(rs.frames as i64);
         let dropped = gi("frame-drop-count") + gi("decoder-frame-drop-count");
         let rate = gf("video-bitrate").unwrap_or(0.) + gf("audio-bitrate").unwrap_or(0.);
@@ -182,6 +201,7 @@ impl Player {
             ("Vidéo", video),
             ("Sortie", output),
             ("Audio", audio),
+            ("Son", sound),
             ("Images perdues", format!("{dropped} sur {}", thousands(frames.max(0) as u32))),
             ("Débit", if rate > 0. { fmt_rate(rate) } else { "—".into() }),
             (
@@ -221,7 +241,7 @@ impl Player {
             v.push(("Build", "debug (lent : utilise --release)".into()));
         }
         if self.log_stats {
-            let keys = ["Lecture", "Moteur", "Images perdues", "GPU", "RAM / CPU", "Rendu mpv"];
+            let keys = ["Lecture", "Moteur", "Son", "Images perdues", "GPU", "RAM / CPU", "Rendu mpv"];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
             eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));

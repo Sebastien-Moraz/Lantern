@@ -16,6 +16,13 @@ pub struct Preset {
     pub files: &'static [&'static str],
 }
 
+/// Preset for live-action films and series: igv's FSRCNNX (luma, ×2, only when
+/// the picture is enlarged by more than 1.3×) and KrigBilateral (chroma, which is
+/// stored at half resolution in nearly every video).
+pub const FILMS: &str = "Films et séries (FSRCNNX + KrigBilateral)";
+/// Default for anime libraries.
+pub const ANIME_DEFAULT: &str = "Anime4K A+A (HQ) — ton réglage";
+
 const CLAMP: &str = "Anime4K_Clamp_Highlights.glsl";
 const DOWN2: &str = "Anime4K_AutoDownscalePre_x2.glsl";
 const DOWN4: &str = "Anime4K_AutoDownscalePre_x4.glsl";
@@ -119,8 +126,13 @@ pub const PRESETS: &[Preset] = &[
         files: &[CLAMP, "Anime4K_Upscale_Denoise_CNN_x2_M.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_S.glsl"],
     },
     Preset {
+        name: FILMS,
+        desc: "FSRCNNX x2 (contours) + KrigBilateral (couleurs) : prises de vues réelles",
+        files: &["FSRCNNX_x2_16-0-4-1.glsl", "KrigBilateral.glsl"],
+    },
+    Preset {
         name: "FSRCNNX x2",
-        desc: "Agrandissement par réseau de neurones (films, séries) — ton mpv.conf",
+        desc: "Agrandissement par réseau de neurones, contours seulement — ton mpv.conf",
         files: &["FSRCNNX_x2_16-0-4-1.glsl"],
     },
     Preset {
@@ -226,19 +238,63 @@ pub fn preset_name(active: &[String]) -> Option<&'static str> {
     PRESETS.iter().find(|p| p.paths() == active).map(|p| p.name)
 }
 
-fn state_file() -> Option<PathBuf> {
-    Some(crate::paths::state_dir()?.join("shaders.txt"))
+/// Kind of video, each with its own shader chain: Anime4K suits drawn animation
+/// but damages live-action pictures, for which FSRCNNX is made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Category {
+    Anime,
+    #[default]
+    Other,
 }
 
-pub fn load_active() -> Vec<String> {
-    state_file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(|l| expand(l.trim())).collect())
-        .unwrap_or_default()
+impl Category {
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Anime => "animés",
+            Category::Other => "films et séries",
+        }
+    }
+
+    fn file(self) -> Option<PathBuf> {
+        let name = match self {
+            Category::Anime => "shaders-anime.txt",
+            Category::Other => "shaders-films.txt",
+        };
+        Some(crate::paths::state_dir()?.join(name))
+    }
+
+    /// Chain used when nothing was chosen yet: for anime, the single chain of the
+    /// earlier versions (`shaders.txt`) if there is one.
+    fn default_chain(self) -> Vec<String> {
+        let preset = |name: &str| PRESETS.iter().find(|p| p.name == name).map(|p| p.paths()).unwrap_or_default();
+        match self {
+            Category::Anime => {
+                let legacy =
+                    crate::paths::state_dir().and_then(|d| std::fs::read_to_string(d.join("shaders.txt")).ok());
+                match legacy {
+                    Some(text) => parse(&text),
+                    None => preset(ANIME_DEFAULT),
+                }
+            }
+            Category::Other => preset(FILMS),
+        }
+    }
 }
 
-pub fn save_active(list: &[String]) {
-    if let Some(f) = state_file() {
+fn parse(text: &str) -> Vec<String> {
+    text.lines().filter(|l| !l.trim().is_empty()).map(|l| expand(l.trim())).collect()
+}
+
+/// Shader chain of a kind of video.
+pub fn load(category: Category) -> Vec<String> {
+    match category.file().and_then(|f| std::fs::read_to_string(f).ok()) {
+        Some(text) => parse(&text),
+        None => category.default_chain(),
+    }
+}
+
+pub fn save(category: Category, list: &[String]) {
+    if let Some(f) = category.file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, list.join("\n"));
     }

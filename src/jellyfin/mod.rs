@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod images;
 pub mod models;
 pub mod pending;
+pub mod tracks;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -327,8 +328,15 @@ impl Client {
         if query.unplayed_only {
             q.push(("isPlayed", "false"));
         }
-        if let Some(g) = &query.genre {
-            q.push(("genres", g.as_str()));
+        let tags;
+        if let Some(g) = query.genre.as_deref() {
+            // genre rebuilt from tags: any of its tags (Jellyfin reads "|" as "or")
+            if let Some(t) = tag_genre(g).filter(|_| library_types(library) == "Series") {
+                tags = t.join("|");
+                q.push(("tags", tags.as_str()));
+            } else {
+                q.push(("genres", g));
+            }
         }
         self.get_json("/Items", &q)
     }
@@ -346,11 +354,23 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.total_record_count)
     }
 
-    /// Genres present in a library (filter chips).
+    /// Genres present in a library (filter chips). For series, adds the genres
+    /// rebuilt from tags (see [`TAG_GENRES`]) that at least one series carries.
     pub fn library_genres(&self, library: &Item) -> Result<Vec<String>> {
-        let q =
-            [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", library_types(library))];
-        Ok(self.get_json::<QueryFilters>("/Items/Filters", &q)?.genres)
+        let types = library_types(library);
+        let q = [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", types)];
+        let QueryFilters { mut genres, tags } = self.get_json("/Items/Filters", &q)?;
+        if types == "Series" {
+            for (name, wanted) in TAG_GENRES {
+                let present = tags.iter().any(|t| wanted.iter().any(|w| t.eq_ignore_ascii_case(w)));
+                if present && !genres.iter().any(|g| g == name) {
+                    genres.push(name.to_string());
+                }
+            }
+            // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
+            genres.sort_by_key(|g| g.to_lowercase().replace(['é', 'è', 'ê'], "e"));
+        }
+        Ok(genres)
     }
 
     /// Is the item in an anime library (name containing "anim")?

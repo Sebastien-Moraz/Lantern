@@ -21,8 +21,8 @@ pub enum BrowseEvent {
     PlayLocal(String),
     /// Preferences: default quality (`None`: original).
     SetQuality(Option<crate::jellyfin::Quality>),
-    /// Preferences: shader preset.
-    SetShaders(Vec<String>),
+    /// Preferences: shader chain of a kind of video.
+    SetShaders(crate::shaders::Category, Vec<String>),
 }
 
 /// Sidebar navigation entry.
@@ -110,7 +110,8 @@ pub struct Browser {
     /// Preferences: accent color field, default quality and shaders.
     accent_field: Entity<TextField>,
     pref_quality: Option<crate::jellyfin::Quality>,
-    pref_shaders: Vec<String>,
+    /// Shader chains: anime, then live-action films and series.
+    pref_shaders: [Vec<String>; 2],
     /// The start page (preference) has been applied.
     started: bool,
     /// No server: local files only (chosen from the login screen).
@@ -121,6 +122,8 @@ pub struct Browser {
     search_seq: u64,
     /// Server unreachable: next automatic retry.
     retry_at: Option<std::time::Instant>,
+    /// Last silent refresh of the displayed page (see `refresh`).
+    refreshed_at: std::time::Instant,
     /// A file is being dragged over the "Local files" page.
     pub(crate) drag_over: bool,
     /// Actual width of the page area (measured during the previous render).
@@ -232,10 +235,11 @@ impl Browser {
             started: false,
             accent_field,
             pref_quality: None,
-            pref_shaders: Vec::new(),
+            pref_shaders: Default::default(),
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
+            refreshed_at: std::time::Instant::now(),
             drag_over: false,
             warmed: Default::default(),
             hovered: None,
@@ -496,6 +500,12 @@ impl Browser {
 
     /// (Re)loads the home: libraries, resume, next up, recently added.
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.load_home_with(false, cx);
+    }
+
+    /// `quiet`: a failure keeps the home already shown (background refresh) rather
+    /// than showing the "server unreachable" page.
+    fn load_home_with(&mut self, quiet: bool, cx: &mut Context<Self>) {
         self.fetch(
             false,
             cx,
@@ -513,18 +523,131 @@ impl Browser {
                 let counts = views.iter().filter_map(|v| Some((v.id.clone(), c.library_count(v).ok()?))).collect();
                 Ok(Home { views, resume, next_up, latest, counts, loaded: true, error: None })
             },
-            |this, r, cx| match r {
+            move |this, r, cx| match r {
                 Ok(h) => {
                     this.home = h;
                     this.retry_at = None;
                     this.open_start_page(cx);
                 }
+                Err(_) if quiet && this.home.loaded => {}
                 Err(e) => {
                     this.home.error = Some(e);
                     this.schedule_retry(cx);
                 }
             },
         );
+    }
+
+    /// Reloads the home and the displayed page without emptying them: new series and
+    /// episodes, watched marks, resume points appear without leaving the page, which
+    /// keeps its scroll position. Called after a playback, when the window comes back
+    /// to the front, and every minute while the catalogue is shown.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.client.is_none() || self.refreshed_at.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        self.refreshed_at = std::time::Instant::now();
+        self.load_home_with(true, cx);
+        match self.stack.last() {
+            Some(Page::Library { lib, items, query, .. }) => {
+                let n = (items.len() as u32).max(PAGE);
+                let (lib, query, genres_lib) = (lib.clone(), query.clone(), lib.clone());
+                self.fetch(
+                    true,
+                    cx,
+                    move |c| c.library(&lib, &query, 0, n),
+                    move |this, r, _| {
+                        let Ok(r) = r else { return };
+                        let Some(Page::Library { items, total, .. }) = this.stack.last_mut() else { return };
+                        // pages loaded meanwhile by scrolling are kept after the fresh ones
+                        let tail = if items.len() > n as usize { items.split_off(n as usize) } else { Vec::new() };
+                        *items = r.items;
+                        let seen: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+                        items.extend(tail.into_iter().filter(|i| !seen.contains(&i.id)));
+                        *total = r.total_record_count;
+                    },
+                );
+                self.fetch(
+                    true,
+                    cx,
+                    move |c| c.library_genres(&genres_lib),
+                    |this, r, _| {
+                        if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
+                            *genres = g;
+                        }
+                    },
+                );
+            }
+            Some(Page::Series { series, seasons, season, next_up, .. }) => {
+                let id = series.id.clone();
+                let season_id = seasons.get(*season).map(|s| s.id.clone());
+                // the season shown is the one of the next episode (not picked by hand):
+                // it follows if the next episode is now in another season
+                let follows_next = next_up.as_ref().is_some_and(|n| n.season_id.is_some() && n.season_id == season_id);
+                self.fetch(
+                    true,
+                    cx,
+                    move |c| {
+                        let full = c.item(&id)?;
+                        let seasons = c.seasons(&id)?;
+                        let next = c.series_next_up(&id).ok().flatten();
+                        let eps = match &season_id {
+                            Some(s) => Some(c.episodes(&id, s)?),
+                            None => None,
+                        };
+                        Ok((full, seasons, next, eps, season_id))
+                    },
+                    move |this, r, cx| {
+                        let Ok((full, new_seasons, next, eps, season_id)) = r else { return };
+                        let Some(Page::Series { series, seasons, season, episodes, next_up }) = this.stack.last_mut()
+                        else {
+                            return;
+                        };
+                        if seasons.is_empty() {
+                            return; // the page's first load is still on its way
+                        }
+                        *series = full;
+                        *next_up = next;
+                        // the same season stays selected (a new one may have been added before it)
+                        let mut kept = season_id.as_ref().and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
+                        let moved_to = next_up
+                            .as_ref()
+                            .and_then(|n| n.season_id.as_ref())
+                            .filter(|s| follows_next && Some(*s) != season_id.as_ref())
+                            .and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
+                        if moved_to.is_some() {
+                            kept = None; // episodes of the new season loaded below
+                        }
+                        *seasons = new_seasons;
+                        match (kept, eps) {
+                            (Some(i), Some(eps)) => {
+                                *season = i;
+                                *episodes = eps;
+                            }
+                            _ => {
+                                *season = moved_to.unwrap_or(0);
+                                this.load_episodes(cx);
+                            }
+                        }
+                    },
+                );
+            }
+            Some(Page::Detail { item }) => {
+                let id = item.id.clone();
+                self.fetch(
+                    true,
+                    cx,
+                    move |c| c.item(&id),
+                    |this, r, _| {
+                        if let (Ok(full), Some(Page::Detail { item })) = (r, this.stack.last_mut()) {
+                            *item = full;
+                        }
+                    },
+                );
+            }
+            // (search results: left as they are, rerunning would scroll back to the top)
+            Some(Page::Search { .. } | Page::Local | Page::Prefs) | None => {}
+        }
     }
 
     fn push(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -850,7 +973,7 @@ impl Browser {
             }
             Nav::Prefs => {
                 self.pref_quality = crate::jellyfin::load_quality();
-                self.pref_shaders = crate::shaders::load_active();
+                self.pref_shaders = Self::load_pref_shaders();
                 self.stack.push(Page::Prefs);
             }
         }
@@ -878,9 +1001,14 @@ impl Browser {
         cx.notify();
     }
 
-    fn set_default_shaders(&mut self, list: Vec<String>, cx: &mut Context<Self>) {
-        self.pref_shaders = list.clone();
-        cx.emit(BrowseEvent::SetShaders(list));
+    fn load_pref_shaders() -> [Vec<String>; 2] {
+        use crate::shaders::{Category, load};
+        [load(Category::Anime), load(Category::Other)]
+    }
+
+    fn set_default_shaders(&mut self, category: crate::shaders::Category, list: Vec<String>, cx: &mut Context<Self>) {
+        self.pref_shaders[(category == crate::shaders::Category::Other) as usize] = list.clone();
+        cx.emit(BrowseEvent::SetShaders(category, list));
         cx.notify();
     }
 
@@ -938,7 +1066,7 @@ impl Browser {
             }
             "prefs" => {
                 self.pref_quality = crate::jellyfin::load_quality();
-                self.pref_shaders = crate::shaders::load_active();
+                self.pref_shaders = Self::load_pref_shaders();
                 self.stack.push(Page::Prefs);
             }
             _ => {}

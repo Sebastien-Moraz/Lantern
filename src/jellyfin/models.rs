@@ -57,6 +57,8 @@ pub struct MediaStream {
     pub index: i32,
     pub codec: Option<String>,
     pub language: Option<String>,
+    /// Title set in the file ("VFF", "FR Forced [ASS]"…).
+    pub title: Option<String>,
     pub display_title: Option<String>,
     pub is_external: bool,
     /// "External": separate file at `delivery_url`; "Encode": burned in by the server.
@@ -73,6 +75,7 @@ pub struct MediaStream {
     pub channel_layout: Option<String>,
     pub is_forced: bool,
     pub is_default: bool,
+    pub is_hearing_impaired: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -277,6 +280,29 @@ impl Item {
 #[serde(rename_all = "PascalCase", default)]
 pub struct QueryFilters {
     pub genres: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+/// Genres TMDB does not offer for series (it has no "Romance", for instance), rebuilt
+/// from their tags: shown name, then the tags that put a series in it.
+pub const TAG_GENRES: &[(&str, &[&str])] = &[
+    ("Romance", &["romance", "romcom", "high school romance", "adult romance"]),
+    ("Tranche de vie", &["slice of life"]),
+    ("École", &["school", "school life", "high school", "japanese high school", "middle school"]),
+    ("Fantasy", &["fantasy", "magic", "fantasy world", "witch", "elves"]),
+    ("Isekai", &["isekai", "parallel world", "another world", "reincarnation"]),
+    ("Surnaturel", &["supernatural"]),
+    ("Super-héros", &["superhero", "super power"]),
+    ("Policier", &["crime investigation", "police procedural", "fbi"]),
+    ("Médical", &["medical", "medical drama", "hospital"]),
+    ("Historique", &["historical", "historical drama"]),
+    ("Post-apocalyptique", &["post-apocalyptic future", "dystopia"]),
+    ("Musique", &["music"]),
+];
+
+/// Tags behind a genre rebuilt from tags, if `genre` is one.
+pub fn tag_genre(genre: &str) -> Option<&'static [&'static str]> {
+    TAG_GENRES.iter().find(|(name, _)| *name == genre).map(|(_, tags)| *tags)
 }
 
 /// Sort order of a library.

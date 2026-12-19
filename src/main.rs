@@ -8,6 +8,7 @@
 // Windows: a graphical program, started without a console window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio;
 mod browse;
 #[cfg_attr(windows, path = "desktop_windows.rs")]
 mod desktop;
@@ -117,6 +118,41 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
                     }
                 }
                 Err(e) => println!("segments: {e}"),
+            }
+            Some(0)
+        }
+        "--jellyfin-tracks" => {
+            // audio track and subtitle chosen at the start of a playback (preferences applied)
+            let client = Client::new(Session::load());
+            let Some(id) = args.get(1) else {
+                eprintln!("usage: --jellyfin-tracks <id>");
+                return Some(2);
+            };
+            let item = match client.item(id) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Some(1);
+                }
+            };
+            let Some(source) = item.media_sources.first() else {
+                eprintln!("no playable file");
+                return Some(1);
+            };
+            let p = prefs::get();
+            println!("{} — audio {:?}, subtitles {:?}", item.name, p.audio_lang, p.subtitles);
+            let pick = jellyfin::tracks::pick(source, p.audio_lang, p.subtitles, None, false);
+            for s in source.media_streams.iter().filter(|s| s.kind == "Audio" || s.kind == "Subtitle") {
+                let chosen = Some(s.index) == pick.audio || Some(s.index) == pick.subtitle;
+                println!(
+                    "{} {:>2} {:<8} {:<40} lang={:?}{}",
+                    if chosen { "→" } else { " " },
+                    s.index,
+                    s.kind,
+                    s.display_title.as_deref().unwrap_or(""),
+                    jellyfin::tracks::lang(s),
+                    if s.kind == "Subtitle" && jellyfin::tracks::is_forced(s) { " forced" } else { "" }
+                );
             }
             Some(0)
         }

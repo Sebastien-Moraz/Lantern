@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use super::trickplay::Trickplay;
 use super::*;
+use crate::jellyfin::tracks::{self, Carry};
 use crate::jellyfin::{Client, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC};
 use crate::mpv::Track;
 
@@ -42,8 +43,10 @@ struct Stream {
     segments: Vec<MediaSegment>,
     /// Next episode ("Épisode suivant" button).
     next_episode: Option<Item>,
-    /// The item is in an anime library ("shaders pour les animés" option).
+    /// The item is in an anime library: Anime4K rather than FSRCNNX.
     anime: bool,
+    /// Tracks to select once the file is open.
+    pick: tracks::Pick,
 }
 
 /// Settings to apply once mpv has opened the file.
@@ -87,6 +90,10 @@ pub(super) struct JellyfinPlayback {
     /// Next episode of the series, if there is one.
     pub(super) next_episode: Option<Item>,
     _trickplay_task: Option<gpui::Task<()>>,
+    /// A subtitle was chosen by hand: it no longer follows the audio track.
+    sub_by_hand: bool,
+    /// Leaving for the next episode: `last_pos` keeps the position to report.
+    position_frozen: bool,
 }
 
 /// Escaped mpv option value (`%length%text`): commas and `=` allowed.
@@ -132,11 +139,7 @@ fn stream_label(s: &MediaStream) -> String {
     s.display_title.clone().or_else(|| s.language.clone()).unwrap_or_else(|| format!("Piste {}", s.index))
 }
 
-/// Image subtitle (PGS, VobSub…): cannot be delivered as a separate file when transcoding.
-fn is_image_subtitle(s: &MediaStream) -> bool {
-    let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
-    matches!(codec.as_str(), "pgssub" | "pgs" | "dvdsub" | "dvbsub" | "vobsub" | "hdmv_pgs_subtitle")
-}
+use tracks::is_image as is_image_subtitle;
 
 /// Prepares the stream (blocking: call it in the background).
 fn prepare(
@@ -166,6 +169,7 @@ fn prepare(
             segments: Vec::new(),
             next_episode: None,
             anime: false,
+            pick: Default::default(),
         });
     }
     let session = Client::new_play_session_id();
@@ -193,6 +197,7 @@ fn prepare(
         segments: Vec::new(),
         next_episode: None,
         anime: false,
+        pick: Default::default(),
     })
 }
 
@@ -261,6 +266,16 @@ impl TrackMap<'_> {
 }
 
 impl JellyfinPlayback {
+    /// Subtitle going with the audio track `audio` (the rule of `tracks::pick`).
+    fn subtitle_for_audio(&self, audio: i32) -> SubChoice {
+        let p = crate::prefs::get();
+        let lang =
+            self.source.media_streams.iter().find(|s| s.kind == "Audio" && s.index == audio).and_then(tracks::lang);
+        let carry = Carry { audio: lang, sub: None };
+        let pick = tracks::pick(&self.source, p.audio_lang, p.subtitles, Some(&carry), self.transcoded.is_some());
+        pick.subtitle.map_or(SubChoice::Off, SubChoice::Track)
+    }
+
     fn map(&self) -> TrackMap<'_> {
         TrackMap {
             source: &self.source,
@@ -308,12 +323,17 @@ impl Player {
     pub(super) fn play_jellyfin(&mut self, item: Item, start: f64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
         self.osd(format!("Chargement de « {} »…", item.name), cx);
+        // one episode after another: no catalogue in between
+        self.preparing = self.jellyfin.is_some();
+        self.play_seq += 1;
+        let seq = self.play_seq;
         // mpv's render context is created while the server prepares the stream
         self.idle_ticks = 0;
         if let Some(m) = &self.mpv {
             m.prepare_render();
         }
         let quality = self.jellyfin_quality;
+        let carry = self.carry.clone();
         let retry_item = item.clone();
         let c = client.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -321,19 +341,30 @@ impl Player {
                 .background_executor()
                 .spawn(async move {
                     let full = c.item(&item.id)?;
-                    let mut stream = prepare(&c, &full, quality, start, None)?;
+                    let source = full.media_sources.first().ok_or("aucun fichier lisible pour cet élément")?;
+                    let transcoded = quality.is_some_and(|q| needs_transcode(q, source));
+                    let p = crate::prefs::get();
+                    let carry = carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
+                    let pick = tracks::pick(source, p.audio_lang, p.subtitles, carry.as_ref(), transcoded);
+                    let mut stream = prepare(&c, &full, quality, start, pick.audio)?;
+                    stream.pick = pick;
                     // optional: without a detection plugin, no segments
                     stream.segments = c.media_segments(&full.id).unwrap_or_default();
                     stream.next_episode = c.next_episode(&full).ok().flatten();
-                    if crate::prefs::get().anime_only_shaders {
-                        stream.anime = c.in_anime_library(&full.id);
-                    }
+                    stream.anime = c.in_anime_library(&full.id);
                     Ok::<_, String>((full, stream))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match r {
-                Ok((full, stream)) => this.start_stream(client, full, stream, start, window, cx),
+                _ if this.play_seq != seq => {} // closed, or another title asked for meanwhile
+                Ok((full, stream)) => {
+                    this.chained = std::mem::take(&mut this.preparing);
+                    this.start_stream(client, full, stream, start, window, cx)
+                }
                 Err(e) => {
+                    this.preparing = false;
+                    // the previous episode is closed on the server (watched mark)
+                    this.stop_jellyfin(cx);
                     this.error = Some(e.into());
                     this.retry = Some(Retry::Jellyfin(Box::new(retry_item), start));
                     cx.notify();
@@ -355,9 +386,11 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         let Some(source) = item.media_sources.first().cloned() else { return };
         self.stop_jellyfin(cx);
+        // (a new playback: its own end may chain on again, even for an episode already seen)
+        self.autoplayed_for = None;
         self.clear_frame(window, cx);
-        let shaders = !crate::prefs::get().anime_only_shaders || stream.anime;
-        self.apply_playback_prefs(&m, shaders, window);
+        let category = if stream.anime { crate::shaders::Category::Anime } else { crate::shaders::Category::Other };
+        self.apply_playback_prefs(&m, category, window);
         let loaded_gen = m.state().file_gen;
         self.ended_naturally = false;
         if let Err(e) = load_into(&m, &item, &stream, start, false) {
@@ -380,7 +413,14 @@ impl Player {
             transcoded_audio: stream.audio,
             sub_urls: stream.subtitles.iter().cloned().collect(),
             requested_subs: Default::default(),
-            post_load: PostLoad { loaded_gen, done: false, audio: None, sub: SubChoice::Auto },
+            sub_by_hand: false,
+            position_frozen: false,
+            post_load: PostLoad {
+                loaded_gen,
+                done: false,
+                audio: stream.pick.audio,
+                sub: stream.pick.subtitle.map_or(SubChoice::Off, SubChoice::Track),
+            },
             frozen: false,
             reload_seq: 0,
             report,
@@ -494,25 +534,41 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(j), Some(m)) = (&self.jellyfin, self.mpv.clone()) else { return };
+        let Some(m) = self.mpv.clone() else { return };
+        if self.jellyfin.is_none() {
+            return;
+        }
+        self.remember_choice(kind, index);
+        let Some(j) = &mut self.jellyfin else { return };
+        if kind == TrackKind::Sub {
+            j.sub_by_hand = true;
+        }
+        // subtitles follow the audio (forced ones for French audio, full ones
+        // otherwise), unless they were chosen by hand
+        let follow = match (kind, index) {
+            (TrackKind::Audio, Some(i)) if !j.sub_by_hand => Some(j.subtitle_for_audio(i)),
+            _ => None,
+        };
+        let Some(j) = &self.jellyfin else { return };
         match (kind, index) {
             (TrackKind::Sub, None) => m.set_string("sid", "no"),
-            (TrackKind::Sub, Some(i)) => match j.map().mpv_sub_id(i, &self.tracks) {
-                Some(id) => m.set_string("sid", &id.to_string()),
-                None if add_subtitle(&m, &j.map(), i) => self.osd("Chargement des sous-titres…", cx),
-                None => self.osd("Ce sous-titre n'est disponible qu'en qualité originale", cx),
-            },
+            (TrackKind::Sub, Some(i)) => self.show_subtitle(&m, i, cx),
             (TrackKind::Audio, Some(i)) if j.transcoded.is_some() => {
                 if j.transcoded_audio != Some(i) {
                     let q = j.transcoded;
                     let label =
                         self.jellyfin_tracks(TrackKind::Audio).into_iter().find(|t| t.index == i).map(|t| t.label);
-                    self.reload_jellyfin(q, Some(i), label.unwrap_or_default(), window, cx);
+                    self.reload_jellyfin_with(q, Some(i), follow, label.unwrap_or_default(), window, cx);
                 }
             }
             (TrackKind::Audio, Some(i)) => {
                 if let Some(id) = j.map().mpv_audio_id(i, &self.tracks) {
                     m.set_string("aid", &id.to_string());
+                }
+                match follow {
+                    Some(SubChoice::Track(s)) => self.show_subtitle(&m, s, cx),
+                    Some(SubChoice::Off) => m.set_string("sid", "no"),
+                    _ => {}
                 }
             }
             (TrackKind::Audio, None) => {}
@@ -520,6 +576,34 @@ impl Player {
         self.tracks = m.tracks();
         self.menu = Menu::Closed;
         cx.notify();
+    }
+
+    /// Shows the subtitle `i` (Jellyfin index), loading it if it is a separate file.
+    fn show_subtitle(&mut self, m: &Mpv, i: i32, cx: &mut Context<Self>) {
+        let Some(j) = &self.jellyfin else { return };
+        match j.map().mpv_sub_id(i, &self.tracks) {
+            Some(id) => m.set_string("sid", &id.to_string()),
+            None if add_subtitle(m, &j.map(), i) => self.osd("Chargement des sous-titres…", cx),
+            None => self.osd("Ce sous-titre n'est disponible qu'en qualité originale", cx),
+        }
+    }
+
+    /// A track chosen by hand: kept for the next episodes of the series (same
+    /// language, forced or full subtitles), as long as the player stays open.
+    fn remember_choice(&mut self, kind: TrackKind, index: Option<i32>) {
+        let Some(j) = &self.jellyfin else { return };
+        let Some(series) = j.item.series_id.clone() else { return };
+        let stream =
+            |kind: &str| index.and_then(|i| j.source.media_streams.iter().find(|s| s.kind == kind && s.index == i));
+        let mut carry = match self.carry.take() {
+            Some((s, c)) if s == series => c,
+            _ => Carry::default(),
+        };
+        match kind {
+            TrackKind::Audio => carry.audio = stream("Audio").and_then(tracks::lang).or(carry.audio),
+            TrackKind::Sub => carry.sub = Some(Carry::sub_of(stream("Subtitle"))),
+        }
+        self.carry = Some((series, carry));
     }
 
     /// Adds the subtitles (with their name and language) and restores the wanted tracks,
@@ -578,12 +662,25 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reload_jellyfin_with(q, audio, None, label, window, cx);
+    }
+
+    /// Same, with the subtitle `sub` rather than the current one.
+    fn reload_jellyfin_with(
+        &mut self,
+        q: Option<Quality>,
+        audio: Option<i32>,
+        sub: Option<SubChoice>,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(j), Some(m)) = (&mut self.jellyfin, self.mpv.clone()) else { return };
-        let sub = match j.current_sub(&self.tracks) {
+        let sub = sub.unwrap_or(match j.current_sub(&self.tracks) {
             Some(i) => SubChoice::Track(i),
             None if self.tracks.iter().any(|t| t.kind == TrackKind::Sub) => SubChoice::Off,
             None => SubChoice::Auto,
-        };
+        });
         let pos = if self.st.pos > 0. { self.st.pos } else { j.last_pos };
         let paused = self.st.paused;
         j.reload_seq += 1;
@@ -698,7 +795,7 @@ impl Player {
         if idle {
             return;
         }
-        if pos > 0. {
+        if pos > 0. && !j.position_frozen {
             j.last_pos = pos;
         }
         if j.last_report.elapsed() < REPORT_EVERY && paused == j.report.is_paused {
@@ -746,20 +843,43 @@ impl Player {
         }
     }
 
+    /// Goes on to the next episode ("Épisode suivant" button). `finished`: the current one
+    /// reached its credits, it is reported as watched to the end. It is paused while the
+    /// next one is prepared, and its position no longer moves.
+    pub(super) fn play_next_episode(
+        &mut self,
+        next: Item,
+        finished: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let duration = self.st.duration;
+        if let Some(j) = &mut self.jellyfin {
+            if finished && duration > 0. {
+                j.last_pos = duration;
+            }
+            j.position_frozen = true;
+        }
+        if let Some(m) = &self.mpv {
+            m.set_flag("pause", true);
+        }
+        let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
+        self.play_jellyfin(next, start, window, cx);
+    }
+
     /// Jumps to the end of the current segment ("Passer…" button or S key).
     pub(super) fn skip_segment(&mut self, _: &SkipSegment, window: &mut Window, cx: &mut Context<Self>) {
         let Some(seg) = self.current_segment().cloned() else { return };
         if self.segment_ends_file(&seg) {
             // end of the item: the server marks it "watched", then the next episode
             // starts if there is one, otherwise we go back to the catalogue
+            if let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
+                self.play_next_episode(next, true, window, cx);
+                return;
+            }
             let duration = self.st.duration;
             if let Some(j) = &mut self.jellyfin {
                 j.last_pos = duration;
-            }
-            if let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
-                let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
-                self.play_jellyfin(next, start, window, cx);
-                return;
             }
             self.close_media(&CloseMedia, window, cx);
             return;
@@ -801,7 +921,8 @@ impl Player {
                     }
                 })
                 .await;
-            let _ = browser.update(cx, |b, cx| b.load_home(cx));
+            // watched mark, resume point: the page shown is up to date at once
+            let _ = browser.update(cx, |b, cx| b.refresh(cx));
         })
         .detach();
     }

@@ -35,9 +35,13 @@ data class MediaStream(
     val index: Int = 0,
     val codec: String? = null,
     val language: String? = null,
+    /** Title set in the file ("VFF", "FR Forced [ASS]"…). */
+    val title: String? = null,
     val displayTitle: String? = null,
     val isExternal: Boolean = false,
     val isForced: Boolean = false,
+    val isDefault: Boolean = false,
+    val isHearingImpaired: Boolean = false,
     /** "External": separate file at `deliveryUrl`; "Encode": burned in by the server. */
     val deliveryMethod: String? = null,
     val deliveryUrl: String? = null,

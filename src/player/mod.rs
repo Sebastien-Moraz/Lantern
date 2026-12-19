@@ -87,6 +87,7 @@ enum Menu {
     Subs,
     Shaders,
     Quality,
+    Sound,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +102,8 @@ pub struct Player {
     focus: FocusHandle,
     /// Active GLSL shader chain (mpv paths, in order).
     active_shaders: Vec<String>,
+    /// Kind of the video playing (anime or not): which chain the menu changes.
+    shader_category: shaders::Category,
     /// Shaders embedded in the binary (the project's shaders/ folder).
     available_shaders: Vec<String>,
     show_stats: bool,
@@ -152,11 +155,25 @@ pub struct Player {
     browser: Entity<crate::browse::Browser>,
     /// Current Jellyfin playback (reporting sent to the server).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
+    /// The next episode is being prepared (server requests) while the previous one has
+    /// ended: the player stays on screen rather than flashing the catalogue.
+    preparing: bool,
+    /// Incremented on every playback request and on closing: a preparation still on
+    /// its way when another one starts (or the player is closed) is dropped.
+    play_seq: u64,
+    /// The playback about to start follows another one (next episode).
+    chained: bool,
+    /// Tracks chosen by hand in a series (its id): applied to its next episodes.
+    carry: Option<(String, crate::jellyfin::tracks::Carry)>,
     /// Chosen quality (transcoding by the server), `None`: original.
     jellyfin_quality: Option<crate::jellyfin::Quality>,
     /// Last generations seen (tracks, file): re-read when they change.
     tracks_gen: u64,
     file_gen: u64,
+    /// Sound setting and channel layout the audio filters were last built for.
+    sound_applied: Option<(crate::audio::Sound, String)>,
+    /// `false` once mpv has refused the spatialisation filter (missing from its build).
+    spatial_available: bool,
     /// "Software rendering" banner closed by the user.
     banner_closed: bool,
     /// Episode whose end has already started the next one (only once).
@@ -247,6 +264,13 @@ impl Player {
         .detach();
 
         let browser = cx.new(|cx| crate::browse::Browser::new(window, cx));
+        // back to the window: the catalogue shown catches up with the server
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.st.idle {
+                this.browser.update(cx, |b, cx| b.refresh(cx));
+            }
+        })
+        .detach();
         cx.subscribe_in(&browser, window, |this, _, e: &crate::browse::BrowseEvent, window, cx| match e {
             crate::browse::BrowseEvent::Play { item, start } => {
                 this.play_jellyfin((**item).clone(), *start, window, cx)
@@ -268,23 +292,27 @@ impl Player {
                 this.jellyfin_quality = *q;
                 crate::jellyfin::save_quality(*q);
             }
-            crate::browse::BrowseEvent::SetShaders(list) => this.apply_shaders(list.clone(), cx),
+            crate::browse::BrowseEvent::SetShaders(category, list) => {
+                shaders::save(*category, list);
+                // the video playing is of that kind: changed right away
+                if *category == this.shader_category && !this.st.idle {
+                    this.apply_shaders(list.clone(), cx);
+                }
+            }
         })
         .detach();
 
         if let Err(e) = shaders::install() {
             eprintln!("Could not extract shaders: {e}");
         }
-        let active_shaders = shaders::load_active();
-        if let Some(m) = &mpv
-            && m.supports_shaders()
-        {
-            m.set_shaders(&active_shaders);
+        if let Err(e) = crate::audio::install() {
+            eprintln!("Could not extract the head measurements: {e}");
         }
-
         let mut this = Self {
             focus,
-            active_shaders,
+            // set at each playback, by kind of video (see `apply_playback_prefs`)
+            active_shaders: Vec::new(),
+            shader_category: shaders::Category::default(),
             available_shaders: shaders::available(),
             show_stats: false,
             log_stats: std::env::var_os("PLAYER_STATS").is_some(),
@@ -318,9 +346,15 @@ impl Player {
             desktop,
             browser,
             jellyfin: None,
+            carry: None,
+            preparing: false,
+            play_seq: 0,
+            chained: false,
             jellyfin_quality: crate::jellyfin::load_quality(),
             tracks_gen: 0,
             file_gen: 0,
+            sound_applied: None,
+            spatial_available: true,
             banner_closed: false,
             autoplayed_for: None,
             ended_naturally: false,
@@ -425,6 +459,10 @@ impl Player {
             }
         }
         self.jellyfin_tick(cx);
+        // catalogue on screen: refreshed every minute (new episodes, watched marks)
+        if self.st.idle && self.ticks % 400 == 0 && window.is_window_active() {
+            self.browser.update(cx, |b, cx| b.refresh(cx));
+        }
 
         // Idle for a while: mpv's render context is released (OpenGL, CUDA).
         if self.st.idle {
@@ -474,8 +512,8 @@ impl Player {
         if !ps.idle || self.loading_since.is_some_and(|t| t.elapsed() > LOAD_GRACE) {
             self.loading_since = None;
         }
-        let st = Status {
-            idle: ps.idle && self.loading_since.is_none(),
+        let mut st = Status {
+            idle: ps.idle && self.loading_since.is_none() && !self.preparing,
             pos: ps.pos,
             duration: ps.duration,
             paused: ps.paused,
@@ -489,7 +527,23 @@ impl Player {
         };
         if ps.eof_gen != self.eof_gen {
             self.eof_gen = ps.eof_gen;
-            self.ended_naturally = true;
+            // A stream cut off (network, server restarted) also ends in "end of file" once
+            // mpv has played what it had in its cache: only an end reached near the real
+            // end counts, otherwise the episode would be marked watched and the next one started.
+            let (pos, duration) = (self.st.pos, self.st.duration);
+            let near_end = duration <= 0. || pos >= duration - 30. || pos >= duration * 0.95;
+            if near_end {
+                self.ended_naturally = true;
+            } else {
+                self.playback_failed(
+                    format!(
+                        "La lecture s'est arrêtée à {} sur {} : la connexion au serveur a sans doute été perdue.",
+                        crate::ui::format::fmt_time(pos),
+                        crate::ui::format::fmt_time(duration)
+                    ),
+                    cx,
+                );
+            }
         }
         if ps.error_gen != self.error_gen {
             self.error_gen = ps.error_gen;
@@ -498,13 +552,25 @@ impl Player {
         if st.idle && !self.st.idle {
             self.clear_frame(window, cx);
             // played to the end: the next episode follows on, otherwise back to the catalogue
-            if !(std::mem::take(&mut self.ended_naturally) && self.autoplay_next(window, cx)) {
+            if std::mem::take(&mut self.ended_naturally) && self.autoplay_next(window, cx) {
+                st.idle = false; // the next episode is being prepared: no catalogue meanwhile
+            } else {
                 self.stop_jellyfin(cx);
             }
         }
         if ps.tracks_gen != self.tracks_gen {
             self.tracks_gen = ps.tracks_gen;
             self.tracks = m.tracks();
+        }
+        // sound processing: follows the setting and the channels of the track being played
+        let sound = (crate::prefs::sound(), ps.audio_layout);
+        if self.sound_applied.as_ref() != Some(&sound) {
+            let af = |spatial| crate::audio::filters(sound.0, &sound.1, spatial);
+            if !m.set_audio_filters(&af(self.spatial_available)) && self.spatial_available {
+                self.spatial_available = false;
+                m.set_audio_filters(&af(false));
+            }
+            self.sound_applied = Some(sound);
         }
         // back cache: recomputed for each file, then every ~5 s (estimated bitrate)
         if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
@@ -545,8 +611,10 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         self.stop_jellyfin(cx);
         self.clear_frame(window, cx);
-        // local file: the library is unknown, shaders apply
-        self.apply_playback_prefs(&m, true, window);
+        // local file: the library is unknown, the folder or file name may tell
+        let anime = source.to_lowercase().contains("anime");
+        let category = if anime { shaders::Category::Anime } else { shaders::Category::Other };
+        self.apply_playback_prefs(&m, category, window);
         self.ended_naturally = false;
         match m.load(source) {
             Ok(()) => {
@@ -569,8 +637,8 @@ impl Player {
 impl Player {
     /// Preferences applied to each new playback: languages, subtitles, speed,
     /// resume (local files), shaders, fullscreen, statistics.
-    /// `shaders`: the video is eligible for shaders ("Animés seulement" option).
-    pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, shaders: bool, window: &mut Window) {
+    /// `category`: kind of video, which picks the shader chain.
+    pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, category: shaders::Category, window: &mut Window) {
         use crate::prefs::SubPref;
         let p = crate::prefs::get();
         m.set_string("alang", p.audio_lang.mpv_alang());
@@ -585,15 +653,21 @@ impl Player {
         m.set_string("sid", sid);
         m.set_string("subs-fallback", fallback);
         m.set_string("subs-fallback-forced", forced);
-        m.set_f64("speed", p.speed);
-        m.set_string("resume-playback", if p.resume { "yes" } else { "no" });
-        if m.supports_shaders() {
-            m.set_shaders(if shaders { &self.active_shaders } else { &[] });
+        // the next episode keeps the speed, the window and the panels as the viewer left them
+        let chained = std::mem::take(&mut self.chained);
+        if !chained {
+            m.set_f64("speed", p.speed);
         }
-        if p.start_fullscreen && !window.is_fullscreen() {
+        m.set_string("resume-playback", if p.resume { "yes" } else { "no" });
+        self.shader_category = category;
+        self.active_shaders = shaders::load(category);
+        if m.supports_shaders() {
+            m.set_shaders(&self.active_shaders);
+        }
+        if p.start_fullscreen && !window.is_fullscreen() && !chained {
             window.toggle_fullscreen();
         }
-        if p.stats_at_launch {
+        if p.stats_at_launch && !chained {
             self.show_stats = true;
         }
     }

@@ -228,7 +228,7 @@ impl Player {
                     )
                     .children(next.map(|n| {
                         icon_button("next-episode", Icon::Next, true).on_click(
-                            cx.listener(move |this, _, w, cx| this.play_jellyfin(n.clone(), n.resume_secs(), w, cx)),
+                            cx.listener(move |this, _, w, cx| this.play_next_episode(n.clone(), false, w, cx)),
                         )
                     }))
                     .child(div().w(px(6.)))

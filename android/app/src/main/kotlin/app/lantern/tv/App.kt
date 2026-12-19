@@ -16,6 +16,7 @@ import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.Session
 import app.lantern.tv.jellyfin.randomId
+import app.lantern.tv.player.Sound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -56,6 +57,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var error by mutableStateOf<String?>(null)
     var seasons by mutableStateOf<List<Item>>(emptyList())
     var season by mutableStateOf<String?>(null)
+    /** A season was picked by hand: it no longer follows the next episode. */
+    var seasonByHand = false
     var episodes by mutableStateOf<List<Item>>(emptyList())
     var nextUp by mutableStateOf<Item?>(null)
     val episodeRow = LazyListState()
@@ -88,10 +91,39 @@ object App {
     var quality: Quality? = null
         private set
 
+    /** Tracks chosen by hand in a series (its id): applied to its next episodes, until the app closes. */
+    var carry: Pair<String, app.lantern.tv.jellyfin.Carry>? = null
+
+    /** Sound setting of the player, kept between launches. */
+    var sound by mutableStateOf(Sound())
+        private set
+
+    fun chooseSound(s: Sound) {
+        sound = s
+        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit().putString("sound", s.encode()).apply()
+    }
+
     fun chooseQuality(q: Quality?) {
         quality = q
         context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
             .putString("quality", q?.let { "${it.width}x${it.height}@${it.bitrate}" }.orEmpty()).apply()
+    }
+
+    /**
+     * End of a playback the server did not receive (network down at that moment): kept
+     * and sent again with the next catalogue load, so that the watched mark and the
+     * resume point are not lost.
+     */
+    fun keepPendingStop(r: app.lantern.tv.jellyfin.PlaybackReport) {
+        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
+            .putString("pendingStop", JSON.encodeToString(app.lantern.tv.jellyfin.PlaybackReport.serializer(), r)).apply()
+    }
+
+    suspend fun flushPendingStop() {
+        val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
+        val text = prefs.getString("pendingStop", null) ?: return
+        val r = runCatching { JSON.decodeFromString(app.lantern.tv.jellyfin.PlaybackReport.serializer(), text) }.getOrNull()
+        if (r == null || runCatching { client.reportStopped(r) }.isSuccess) prefs.edit().remove("pendingStop").apply()
     }
 
     /** Screens, the last one being shown. Empty when signed out. */
@@ -109,6 +141,7 @@ object App {
         quality = prefs.getString("quality", null)?.let { text ->
             QUALITIES.firstOrNull { "${it.width}x${it.height}@${it.bitrate}" == text }
         }
+        sound = Sound.decode(prefs.getString("sound", null))
         useClient(Client(session))
     }
 

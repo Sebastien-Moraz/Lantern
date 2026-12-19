@@ -143,7 +143,7 @@ impl Browser {
                     .left_0()
                     .w_full()
                     .h(px(image_h))
-                    .children(cover(self.picture(item, Shape::Backdrop))),
+                    .children(cover(self.picture(item, Shape::Backdrop), 0.)),
             )
             .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(0.72)).bg(fade(90.)))
             .child(div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.6)).bg(fade(0.)))
@@ -261,8 +261,12 @@ impl Browser {
 }
 
 /// Image covering its container (cropped), or nothing while waiting.
-pub(super) fn cover(picture: Option<Picture>) -> Option<AnyElement> {
-    let fill = |i: Arc<RenderImage>| img(i).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover);
+/// `radius`: corner rounding, that of the frame: the frame's `overflow_hidden` cuts
+/// out a rectangle, not its rounded corners, so the image has to be rounded itself.
+pub(super) fn cover(picture: Option<Picture>, radius: f32) -> Option<AnyElement> {
+    let fill = move |i: Arc<RenderImage>| {
+        img(i).absolute().top_0().left_0().size_full().rounded(px(radius)).object_fit(ObjectFit::Cover)
+    };
     let Picture { image, fade_from } = picture?;
     Some(match fade_from {
         None => fill(image).into_any_element(),
@@ -348,20 +352,28 @@ impl Render for Browser {
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),
         };
-        // measures the page area; if it changes, redraw (grids)
+        // measures the page area; if it changes, redraw (grids, home banner). Not with
+        // `window.refresh()`: gpui ignores it while a frame is being drawn, the new
+        // size would only show at the next mouse movement.
         let width = self.main_width.clone();
         let entity = cx.entity();
+        let redraw = |entity: gpui::Entity<Browser>, cx: &mut gpui::App| {
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.notify()))
+        };
+        let measured = entity.clone();
         let probe = gpui::canvas(
-            move |b, window, _| {
+            move |b, _, cx| {
                 let w = b.size.width / px(1.);
                 if (width.get() - w).abs() > 0.5 {
                     width.set(w);
-                    window.refresh();
+                    redraw(measured, cx);
                 }
             },
             // scrollbar drag: tracked across the whole window
             move |_, _, window, cx| {
-                entity.read(cx).refresh_stale_scrollbar(window);
+                if entity.read(cx).scrollbar_is_stale() {
+                    redraw(entity.clone(), cx);
+                }
                 let e = entity.clone();
                 window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, _, cx| {
                     if phase == gpui::DispatchPhase::Bubble && ev.pressed_button == Some(gpui::MouseButton::Left) {

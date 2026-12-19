@@ -77,8 +77,6 @@ pub struct Prefs {
     pub audio_lang: AudioLang,
     pub subtitles: SubPref,
     pub speed: f64,
-    /// Shaders only for the anime library.
-    pub anime_only_shaders: bool,
     /// Resume where we left off (otherwise always from the start).
     pub resume: bool,
     pub auto_skip_intro: bool,
@@ -91,6 +89,8 @@ pub struct Prefs {
     pub last_library: Option<String>,
     pub start_fullscreen: bool,
     pub stats_at_launch: bool,
+    /// Sound processing (also changed from the player's menu).
+    pub sound: crate::audio::Sound,
 }
 
 impl Default for Prefs {
@@ -100,7 +100,6 @@ impl Default for Prefs {
             audio_lang: AudioLang::French,
             subtitles: SubPref::French,
             speed: 1.,
-            anime_only_shaders: false,
             resume: true,
             auto_skip_intro: false,
             autoplay_next: true,
@@ -109,6 +108,7 @@ impl Default for Prefs {
             last_library: None,
             start_fullscreen: false,
             stats_at_launch: false,
+            sound: Default::default(),
         }
     }
 }
@@ -130,6 +130,14 @@ pub fn get() -> Prefs {
         .unwrap_or_default();
     *PREFS.write().unwrap() = Some(p.clone());
     p
+}
+
+/// The "Son" setting alone (read at every tick of the player: no copy of the rest).
+pub fn sound() -> crate::audio::Sound {
+    match PREFS.read().unwrap().as_ref() {
+        Some(p) => p.sound,
+        None => get().sound,
+    }
 }
 
 /// Modifies the preferences, saves them and applies the accent color.

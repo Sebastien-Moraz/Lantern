@@ -101,6 +101,7 @@ fun Home(screen: HomeScreen) {
     }
     LaunchedEffect(catalogueVersion) {
         attempt({ screen.error = it }) {
+            App.flushPendingStop()
             val data = loadHome()
             // the focused card may be gone (item finished): the first card takes over
             val keys = data.rows.flatMap { r -> r.items.map { "${r.key}|${it.id}" } } + data.views.map { "lib|${it.id}" }

@@ -10,6 +10,8 @@ package app.lantern.tv.player
 
 import android.content.Context
 import android.hardware.display.DisplayManager
+import android.media.AudioManager
+import android.media.audiofx.DynamicsProcessing
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -59,6 +61,9 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     var loaded by mutableStateOf(false)
 
     /** The end of the file was reached. */
+    /** The stream stopped well before the end (connection lost): not "watched". */
+    var cutOff by mutableStateOf(false)
+
     var ended by mutableStateOf(false)
 
     /** The file could not be opened. */
@@ -82,6 +87,12 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
      */
     private var holding = false
     private var holdId = 0
+    /** Audio session of mpv's output: the system's sound effects are attached to it. */
+    private val audioSession = runCatching {
+        context.getSystemService(AudioManager::class.java).generateAudioSessionId()
+    }.getOrDefault(0)
+    private var effect: DynamicsProcessing? = null
+    private var sound: Sound? = null
     private val displays = context.getSystemService(DisplayManager::class.java)
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
@@ -108,6 +119,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             "hwdec" to "mediacodec",
             "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
             "ao" to "audiotrack,opensles",
+            "audiotrack-session-id" to "$audioSession",
             "force-window" to "no",
             "idle" to "yes",
             // the end of the file pauses on the last frame: we decide what comes next
@@ -170,7 +182,12 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         when (property) {
             "pause" -> ui { if (!holding) paused = value }
             "paused-for-cache" -> ui { buffering = value || !loaded || holding }
-            "eof-reached" -> ui { ended = value }
+            // a stream cut off (network, server restarted) also ends in "end of file" once
+            // the cache is played: only an end near the real end counts as finished
+            "eof-reached" -> ui {
+                val nearEnd = duration <= 0 || pos >= duration - 30 || pos >= duration * 0.95
+                if (value && !nearEnd) cutOff = true else ended = value
+            }
         }
     }
 
@@ -298,7 +315,13 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             ).joinToString(" · "))
             add("Images perdues" to "${s("frame-drop-count") ?: "0"} à l'affichage · ${s("decoder-frame-drop-count") ?: "0"} au décodage")
             n("video-bitrate")?.let { add("Débit vidéo" to "%.1f Mb/s".format(it / 1e6)) }
-            add("Audio" to listOfNotNull(s("audio-codec-name")?.uppercase(), s("audio-params/channel-count")?.let { "$it canaux" }, s("current-ao")).joinToString(" · "))
+            // ("spdif-eac3": the track goes out as it is, decoded by the amplifier or the TV)
+            val out = s("audio-out-params/format")
+            add("Audio" to listOfNotNull(
+                s("audio-codec-name")?.uppercase(),
+                s("audio-params/channel-count")?.let { "$it canaux" },
+                if (out?.startsWith("spdif") == true) "flux d'origine (passthrough)" else s("audio-out-params/channel-count")?.let { "sortie $it canaux" },
+            ).joinToString(" · "))
             n("demuxer-cache-duration")?.let { add("Cache" to "%.0f s en avance".format(it)) }
         }
     }
@@ -311,6 +334,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         loaded = false
         buffering = true
         ended = false
+        cutOff = false
         failed = false
         pos = start
         fps = 0.0
@@ -366,6 +390,57 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         }
     }
 
+    /**
+     * Applies the "Son" setting: `formats` are the compressed formats the audio output
+     * plays as they are (see `passthroughFormats`).
+     */
+    fun applySound(value: Sound, formats: List<String>) {
+        if (destroyed || value == sound) return
+        val first = sound == null
+        sound = value
+        // mpv's own mix into stereo: the only place where the centre channel can be
+        // raised (this build has no audio filter); +4.6 dB on top of the usual -3 dB
+        val stereo = value.decoded
+        val compressor = if (value.night) nightEffect(true) else if (value.dialogue) nightEffect(false) else null
+        effect?.release()
+        effect = compressor
+        for ((k, v) in listOf(
+            "audio-spdif" to if (value.passthrough && !value.decoded) formats.joinToString(",") else "",
+            "audio-channels" to if (stereo) "stereo" else "auto-safe",
+            "audio-swresample-o" to if (value.dialogue) "center_mix_level=1.2" else "",
+            // the raised centre must not clip: the limiter of `nightEffect`, or a quieter mix
+            "audio-normalize-downmix" to if (value.dialogue && compressor == null) "yes" else "no",
+            // without the system's compressor: at least the one described in Dolby tracks
+            "ad-lavc-ac3drc" to if (value.night && compressor == null) "1" else "0",
+        )) {
+            lib.setPropertyString(k, v)
+        }
+        // a track being played is opened again with the new output
+        if (!first && loaded) {
+            val current = tracks.firstOrNull { it.type == "audio" && it.selected }?.id ?: return
+            lib.setPropertyString("aid", "no")
+            lib.setPropertyString("aid", "$current")
+        }
+    }
+
+    /**
+     * The system's dynamics processor on mpv's audio session: a compressor (`compress`,
+     * the night mode: same values as the desktop app) followed by a limiter. `null` when
+     * the device has none.
+     */
+    private fun nightEffect(compress: Boolean): DynamicsProcessing? = runCatching {
+        if (Build.VERSION.SDK_INT < 28 || audioSession == 0) return null
+        val config = DynamicsProcessing.Config.Builder(
+            DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION, 2, false, 0, true, 1, false, 0, true,
+        ).build()
+        val band = DynamicsProcessing.MbcBand(true, 20000f, 10f, 300f, 5f, -30f, 6f, -90f, 1f, 0f, 11f)
+        val mbc = DynamicsProcessing.Mbc(true, compress, 1)
+        mbc.setBand(0, band)
+        config.setMbcAllChannelsTo(mbc)
+        config.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(true, true, 0, 1f, 60f, 10f, -1f, 0f))
+        DynamicsProcessing(0, audioSession, config).apply { enabled = true }
+    }.getOrNull()
+
     // ------------------------------------------------------------ surface
 
     fun attach(surface: Surface) {
@@ -396,6 +471,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        runCatching { effect?.release() }
         displays?.unregisterDisplayListener(displayListener)
         lib.removeObserver(this)
         runCatching { lib.setPropertyString("vo", "null") }

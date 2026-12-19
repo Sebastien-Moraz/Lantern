@@ -26,6 +26,7 @@ import app.lantern.tv.LibraryScreen
 import app.lantern.tv.Screen
 import app.lantern.tv.SearchScreen
 import app.lantern.tv.attempt
+import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
 import kotlinx.coroutines.delay
 
@@ -64,6 +65,20 @@ fun Library(screen: LibraryScreen) {
             if (page.items.isEmpty()) screen.total = screen.items.size
         }
         screen.loading = false
+    }
+
+    // catalogue changed (playback ended, app back to the front, every minute): the
+    // posters already shown are reloaded in place, new titles appear where they belong
+    LaunchedEffect(catalogueVersion) {
+        if (screen.items.isEmpty() || screen.loading) return@LaunchedEffect
+        attempt {
+            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, PAGE))
+            screen.total = page.totalRecordCount
+            if (page.items != screen.items.toList()) {
+                screen.items.clear()
+                screen.items += page.items
+            }
+        }
     }
 
     LaunchedEffect(screen) {

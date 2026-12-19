@@ -117,11 +117,14 @@ impl Browser {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
-                    .children(cover(if visible {
-                        self.picture(item, Shape::Thumb)
-                    } else {
-                        self.picture_later(item, Shape::Thumb, false)
-                    }))
+                    .children(cover(
+                        if visible {
+                            self.picture(item, Shape::Thumb)
+                        } else {
+                            self.picture_later(item, Shape::Thumb, false)
+                        },
+                        8.,
+                    ))
                     .child(hover_play(&group))
                     .children(image_progress(item.progress()))
                     // hover outline (drawn on top of the image)
@@ -225,7 +228,7 @@ impl Browser {
                                 .child(card_title(item).to_uppercase()),
                         )
                     })
-                    .children(cover(image))
+                    .children(cover(image, 8.))
                     .children(image_progress(progress_f))
                     .children(unplayed.map(|n| div().absolute().top(px(8.)).right(px(8.)).child(count_badge(n))))
                     .when(unplayed.is_none() && item.played(), |d| {
