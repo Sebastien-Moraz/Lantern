@@ -2,8 +2,11 @@
 //
 // The device's hardware decoder (MediaCodec) draws the video into the surface by itself
 // ("mediacodec_embed"): at the video's own resolution, in HDR, without going through the
-// GPU, which is too small on a TV box for 4K HDR. mpv therefore cannot draw over the
-// video: the text of the subtitles is handed to the interface (`subtitle`).
+// GPU, which is too small on a TV box for 4K HDR. mpv then cannot draw over the video:
+// the text of the subtitles is handed to the interface (`subtitle`).
+// Styled subtitles (ASS: fonts, colours, positions, signs of the anime) need mpv to draw
+// them as on the desktop: for them the picture goes through the GPU ("gpu"), which a
+// 1080p SDR video allows (`drawSubtitles`).
 // mpv's state is mirrored into Compose state: its events arrive on its own thread and
 // are forwarded to the main thread.
 package app.lantern.tv.player
@@ -23,6 +26,10 @@ import androidx.compose.runtime.setValue
 import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.util.concurrent.Executors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /** A track of the file being played, as mpv sees it. */
@@ -113,10 +120,18 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         for ((k, v) in listOf(
             "config" to "yes",
             "config-dir" to context.filesDir.path,
+            // the fonts of the subtitles: those of the file, otherwise subfont.ttf. Looking
+            // through the system's fonts (fontconfig) took more than 2 s at each opening.
+            "sub-font-provider" to "none",
+            "osd-font-provider" to "none",
             // no surface yet: the video output starts when one is attached
             "vo" to "null",
             // the hardware decoder draws into the surface by itself (see `attach`)
-            "hwdec" to "mediacodec",
+            "hwdec" to "mediacodec,mediacodec-copy",
+            // (when the GPU draws the picture, see `drawSubtitles`)
+            "gpu-context" to "android",
+            "opengl-es" to "yes",
+            "profile" to "fast",
             "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
             "ao" to "audiotrack,opensles",
             "audiotrack-session-id" to "$audioSession",
@@ -127,6 +142,9 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             // TV boxes have little memory
             "demuxer-max-bytes" to "64MiB",
             "demuxer-max-back-bytes" to "16MiB",
+            // no more than 45 s read ahead: filling 64 MiB at full speed saturated the Wi-Fi
+            // (ping of 500 ms on the network, until the box lost its access point)
+            "cache-secs" to "45",
             "network-timeout" to "30",
             "sub-scale-with-window" to "yes",
             "input-default-bindings" to "no",
@@ -154,7 +172,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
 
     /** Runs on the main thread, unless the player is gone. */
     private fun ui(block: () -> Unit) {
-        main.post { if (!destroyed) block() }
+        main.post { if (!destroyed && !quitting) block() }
     }
 
     // ------------------------------------------------------------ mpv events (its thread)
@@ -309,7 +327,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
                 else -> "matériel ($hw)"
             })
             add("Sortie" to listOfNotNull(
-                "directe, à la résolution de la vidéo",
+                if (drawsSubtitles) "par le GPU, avec les sous-titres stylés" else "directe, à la résolution de la vidéo",
                 n("display-fps")?.let { "écran %.2f Hz".format(it) },
                 n("estimated-vf-fps")?.let { "affiché %.2f i/s".format(it) },
             ).joinToString(" · "))
@@ -443,13 +461,47 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
 
     // ------------------------------------------------------------ surface
 
+    /** mpv draws the picture and the subtitles itself (styled subtitles), see the top of the file. */
+    var drawsSubtitles by mutableStateOf(false)
+        private set
+
+    private val videoOutput get() = if (drawsSubtitles) "gpu" else "mediacodec_embed"
+
+    /**
+     * Changes of video output run on the `slow` thread, in order, never on the main one: the
+     * "gpu" output waits for the decoder's frames, announced through the main thread, so
+     * changing it from there blocks both for good (the app froze when leaving a video with
+     * styled subtitles).
+     */
+    private var lastOutput: Future<*>? = null
+
+    private fun output(block: () -> Unit) {
+        lastOutput = runCatching { slow.submit { runCatching(block) } }.getOrNull()
+    }
+
+    /** Waits a little for the output changes asked so far (the surface is going away). */
+    private fun awaitOutput() {
+        runCatching { lastOutput?.get(1500, TimeUnit.MILLISECONDS) }
+    }
+
+    /** Switches between the two ways of showing the video (the decoder starts again). */
+    fun drawSubtitles(on: Boolean) {
+        if (destroyed || on == drawsSubtitles) return
+        drawsSubtitles = on
+        val vo = videoOutput
+        if (surface != null) output { if (!destroyed) lib.setPropertyString("vo", vo) }
+    }
+
     fun attach(surface: Surface) {
         if (destroyed) return
         this.surface = surface
         matchFrameRate()
-        lib.attachSurface(surface)
-        lib.setOptionString("force-window", "yes")
-        lib.setPropertyString("vo", "mediacodec_embed")
+        val vo = videoOutput
+        output {
+            lib.attachSurface(surface)
+            lib.setOptionString("force-window", "yes")
+            lib.setPropertyString("vo", vo)
+        }
     }
 
     /** `false` when the device has no hardware decoder for this video: nothing is shown. */
@@ -460,12 +512,43 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         if (!destroyed) lib.setPropertyString("android-surface-size", "${width}x$height")
     }
 
+    /** Set by `letGo`: the player is closing, mpv's news no longer reach the page. */
+    private var quitting = false
+
+    /**
+     * Gives the surface back before the player closes, the main thread staying free meanwhile:
+     * the "gpu" output needs it to stop. The page closes once it is done (a moment), so mpv
+     * no longer draws on a surface that is going away.
+     */
+    suspend fun letGo() {
+        if (destroyed || surface == null) return
+        // the state seen by the page (position, end) stays as it is now, for the last report
+        quitting = true
+        output {
+            // the file is closed first: without it, mpv would start a new decoder for the
+            // empty output (more than a second)
+            lib.command(arrayOf("stop"))
+            lib.setPropertyString("vo", "null")
+            lib.setOptionString("force-window", "no")
+            lib.detachSurface()
+        }
+        val pending = lastOutput ?: return
+        withTimeoutOrNull(1500) { while (!pending.isDone) delay(10) }
+    }
+
     fun detach() {
         surface = null
+        // Leaving the player: `destroy` has already asked mpv to let go of the surface. Waiting
+        // here would block the main thread, which the "gpu" output needs to finish: the exit
+        // then took the whole wait. mpv keeps its own reference to the surface meanwhile.
         if (destroyed) return
-        lib.setPropertyString("vo", "null")
-        lib.setOptionString("force-window", "no")
-        lib.detachSurface()
+        output {
+            lib.setPropertyString("vo", "null")
+            lib.setOptionString("force-window", "no")
+            lib.detachSurface()
+        }
+        // (the app goes to the background: mpv must let go of the surface before it disappears)
+        awaitOutput()
     }
 
     fun destroy() {
@@ -474,11 +557,15 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         runCatching { effect?.release() }
         displays?.unregisterDisplayListener(displayListener)
         lib.removeObserver(this)
-        runCatching { lib.setPropertyString("vo", "null") }
-        runCatching { lib.detachSurface() }
-        // (ends the playback at once, and with it a subtitle download still in progress)
-        runCatching { lib.command(arrayOf("stop")) }
-        slow.execute { lib.destroy() }
+        output {
+            lib.setPropertyString("vo", "null")
+            lib.detachSurface()
+        }
+        slow.execute {
+            // (ends the playback at once, and with it a subtitle download still in progress)
+            runCatching { lib.command(arrayOf("stop")) }
+            lib.destroy()
+        }
         slow.shutdown()
     }
 }

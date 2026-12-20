@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
@@ -48,6 +49,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -75,6 +77,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -86,6 +92,9 @@ import coil3.compose.AsyncImage
 
 /** Background of pages. */
 val BG = Color(0xFF0A0C0F)
+
+/** Side navigation. */
+val S0 = Color(0xFF0E1115)
 
 /** Panels, dialogs. */
 val S1 = Color(0xFF12151A)
@@ -100,13 +109,24 @@ val T1 = Color(0xFFF3F5F7)
 val T2 = Color(0xFFAEB5C0)
 val T3 = Color(0xFF8891A0)
 val ERR = Color(0xFFFF6170)
+val WARN = Color(0xFFF5B83D)
 
 /** Logo orange. */
 val LANTERN = Color(0xFFFF8C2B)
-val ACCENT = Color(0xFF3FD0F2)
+/** Accents on offer, as on the desktop: cyan (default), red, orange, lime, purple, pink, white. */
+val ACCENTS = listOf(0x3FD0F2, 0xE50914, 0xFF7A3D, 0xC8F03C, 0xA78BFA, 0xFF6FB5, 0xF3F5F7)
+
+/** Accent chosen in the settings (progress, main button, selection, badges). */
+val ACCENT: Color get() = Color(0xFF000000 or App.prefs.accent.toLong())
+
+/** Text and icons placed on the accent: dark on a light accent, white on a dark one. */
+val ON_ACCENT: Color get() = if (ACCENT.luminance() > 0.3f) Color(0xFF04181E) else Color.White
 
 /** Margin around the pages: TV sets crop the edges of the picture ("overscan"). */
 val EDGE = 48.dp
+
+/** Left margin of a page's content, after the side navigation. */
+val PAGE_X = 28.dp
 
 private var figtree: FontFamily? = null
 
@@ -159,7 +179,9 @@ fun Txt(
 fun Modifier.screenFocus(screen: Screen, key: String, default: Boolean = false, version: Any? = null): Modifier {
     val requester = remember { FocusRequester() }
     // (`version`: the screen's data, the focus is given again when it is reloaded)
-    LaunchedEffect(key, version) {
+    LaunchedEffect(key, version, screen.returns) {
+        // (a screen kept under the player does not take the focus from it)
+        if (App.stack.lastOrNull() !== screen) return@LaunchedEffect
         if (screen.focusKey == key || (screen.focusKey == null && default)) {
             runCatching { requester.requestFocus() }
         }
@@ -205,24 +227,103 @@ fun Focusable(
     )
 }
 
-/** Button: white when focused. `primary`: accent color otherwise. */
+/**
+ * Button (40 high, as on the desktop), with an optional icon: white when focused,
+ * otherwise the accent (`primary`) or a light veil.
+ */
 @Composable
 fun PillButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    icon: Icon? = null,
     onFocus: () -> Unit = {},
 ) {
-    Focusable(onClick, modifier, RoundedCornerShape(8.dp), scale = 1.04f, onFocus = onFocus) { focused ->
+    Focusable(onClick, modifier, RoundedCornerShape(8.dp), scale = 1.05f, onFocus = onFocus) { focused ->
         val (bg, fg) = when {
-            focused -> T1 to Color(0xFF0A0C0F)
-            primary -> ACCENT to Color(0xFF04181E)
-            else -> Color(0x26FFFFFF) to T1
+            focused -> T1 to BG
+            primary -> ACCENT to ON_ACCENT
+            else -> Color(0x24FFFFFF) to T1
         }
-        Box(Modifier.background(bg).padding(horizontal = 18.dp, vertical = 9.dp)) {
-            Txt(text, size = 14.sp, color = fg, weight = FontWeight.SemiBold, maxLines = 1)
+        Row(
+            Modifier.height(40.dp).background(bg).padding(start = if (icon != null) 15.dp else 18.dp, end = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) IconView(icon, 17.dp, fg)
+            Txt(text, size = 14.sp, color = fg, weight = FontWeight.Bold, maxLines = 1)
         }
+    }
+}
+
+/** Filter chip ("Non vus", genres): accent when on, white when focused. */
+@Composable
+fun Chip(text: String, on: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, icon: Icon? = null) {
+    val shape = RoundedCornerShape(50)
+    Focusable(onClick, modifier, shape, scale = 1.06f) { focused ->
+        val (bg, fg) = when {
+            focused -> T1 to BG
+            on -> ACCENT to ON_ACCENT
+            else -> Color.Transparent to T2
+        }
+        Row(
+            Modifier
+                .height(32.dp)
+                .background(bg)
+                .then(if (!focused && !on) Modifier.border(1.dp, LINE, shape) else Modifier)
+                .padding(horizontal = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) IconView(icon, 15.dp, fg)
+            Txt(text, size = 13.sp, color = fg, weight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+/** Small capitals above a title ("REPRENDRE"). */
+@Composable
+fun Overline(text: String, color: Color = ACCENT, modifier: Modifier = Modifier) {
+    Txt(text.uppercase(), modifier, size = 11.sp, color = color, weight = FontWeight.ExtraBold, maxLines = 1)
+}
+
+/** Title of a section or a row (18, bold). */
+@Composable
+fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+    Txt(text, modifier, size = 17.sp, weight = FontWeight.Bold, maxLines = 1)
+}
+
+/** Genre tag: 24 high, 10 % white. */
+@Composable
+fun Tag(text: String) {
+    Box(Modifier.height(24.dp).background(Color(0x1AFFFFFF), RoundedCornerShape(50)).padding(horizontal = 10.dp), Alignment.Center) {
+        Txt(text, size = 12.sp, weight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** Progress bar (4 high) on a rail of `track`. */
+@Composable
+fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, track: Color = Color(0x40FFFFFF)) {
+    Box(modifier.height(4.dp).background(track, RoundedCornerShape(50))) {
+        Box(Modifier.fillMaxHeight().fillMaxWidth(fraction.coerceIn(0f, 1f)).background(ACCENT, RoundedCornerShape(50)))
+    }
+}
+
+/** "38 % · reste 1 h 59 min" for an item being watched. */
+fun leftText(item: Item): String? {
+    val p = item.progress ?: return null
+    val left = item.runtimeSecs?.let { (it - item.resumeSecs).coerceAtLeast(0.0) } ?: return null
+    return "${(p * 100).toInt()} % · reste ${fmtRuntime(left)}"
+}
+
+/** Progress bar and what is left ("38 % · reste 24 min"), under a title. */
+@Composable
+fun ProgressLine(item: Item, width: Dp = 220.dp) {
+    val text = leftText(item) ?: return
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        ProgressBar(item.progress ?: 0f, Modifier.width(width))
+        Txt(text, size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
@@ -239,6 +340,7 @@ fun Field(
     modifier: Modifier = Modifier,
     password: Boolean = false,
     url: Boolean = false,
+    icon: Icon? = null,
     onDone: () -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -285,10 +387,18 @@ fun Field(
                     .fillMaxWidth()
                     .background(S2, shape)
                     .border(2.dp, if (focused) T1 else LINE, shape)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    .padding(start = if (icon != null) 12.dp else 14.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
             ) {
-                if (value.isEmpty()) Txt(placeholder, size = 16.sp, color = T3, maxLines = 1)
-                inner()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (icon != null) {
+                        IconView(icon, 18.dp, if (focused) T1 else T3)
+                        Spacer(Modifier.width(10.dp))
+                    }
+                    Box(Modifier.weight(1f)) {
+                        if (value.isEmpty()) Txt(placeholder, size = 16.sp, color = T3, maxLines = 1)
+                        inner()
+                    }
+                }
             }
         },
     )
@@ -321,36 +431,26 @@ fun Notice(text: String, modifier: Modifier = Modifier, error: Boolean = false) 
     }
 }
 
-/** Thin progress bar at the bottom of a card. */
+/** Progress bar at the bottom of a card image, 8 from the edges (as on the desktop). */
 @Composable
 private fun BoxScope.CardProgress(progress: Float?) {
     if (progress == null) return
-    Box(
-        Modifier
-            .align(Alignment.BottomStart)
-            .fillMaxWidth()
-            .height(4.dp)
-            .background(Color(0x99000000)),
-    ) {
-        Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(ACCENT))
-    }
+    ProgressBar(progress, Modifier.align(Alignment.BottomStart).padding(8.dp).fillMaxWidth(), Color(0x52FFFFFF))
 }
 
-/** Small check mark in the corner of a card: already watched. */
+/** Number of unwatched episodes (accent), or a check mark once watched, in the corner of a card. */
 @Composable
-private fun BoxScope.PlayedMark(item: Item) {
-    if (!item.played) return
-    Canvas(
-        Modifier
-            .align(Alignment.TopEnd)
-            .padding(6.dp)
-            .size(18.dp)
-            .background(ACCENT, RoundedCornerShape(50)),
-    ) {
-        val s = size.minDimension
-        val stroke = Stroke(s * 0.12f, cap = StrokeCap.Round)
-        drawLine(Color(0xFF04181E), Offset(s * 0.28f, s * 0.52f), Offset(s * 0.44f, s * 0.68f), stroke.width, stroke.cap)
-        drawLine(Color(0xFF04181E), Offset(s * 0.44f, s * 0.68f), Offset(s * 0.73f, s * 0.35f), stroke.width, stroke.cap)
+private fun BoxScope.CardBadge(item: Item) {
+    val unplayed = item.userData?.unplayedItemCount?.takeIf { it > 0 && item.kind == "Series" }
+    val corner = Modifier.align(Alignment.TopEnd).padding(7.dp)
+    if (unplayed != null) {
+        Box(corner.height(22.dp).widthIn(min = 22.dp).background(ACCENT, RoundedCornerShape(50)).padding(horizontal = 6.dp), Alignment.Center) {
+            Txt("$unplayed", size = 11.sp, color = ON_ACCENT, weight = FontWeight.ExtraBold, maxLines = 1)
+        }
+    } else if (item.played && item.progress == null) {
+        Box(corner.size(22.dp).background(Color(0xA8000000), RoundedCornerShape(50)), Alignment.Center) {
+            IconView(Icon.Check, 13.dp, T1)
+        }
     }
 }
 
@@ -373,20 +473,58 @@ private fun CardImage(url: String?) {
     )
 }
 
-val POSTER_W = 112.dp
+val POSTER_W = 118.dp
 val LANDSCAPE_W = 204.dp
 
-/** Portrait poster with its title. */
+/** Second line of a card: "Série · 2019", "S01E06 · Titre", the year. */
+fun cardSubtitle(item: Item, withKind: Boolean = false): String = buildList {
+    if (withKind) {
+        when (item.kind) {
+            "Movie" -> add("Film")
+            "Series" -> add("Série")
+            "Episode" -> add("Épisode")
+        }
+    }
+    if (item.kind == "Episode") {
+        item.episodeCode?.let { add(it) }
+        if (!withKind) add(item.name)
+    } else {
+        item.productionYear?.let { add("$it") }
+    }
+}.joinToString(" · ")
+
+/** Portrait poster, its title and a second line (year). */
 @Composable
-fun PosterCard(item: Item, modifier: Modifier = Modifier, onFocus: () -> Unit = {}, onClick: () -> Unit) {
-    Column(modifier.width(POSTER_W)) {
-        Focusable(onClick, Modifier.size(POSTER_W, POSTER_W * 1.5f), onFocus = onFocus) {
-            CardImage(App.client.posterUrl(item))
-            PlayedMark(item)
-            CardProgress(item.progress)
+fun PosterCard(
+    item: Item,
+    modifier: Modifier = Modifier,
+    width: Dp = POSTER_W,
+    withKind: Boolean = false,
+    onFocus: () -> Unit = {},
+    onClick: () -> Unit,
+) {
+    Column(modifier.width(width)) {
+        Focusable(onClick, Modifier.size(width, width * 1.5f), RoundedCornerShape(8.dp), onFocus = onFocus) {
+            val url = App.client.posterUrl(item)
+            CardImage(url)
+            // no poster: the title in capitals (real posters already carry it)
+            if (url == null) {
+                Txt(
+                    item.name.uppercase(),
+                    Modifier.align(Alignment.BottomStart).padding(10.dp),
+                    size = 13.sp,
+                    weight = FontWeight.ExtraBold,
+                    lineHeight = 15.sp,
+                    maxLines = 4,
+                )
+            }
+            CardBadge(item)
+            CardProgress(item.progress.takeIf { item.kind != "Series" })
         }
         Spacer(Modifier.height(8.dp))
-        Txt(item.name, size = 12.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
+        Txt(item.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
+        val sub = cardSubtitle(item, withKind)
+        if (sub.isNotEmpty()) Txt(sub, size = 12.sp, color = T3, maxLines = 1)
     }
 }
 
@@ -401,14 +539,14 @@ fun LandscapeCard(
     onClick: () -> Unit,
 ) {
     Column(modifier.width(LANDSCAPE_W)) {
-        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), onFocus = onFocus) {
+        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), RoundedCornerShape(8.dp), onFocus = onFocus) {
             CardImage(App.client.landscapeUrl(item))
-            PlayedMark(item)
-            CardProgress(item.progress)
+            CardBadge(item)
+            CardProgress(item.progress.takeIf { item.kind != "Series" })
         }
         Spacer(Modifier.height(8.dp))
-        Txt(title, size = 12.sp, color = T1, weight = FontWeight.Medium, maxLines = 1)
-        if (subtitle != null) Txt(subtitle, size = 11.sp, color = T3, maxLines = 1)
+        Txt(title, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
+        if (subtitle != null) Txt(subtitle, size = 12.sp, color = T3, maxLines = 1)
     }
 }
 
@@ -424,13 +562,46 @@ fun fmtTime(secs: Double): String {
     return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
 }
 
-/** Line of facts under a title: year, rating, duration, resolution… */
+/** Line of facts under a title: year, duration, resolution…, then the rating with a star. */
 @Composable
-fun MetaLine(parts: List<String>, modifier: Modifier = Modifier) {
+fun MetaLine(parts: List<String>, modifier: Modifier = Modifier, rating: Float? = null) {
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         parts.forEachIndexed { i, p ->
             if (i > 0) Txt("·", size = 13.sp, color = T3)
             Txt(p, size = 13.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
         }
+        if (rating != null && rating > 0) {
+            if (parts.isNotEmpty()) Txt("·", size = 13.sp, color = T3)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconView(Icon.StarFilled, 13.dp, WARN)
+                Txt("%.1f".format(rating), size = 13.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
+            }
+        }
     }
+}
+
+/**
+ * Scrolling that moves only as far as needed to show the focused element, keeping `top`
+ * free above it. (Android TV's own keeps it a third down the screen, which scrolls the
+ * page titles away as soon as a page opens.)
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+fun MinimalScroll(top: Dp = 96.dp, bottom: Dp = 32.dp, content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    val before = with(density) { top.toPx() }
+    val after = with(density) { bottom.toPx() }
+    val spec = remember(before, after) {
+        object : BringIntoViewSpec {
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+                val end = offset + size
+                return when {
+                    offset < before -> offset - before
+                    end > containerSize - after -> minOf(end - containerSize + after, offset - before)
+                    else -> 0f
+                }
+            }
+        }
+    }
+    CompositionLocalProvider(LocalBringIntoViewSpec provides spec, content = content)
 }

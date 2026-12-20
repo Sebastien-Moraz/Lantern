@@ -46,7 +46,9 @@ fun Login() {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(Modifier.width(560.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Txt("Lantern", size = 34.sp, weight = FontWeight.ExtraBold, color = LANTERN)
+                IconView(Icon.Logo, 40.dp, LANTERN)
+                Spacer(Modifier.width(12.dp))
+                Txt("Lantern", size = 34.sp, weight = FontWeight.ExtraBold)
             }
             Spacer(Modifier.height(6.dp))
             val reached = server

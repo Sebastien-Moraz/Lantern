@@ -6,6 +6,7 @@ import android.content.Context
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -35,6 +36,9 @@ sealed class Screen {
 
     /** The screen is shown again and `focusKey` has not got the focus back yet. */
     var restoring = false
+
+    /** Times the screen came back from under the player, kept alive meanwhile (see `Root`). */
+    var returns by mutableIntStateOf(0)
 }
 
 class HomeScreen : Screen() {
@@ -50,6 +54,15 @@ class LibraryScreen(val library: Item) : Screen() {
     var loading by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     val grid = LazyGridState()
+
+    /** Sort and filters chosen in the toolbar. */
+    var query by mutableStateOf(app.lantern.tv.jellyfin.LibraryQuery())
+
+    /** Query of the posters loaded: they are loaded again from the start when `query` differs. */
+    var loadedQuery: app.lantern.tv.jellyfin.LibraryQuery? = null
+
+    /** Genres offered as filters (loaded with the first page). */
+    var genres by mutableStateOf<List<String>>(emptyList())
 }
 
 class DetailScreen(val itemId: String) : Screen() {
@@ -61,7 +74,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var seasonByHand = false
     var episodes by mutableStateOf<List<Item>>(emptyList())
     var nextUp by mutableStateOf<Item?>(null)
-    val episodeRow = LazyListState()
+    /** The page (header, seasons, episodes), scrolled as the focus goes down. */
+    val page = LazyListState()
 }
 
 class SearchScreen : Screen() {
@@ -71,7 +85,35 @@ class SearchScreen : Screen() {
     val grid = LazyGridState()
 }
 
-/** `start`: position in seconds; `null` resumes where the user stopped. */
+class SettingsScreen : Screen() {
+    val page = LazyListState()
+}
+
+/** Subtitles chosen at the start of a playback. */
+enum class SubPref { Auto, Full, Off }
+
+/**
+ * Playback settings (the "Réglages" page), kept between launches. A track chosen by hand
+ * in a series still wins for its next episodes.
+ */
+@kotlinx.serialization.Serializable
+data class Prefs(
+    /** Audio language tried first. */
+    val audio: app.lantern.tv.jellyfin.Lang = app.lantern.tv.jellyfin.Lang.French,
+    val subtitles: SubPref = SubPref.Auto,
+    /** Starts where the user stopped; otherwise from the beginning. */
+    val resume: Boolean = true,
+    /** Skips intros and recaps without asking. */
+    val autoSkip: Boolean = false,
+    /** Goes on with the next episode at the end of one. */
+    val autoNext: Boolean = true,
+    /** Seconds before the player's controls hide. */
+    val hideAfter: Int = 5,
+    /** Accent of the interface, RGB (see `ACCENTS`). */
+    val accent: Int = 0x3FD0F2,
+)
+
+/** `start`: position in seconds; `null` resumes where the user stopped (if the settings say so). */
 class PlayerScreen(val itemId: String, val start: Double?) : Screen()
 
 /** Rows of the home page. */
@@ -88,7 +130,7 @@ object App {
         private set
 
     /** Quality chosen in the player, kept between launches. `null`: the original file. */
-    var quality: Quality? = null
+    var quality by mutableStateOf<Quality?>(null)
         private set
 
     /** Tracks chosen by hand in a series (its id): applied to its next episodes, until the app closes. */
@@ -97,6 +139,22 @@ object App {
     /** Sound setting of the player, kept between launches. */
     var sound by mutableStateOf(Sound())
         private set
+
+    var prefs by mutableStateOf(Prefs())
+        private set
+
+    fun choosePrefs(p: Prefs) {
+        prefs = p
+        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
+            .putString("prefs", JSON.encodeToString(Prefs.serializer(), p)).apply()
+    }
+
+    /** Back to the default settings (quality, sound, playback). */
+    fun resetPrefs() {
+        choosePrefs(Prefs())
+        chooseQuality(null)
+        chooseSound(Sound())
+    }
 
     fun chooseSound(s: Sound) {
         sound = s
@@ -129,6 +187,23 @@ object App {
     /** Screens, the last one being shown. Empty when signed out. */
     val stack = mutableStateListOf<Screen>()
 
+    /** The user's libraries, shown in the side navigation (loaded with the home page). */
+    var views by mutableStateOf<List<Item>>(emptyList())
+
+    /**
+     * Goes to a page of the side navigation (home, search, a library): it takes the place
+     * of the pages opened so far, above the home page. Back then returns to the home page.
+     */
+    fun navigate(screen: Screen) {
+        val home = stack.firstOrNull() as? HomeScreen
+        if (home == null) {
+            open(screen)
+            return
+        }
+        while (stack.size > 1) stack.removeAt(stack.lastIndex)
+        if (screen !is HomeScreen) stack += screen
+    }
+
     fun init(context: Context) {
         this.context = context.applicationContext
         val prefs = this.context.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -142,12 +217,16 @@ object App {
             QUALITIES.firstOrNull { "${it.width}x${it.height}@${it.bitrate}" == text }
         }
         sound = Sound.decode(prefs.getString("sound", null))
+        this.prefs = prefs.getString("prefs", null)
+            ?.let { runCatching { JSON.decodeFromString(Prefs.serializer(), it) }.getOrNull() }
+            ?: Prefs()
         useClient(Client(session))
     }
 
     /** Remembers the session (even signed out: keeps the server and the device id). */
     fun useClient(c: Client) {
         client = c
+        views = emptyList()
         context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
             .putString("session", JSON.encodeToString(Session.serializer(), c.session)).apply()
         stack.clear()

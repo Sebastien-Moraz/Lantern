@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -13,9 +14,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.draw.drawWithContent
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.ui.BG
@@ -25,6 +30,7 @@ import app.lantern.tv.ui.Library
 import app.lantern.tv.ui.Login
 import app.lantern.tv.ui.Player
 import app.lantern.tv.ui.Search
+import app.lantern.tv.ui.Settings
 import kotlinx.coroutines.delay
 
 /** Changes each time the catalogue may have changed (playback ended, "watched" toggled). */
@@ -91,25 +97,54 @@ private fun Root() {
         }
     }
     // (the player draws nothing behind the video: no background)
+    // The screen under the player stays composed, hidden: leaving the player shows it at
+    // once, instead of building it again (about 2 s for the home page).
+    val under = if (screen is PlayerScreen) App.stack.getOrNull(App.stack.size - 2) else null
     Box(Modifier.fillMaxSize().background(if (screen is PlayerScreen) androidx.compose.ui.graphics.Color.Transparent else BG)) {
-        key(screen) {
-            if (screen != null) {
-                // covered by another screen, then shown again: its focus is to be given back
-                // (given up after a moment: the control may be gone)
-                DisposableEffect(Unit) { onDispose { screen.restoring = true } }
-                LaunchedEffect(Unit) {
-                    delay(800)
-                    screen.restoring = false
-                }
-            }
-            when (screen) {
-                null -> Login()
-                is HomeScreen -> Home(screen)
-                is LibraryScreen -> Library(screen)
-                is DetailScreen -> Detail(screen)
-                is SearchScreen -> Search(screen)
-                is PlayerScreen -> Player(screen)
+        for (shown in listOfNotNull(under) + listOf(screen)) key(shown) {
+            val hidden = shown !== screen
+            Box(
+                if (!hidden) Modifier.fillMaxSize()
+                else Modifier.fillMaxSize()
+                    .drawWithContent { }
+                    .focusProperties { onEnter = { cancelFocusChange() } }
+                    .focusGroup(),
+            ) { ScreenContent(shown, hidden) }
+        }
+    }
+}
+
+@Composable
+private fun ScreenContent(screen: Screen?, hidden: Boolean) {
+    if (screen != null) {
+        // back from under the player: the focus is given back
+        var covered by remember { mutableStateOf(false) }
+        LaunchedEffect(hidden) {
+            if (hidden) {
+                covered = true
+            } else if (covered) {
+                covered = false
+                screen.restoring = true
+                screen.returns++
+                delay(800)
+                screen.restoring = false
             }
         }
+        // covered by another screen, then shown again: its focus is to be given back
+        // (given up after a moment: the control may be gone)
+        DisposableEffect(Unit) { onDispose { screen.restoring = true } }
+        LaunchedEffect(Unit) {
+            delay(800)
+            screen.restoring = false
+        }
+    }
+    when (screen) {
+        null -> Login()
+        is HomeScreen -> Home(screen)
+        is LibraryScreen -> Library(screen)
+        is DetailScreen -> Detail(screen)
+        is SearchScreen -> Search(screen)
+        is SettingsScreen -> Settings(screen)
+        is PlayerScreen -> Player(screen)
     }
 }

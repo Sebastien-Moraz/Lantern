@@ -15,6 +15,23 @@ import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import app.lantern.tv.jellyfin.trickplayFor
+import app.lantern.tv.player.Trickplay
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.runtime.key
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -28,6 +45,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -72,7 +90,10 @@ import app.lantern.tv.App
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.SubPref
 import app.lantern.tv.jellyfin.Carry
+import app.lantern.tv.jellyfin.Lang
+import app.lantern.tv.jellyfin.SubWish
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.MediaSegment
@@ -122,6 +143,12 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
     var segments by mutableStateOf<List<MediaSegment>>(emptyList())
     var next by mutableStateOf<Item?>(null)
     val audio = source.streams("Audio")
+
+    /** The GPU of a TV box can draw this video (and the subtitles over it): 1080p at most, SDR. */
+    val gpuCanDraw: Boolean = source.streams("Video").firstOrNull().let { v ->
+        v != null && (v.height ?: 0) in 1..1088 && (v.width ?: 0) <= 1920 &&
+            v.videoRangeType.orEmpty().uppercase().let { it.isEmpty() || it == "SDR" }
+    }
     val subtitles = source.streams("Subtitle")
 
     /**
@@ -162,15 +189,28 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
     /** Choices made by hand earlier in this series. */
     private fun carry(): Carry? = App.carry?.takeIf { it.first == item.seriesId }?.second
 
+    /** Subtitle asked for by the settings (`null`: the automatic rule). */
+    private fun prefSub(): SubWish? = when (App.prefs.subtitles) {
+        SubPref.Auto -> null
+        SubPref.Full -> SubWish.Track(Lang.French, forced = false)
+        SubPref.Off -> SubWish.Off
+    }
+
+    /** What to start with: the choices made in the series, otherwise the settings. */
+    private fun wanted(): Carry {
+        val c = carry()
+        return Carry(audio = c?.audio ?: App.prefs.audio, sub = c?.sub ?: prefSub())
+    }
+
     /** Tracks to start with (see `Tracks.pick`): never an image subtitle, which would need a transcode. */
     fun defaults(): Wish {
-        val (a, s) = Tracks.pick(source, carry())
+        val (a, s) = Tracks.pick(source, wanted())
         return Wish(a, s?.takeIf { !it.isImageSubtitle })
     }
 
     /** Subtitle going with the audio track `a` (forced for French audio, full otherwise). */
     fun subtitleFor(a: MediaStream): MediaStream? =
-        Tracks.pick(source, Carry(audio = Tracks.lang(a))).second?.takeIf { !it.isImageSubtitle }
+        Tracks.pick(source, Carry(audio = Tracks.lang(a), sub = prefSub())).second?.takeIf { !it.isImageSubtitle }
 
     /** A track chosen by hand: kept for the next episodes of the series. */
     fun rememberAudio(a: MediaStream) {
@@ -227,10 +267,22 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
-private enum class Menu { Audio, Subtitles, Quality, Sound }
+private enum class Menu { Audio, Subtitles, Settings, Quality, Sound }
 
-/** A line of a menu. */
-private class Choice(val label: String, val current: Boolean, val onClick: () -> Unit)
+/** Menus opened from "Réglages": back returns to it. */
+private val SUBMENUS = setOf(Menu.Quality, Menu.Sound)
+
+/**
+ * A line of a menu. `detail`: second line (current value); `opens`: leads to another
+ * menu instead of closing.
+ */
+private class Choice(
+    val label: String,
+    val current: Boolean,
+    val detail: String? = null,
+    val opens: Boolean = false,
+    val onClick: () -> Unit,
+)
 
 @Composable
 fun Player(screen: PlayerScreen) {
@@ -245,6 +297,15 @@ fun Player(screen: PlayerScreen) {
     var activity by remember { mutableIntStateOf(0) }
     // position being chosen with left/right, applied once the presses stop
     var seekTarget by remember { mutableStateOf<Double?>(null) }
+    // the time and preview above the bar stay a moment after the last left/right press
+    var seekPulse by remember { mutableIntStateOf(0) }
+    var seeking by remember { mutableStateOf(false) }
+    LaunchedEffect(seekPulse) {
+        if (seekPulse == 0) return@LaunchedEffect
+        seeking = true
+        delay(1600)
+        seeking = false
+    }
     var rootFocused by remember { mutableStateOf(false) }
     // statistics panel: `null` when hidden
     var stats by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
@@ -254,6 +315,12 @@ fun Player(screen: PlayerScreen) {
     var notice by remember { mutableStateOf<String?>(null) }
     val root = remember { FocusRequester() }
     val buttons = remember { FocusRequester() }
+    val skipFocus = remember { FocusRequester() }
+    // the skip button shows by itself for a few seconds when a segment starts, then only
+    // with the controls
+    var skipFresh by remember { mutableStateOf(false) }
+    // segments already skipped automatically: seeking back into one does not skip it again
+    val autoSkipped = remember { mutableSetOf<Pair<String, Double>>() }
 
     /** Ends a stream on the server: final position, and the transcoding if there is one. */
     suspend fun close(p: Playback, report: PlaybackReport) {
@@ -268,6 +335,9 @@ fun Player(screen: PlayerScreen) {
         if (old != null) close(p, old)
         p.stream = stream
         p.wish = wish
+        // the output chosen before the file opens: switching it after starts the decoder again
+        mpv.drawSubtitles(stream.quality == null && stream.burned == null && p.gpuCanDraw &&
+            wish.subtitle?.codec?.lowercase() in setOf("ass", "ssa"))
         mpv.load(stream.url, pos)
         runCatching { p.client.reportStart(p.report(mpv)) }
     }
@@ -292,7 +362,7 @@ fun Player(screen: PlayerScreen) {
                 val p = Playback(client, item, source)
                 playback = p
                 val wish = p.defaults()
-                open(p, App.quality, start ?: item.resumeSecs, wish.audio, null, wish)
+                open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, wish.audio, null, wish)
                 launch { runCatching { p.segments = client.mediaSegments(item.id) } }
                 if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
             }
@@ -310,8 +380,15 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
+    // the surface is given back first (a moment), then the page closes
+    var leaving by remember { mutableStateOf(false) }
     fun leave() {
-        App.back()
+        if (leaving) return
+        leaving = true
+        App.scope.launch {
+            mpv.letGo()
+            App.back()
+        }
     }
 
     // the "Son" setting, applied before the first file and each time it changes
@@ -367,6 +444,27 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
+    // styled subtitles (ASS) drawn by mpv as on the desktop: only for the original file,
+    // and a picture the GPU can take (1080p at most, SDR)
+    val shownSub = current?.currentSubtitle(mpv.tracks)
+    val styled = stream != null && stream.quality == null && shownSub != null &&
+        shownSub.codec?.lowercase() in setOf("ass", "ssa") && current.gpuCanDraw
+    LaunchedEffect(styled) { mpv.drawSubtitles(styled) }
+
+    // previews of the progress bar, shown while seeking
+    val trickplay = remember(current) {
+        current?.item?.trickplayFor(current.source.id)?.let { Trickplay(current.client, current.item.id, current.source.id, it) }
+    }
+    DisposableEffect(trickplay) { onDispose { trickplay?.close() } }
+    var preview by remember(trickplay) { mutableStateOf<ImageBitmap?>(null) }
+    val previewIndex = if (seeking) trickplay?.index(seekTarget ?: mpv.pos) else null
+    LaunchedEffect(previewIndex) {
+        val t = trickplay ?: return@LaunchedEffect
+        val i = previewIndex ?: return@LaunchedEffect
+        // (the previous preview stays until this one is ready: no flicker while seeking)
+        t.cached(i)?.let { preview = it } ?: t.thumb(i)?.let { preview = it }
+    }
+
     // progress sent every 10 s, and right away on pause / resume
     LaunchedEffect(stream, mpv.loaded, mpv.paused) {
         if (current == null || stream == null || !mpv.loaded) return@LaunchedEffect
@@ -380,7 +478,7 @@ fun Player(screen: PlayerScreen) {
     LaunchedEffect(mpv.ended) {
         if (!mpv.ended) return@LaunchedEffect
         val next = playback?.next
-        if (next != null) play(next.id, null) else leave()
+        if (next != null && App.prefs.autoNext) play(next.id, null) else leave()
     }
 
     LaunchedEffect(mpv.failed) {
@@ -425,7 +523,7 @@ fun Player(screen: PlayerScreen) {
     // the controls hide on their own while the video plays
     LaunchedEffect(activity, mpv.paused, menu, seekTarget) {
         if (mpv.paused || menu != null || seekTarget != null) return@LaunchedEffect
-        delay(4500)
+        delay(App.prefs.hideAfter * 1000L)
         controls = false
     }
     LaunchedEffect(controls, menu) {
@@ -448,13 +546,42 @@ fun Player(screen: PlayerScreen) {
         if (!mpv.loaded) return
         val max = (mpv.duration - 1).coerceAtLeast(0.0)
         seekTarget = ((seekTarget ?: mpv.pos) + delta).coerceIn(0.0, max)
+        seekPulse++
         controls = true
     }
 
     fun skipSegment() {
         val s = segment ?: return
-        // (the end of the file is handled above: next episode, or back to the catalogue)
-        if (segmentEndsFile) mpv.ended = true else mpv.seekTo(s.end)
+        skipFresh = false
+        val next = current?.next
+        when {
+            // credits up to the end: straight to the next episode, which the button names
+            segmentEndsFile && next != null -> play(next.id, null)
+            // (the end of the file is handled above: back to the catalogue)
+            segmentEndsFile -> mpv.ended = true
+            else -> mpv.seekTo(s.end)
+        }
+    }
+
+    LaunchedEffect(segment) {
+        val s = segment ?: return@LaunchedEffect
+        val id = (current?.item?.id ?: "") to s.start
+        if (App.prefs.autoSkip && s.kind in setOf("Intro", "Recap") && id !in autoSkipped) {
+            autoSkipped += id
+            notice = if (s.kind == "Intro") "Intro passée" else "Résumé passé"
+            mpv.seekTo(s.end)
+        }
+    }
+    // shown alone for 8 s when the segment starts, and again each time the controls hide
+    LaunchedEffect(segment, controls) {
+        if (segment == null) {
+            skipFresh = false
+            return@LaunchedEffect
+        }
+        skipFresh = true
+        if (controls) return@LaunchedEffect
+        delay(8000)
+        skipFresh = false
     }
 
     /** Keys while the video itself has the focus (no button, no menu). */
@@ -465,12 +592,20 @@ fun Player(screen: PlayerScreen) {
         val step = 10.0 * (1 + event.nativeKeyEvent.repeatCount / 6).coerceAtMost(6)
         when (event.key) {
             Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
-                if (segment != null && !controls) skipSegment() else mpv.pause(!mpv.paused)
-                controls = true
+                // (the skip button, shown alone, answers OK)
+                if (segment != null && skipFresh && !controls) {
+                    skipSegment()
+                } else {
+                    mpv.pause(!mpv.paused)
+                    controls = true
+                }
             }
             Key.DirectionLeft -> seekBy(-step)
             Key.DirectionRight -> seekBy(step)
-            Key.DirectionUp -> controls = true
+            Key.DirectionUp -> {
+                if (controls && segment != null) runCatching { skipFocus.requestFocus() }
+                controls = true
+            }
             Key.DirectionDown -> {
                 controls = true
                 wantButtons = true
@@ -502,6 +637,7 @@ fun Player(screen: PlayerScreen) {
 
     BackHandler {
         when {
+            menu in SUBMENUS -> menu = Menu.Settings
             menu != null -> {
                 menu = null
                 wantButtons = true
@@ -536,8 +672,8 @@ fun Player(screen: PlayerScreen) {
             )
         }
 
-        // the subtitle is drawn here: mpv cannot draw over the video
-        if (mpv.subtitle.isNotBlank() && error == null) {
+        // the subtitle is drawn here, unless mpv draws it (styled subtitles)
+        if (mpv.subtitle.isNotBlank() && error == null && !mpv.drawsSubtitles) {
             BasicText(
                 mpv.subtitle.trim(),
                 Modifier.align(Alignment.BottomCenter).padding(start = 110.dp, end = 110.dp, bottom = if (controls) 150.dp else 40.dp),
@@ -576,12 +712,14 @@ fun Player(screen: PlayerScreen) {
                 playback = current,
                 mpv = mpv,
                 seekTarget = seekTarget,
+                seeking = seeking,
+                preview = preview.takeIf { seeking },
                 barFocused = rootFocused,
                 buttons = buttons,
                 onMenu = { menu = it },
                 onNext = { current?.next?.let { play(it.id, null) } },
-                onRestart = { mpv.seekTo(0.0) },
-                onStats = { showStats = !showStats },
+                onPlayPause = { mpv.pause(!mpv.paused) },
+                onSeek = { seekBy(it) },
                 onUp = { runCatching { root.requestFocus() } },
             )
         }
@@ -612,18 +750,15 @@ fun Player(screen: PlayerScreen) {
                 segmentEndsFile -> "Terminer"
                 else -> "Passer le générique"
             }
-            if (!controls) {
-                Row(
-                    Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = EDGE, bottom = 44.dp)
-                        .background(T1, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Txt(label, size = 14.sp, weight = FontWeight.SemiBold, color = BG)
-                    Txt("OK", size = 11.sp, weight = FontWeight.Bold, color = T3)
+            val icon = if (segmentEndsFile && current?.next != null) Icon.Next else Icon.ChevronRight
+            AnimatedVisibility(
+                controls || skipFresh,
+                Modifier.align(Alignment.BottomEnd).padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                SkipButton(label, icon, reachable = controls, hint = !controls, focus = skipFocus, onClick = { skipSegment() }) {
+                    runCatching { root.requestFocus() }
                 }
             }
         }
@@ -701,6 +836,16 @@ fun Player(screen: PlayerScreen) {
                         },
                     )
                 }
+                Menu.Settings -> "Réglages" to listOf(
+                    Choice("Qualité", false, quality?.label ?: "Originale · ${current.source.resolutionLabel.orEmpty()}", opens = true) {
+                        menu = Menu.Quality
+                    },
+                    Choice("Son", false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
+                        menu = Menu.Sound
+                    },
+                    Choice("Recommencer depuis le début", false) { mpv.seekTo(0.0) },
+                    Choice("Statistiques de lecture", showStats, if (showStats) "Affichées" else "Masquées") { showStats = !showStats },
+                )
                 Menu.Quality -> "Qualité" to listOf(
                     Choice("Originale · ${current.source.resolutionLabel.orEmpty()}", quality == null) {
                         App.chooseQuality(null)
@@ -713,89 +858,245 @@ fun Player(screen: PlayerScreen) {
                     }
                 }
             }
-            ChoiceMenu(title, choices, wide = open == Menu.Sound) {
-                menu = null
-                wantButtons = true
+            key(open) {
+                ChoiceMenu(title, choices, wide = open == Menu.Sound || open == Menu.Settings) {
+                    menu = null
+                    wantButtons = true
+                }
             }
         }
     }
 }
 
-/** Title at the top; progress bar, times and buttons at the bottom. */
+/**
+ * Over the video: title and clock at the top; at the bottom the progress bar, the times,
+ * then round buttons (their name shows on the focused one), as on the desktop: playback
+ * on the left, tracks and settings on the right.
+ */
 @Composable
 private fun Controls(
     playback: Playback?,
     mpv: Mpv,
     seekTarget: Double?,
+    seeking: Boolean,
+    preview: ImageBitmap?,
     barFocused: Boolean,
     buttons: FocusRequester,
     onMenu: (Menu) -> Unit,
     onNext: () -> Unit,
-    onRestart: () -> Unit,
-    onStats: () -> Unit,
+    onPlayPause: () -> Unit,
+    onSeek: (Double) -> Unit,
     onUp: () -> Unit,
 ) {
+    val shown = seekTarget ?: mpv.pos
+    // the clock, and when the video ends at this pace
+    var now by remember { mutableStateOf(LocalTime.now()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = LocalTime.now()
+            delay(5_000)
+        }
+    }
+    val clock = DateTimeFormatter.ofPattern("HH:mm")
+
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth().height(130.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
+        Box(Modifier.fillMaxWidth().height(140.dp).background(Brush.verticalGradient(listOf(Color(0xB8000000), Color.Transparent))))
         Box(
             Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
                 .height(220.dp)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD9000000)))),
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x8C000000), Color(0xD9000000)))),
         )
-        val item = playback?.item
-        if (item != null) {
-            Column(Modifier.padding(start = EDGE, end = EDGE, top = 30.dp)) {
-                Txt(item.seriesName ?: item.name, size = 22.sp, weight = FontWeight.Bold, maxLines = 1)
-                if (item.kind == "Episode") {
-                    Txt("${item.episodeCode.orEmpty()} · ${item.name}", size = 14.sp, color = T2, maxLines = 1)
+
+        Row(Modifier.fillMaxWidth().padding(start = EDGE, end = EDGE, top = 26.dp), verticalAlignment = Alignment.Top) {
+            val item = playback?.item
+            Column(Modifier.weight(1f)) {
+                if (item != null) {
+                    if (item.kind == "Episode") item.episodeCode?.let { Overline(it) }
+                    Spacer(Modifier.height(2.dp))
+                    Txt(item.seriesName ?: item.name, size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+                    if (item.kind == "Episode") {
+                        Txt(item.name, size = 13.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
+                    }
+                }
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Txt(now.format(clock), size = 19.sp, weight = FontWeight.Bold)
+                if (mpv.duration > 0) {
+                    val end = now.plusSeconds((mpv.duration - shown).coerceAtLeast(0.0).toLong())
+                    Txt("Fin à ${end.format(clock)}", size = 12.sp, color = T2, weight = FontWeight.Medium)
                 }
             }
         }
-        Column(Modifier.align(Alignment.BottomStart).padding(start = EDGE, end = EDGE, bottom = 30.dp)) {
-            val shown = seekTarget ?: mpv.pos
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Txt(if (mpv.paused) "❙❙" else "▶", size = 13.sp, color = T1)
-                Txt(fmtTime(shown), size = 14.sp, weight = FontWeight.SemiBold)
+
+        Column(Modifier.align(Alignment.BottomStart).padding(start = EDGE, end = EDGE, bottom = 22.dp)) {
+            SeekBar(shown, mpv.duration, active = barFocused, seeking = seeking, preview = preview)
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt(fmtTime(shown), size = 12.sp, weight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
-                if (mpv.duration > 0) Txt(fmtTime(mpv.duration), size = 14.sp, color = T2)
+                if (mpv.duration > 0) {
+                    Txt("−" + fmtTime((mpv.duration - shown).coerceAtLeast(0.0)), size = 12.sp, color = T2, weight = FontWeight.Medium)
+                }
             }
-            Spacer(Modifier.height(8.dp))
-            // (thicker while the remote's left/right keys act on it)
-            val thick = if (barFocused) 8.dp else 4.dp
-            Box(Modifier.fillMaxWidth().height(8.dp), Alignment.CenterStart) {
-                Box(Modifier.fillMaxWidth().height(thick).background(Color(0x4DFFFFFF), RoundedCornerShape(50)))
-                val fraction = if (mpv.duration > 0) (shown / mpv.duration).toFloat().coerceIn(0f, 1f) else 0f
-                Box(Modifier.fillMaxWidth(fraction).height(thick).background(ACCENT, RoundedCornerShape(50)))
-            }
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
             Row(
-                Modifier.onPreviewKeyEvent {
-                    if (it.key == Key.DirectionUp) {
-                        if (it.type == KeyEventType.KeyDown) onUp()
-                        true
-                    } else {
-                        false
+                Modifier
+                    .fillMaxWidth()
+                    .onPreviewKeyEvent {
+                        if (it.key == Key.DirectionUp) {
+                            if (it.type == KeyEventType.KeyDown) onUp()
+                            true
+                        } else {
+                            false
+                        }
                     }
-                },
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .focusGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                var first = true
-                fun slot(): Modifier = if (first) Modifier.focusRequester(buttons).also { first = false } else Modifier
+                RoundButton(
+                    if (mpv.paused) Icon.Play else Icon.Pause,
+                    if (mpv.paused) "Lecture" else "Pause",
+                    onPlayPause,
+                    Modifier.focusRequester(buttons),
+                    big = true,
+                )
+                RoundButton(Icon.Back10, "−10 s", { onSeek(-10.0) })
+                RoundButton(Icon.Fwd10, "+10 s", { onSeek(10.0) })
+                if (playback?.next != null) {
+                    RoundButton(Icon.Next, "Épisode suivant", onNext)
+                }
+                Spacer(Modifier.weight(1f))
                 if (playback != null && playback.audio.size > 1) {
-                    PillButton("Audio", { onMenu(Menu.Audio) }, slot())
+                    RoundButton(Icon.Audio, "Audio", { onMenu(Menu.Audio) })
                 }
                 if (playback != null && playback.subtitles.isNotEmpty()) {
-                    PillButton("Sous-titres", { onMenu(Menu.Subtitles) }, slot())
+                    RoundButton(Icon.Subtitles, "Sous-titres", { onMenu(Menu.Subtitles) })
                 }
-                PillButton("Qualité", { onMenu(Menu.Quality) }, slot())
-                PillButton("Son", { onMenu(Menu.Sound) })
-                PillButton("Recommencer", onRestart)
-                if (playback?.next != null) {
-                    PillButton("Épisode suivant", onNext)
+                RoundButton(Icon.Settings, "Réglages", { onMenu(Menu.Settings) })
+            }
+        }
+    }
+}
+
+/**
+ * Progress bar: thicker with a knob while left/right act on it (`active`); while a seek
+ * is being chosen, the time aimed at above the knob, with the picture there (`preview`).
+ */
+@Composable
+private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boolean, preview: ImageBitmap?) {
+    val fraction = if (duration > 0) (pos / duration).toFloat().coerceIn(0f, 1f) else 0f
+    val thick by animateDpAsState(if (active) 6.dp else 4.dp, tween(120), label = "bar")
+    BoxWithConstraints(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.CenterStart) {
+        val width = maxWidth
+        Box(Modifier.fillMaxWidth().height(thick).background(Color(0x40FFFFFF), RoundedCornerShape(50)))
+        Box(Modifier.fillMaxWidth(fraction).height(thick).background(ACCENT, RoundedCornerShape(50)))
+        if (active) {
+            Box(
+                Modifier
+                    .offset(x = (width * fraction - 7.dp).coerceIn(0.dp, width - 14.dp))
+                    .size(14.dp)
+                    .background(T1, RoundedCornerShape(50)),
+            )
+        }
+        if (seeking) {
+            val w = if (preview != null) PREVIEW_W else 72.dp
+            val h = if (preview != null) PREVIEW_W * preview.height / preview.width.coerceAtLeast(1) else 0.dp
+            Column(
+                Modifier
+                    .offset(x = (width * fraction - w / 2).coerceIn(0.dp, width - w), y = (-22).dp)
+                    // (taller than the bar: it rises above it)
+                    .wrapContentHeight(Alignment.Bottom, unbounded = true)
+                    .width(w),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (preview != null) {
+                    Image(
+                        preview,
+                        null,
+                        Modifier
+                            .size(w, h)
+                            .clip(RoundedCornerShape(6.dp))
+                            .border(2.dp, T1, RoundedCornerShape(6.dp)),
+                        contentScale = ContentScale.Crop,
+                    )
+                    Spacer(Modifier.height(6.dp))
                 }
-                PillButton("Statistiques", onStats)
+                Box(Modifier.background(T1, RoundedCornerShape(5.dp)).padding(horizontal = 9.dp, vertical = 3.dp)) {
+                    Txt(fmtTime(pos), size = 13.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+/** Width of the preview above the progress bar. */
+private val PREVIEW_W = 220.dp
+
+/** Round button with an icon; focused, it turns white and shows its name. */
+@Composable
+private fun RoundButton(icon: Icon, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, big: Boolean = false) {
+    val size = if (big) 42.dp else 36.dp
+    Focusable(onClick, modifier, RoundedCornerShape(50), scale = 1.04f) { focused ->
+        Row(
+            Modifier
+                .height(size)
+                .widthIn(min = size)
+                .background(if (focused) T1 else Color(0x2EFFFFFF))
+                .animateContentSize(tween(140))
+                .padding(horizontal = if (focused) 13.dp else 0.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconView(icon, if (big) 20.dp else 17.dp, if (focused) BG else T1)
+            if (focused) {
+                Spacer(Modifier.width(7.dp))
+                Txt(label, size = 12.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
+            }
+        }
+    }
+}
+
+/**
+ * "Passer l'intro": alone over the video for a few seconds (OK skips, `hint`), then
+ * with the controls, where up reaches it (`reachable`) and down leaves it (`onDown`).
+ */
+@Composable
+private fun SkipButton(label: String, icon: Icon, reachable: Boolean, hint: Boolean, focus: FocusRequester, onClick: () -> Unit, onDown: () -> Unit) {
+    Focusable(
+        onClick,
+        Modifier
+            .focusRequester(focus)
+            .focusProperties { canFocus = reachable }
+            .onPreviewKeyEvent {
+                if (it.key == Key.DirectionDown) {
+                    if (it.type == KeyEventType.KeyDown) onDown()
+                    true
+                } else {
+                    false
+                }
+            },
+        RoundedCornerShape(8.dp),
+        scale = 1.05f,
+    ) { focused ->
+        Row(
+            Modifier
+                .height(38.dp)
+                .background(if (focused || hint) T1 else Color(0xCC12151A))
+                .then(if (!focused && !hint) Modifier.border(1.dp, Color(0x59FFFFFF), RoundedCornerShape(8.dp)) else Modifier)
+                .padding(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val fg = if (focused || hint) BG else T1
+            IconView(icon, 15.dp, fg)
+            Txt(label, size = 13.sp, weight = FontWeight.Bold, color = fg, maxLines = 1)
+            if (hint) {
+                Box(Modifier.background(Color(0x1F000000), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                    Txt("OK", size = 11.sp, weight = FontWeight.ExtraBold, color = Color(0xFF4A515C))
+                }
             }
         }
     }
@@ -808,39 +1109,58 @@ private fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = fal
     // (the choice that has the focus when the menu opens: it must not move afterwards)
     val initial = remember { choices.indexOfFirst { it.current }.coerceAtLeast(0) }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val submenus = choices.any { it.opens }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.5f to Color.Transparent, 1f to Color(0x99000000)))) {
         Column(
             Modifier
                 .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .width(if (wide) 400.dp else 340.dp)
-                .background(S1.copy(alpha = 0.96f))
-                .padding(horizontal = 22.dp, vertical = 30.dp)
+                .padding(end = 28.dp, top = 28.dp, bottom = 28.dp)
+                .width(if (wide) 420.dp else 360.dp)
+                .background(S1.copy(alpha = 0.97f), RoundedCornerShape(14.dp))
+                .border(1.dp, LINE, RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 20.dp)
                 .verticalScroll(rememberScrollState())
                 // the focus stays in the menu: the buttons behind it are out of reach
                 .focusProperties { onExit = { cancelFocusChange() } }
                 .focusGroup(),
         ) {
-            Txt(title, size = 20.sp, weight = FontWeight.Bold)
+            Txt(title, Modifier.padding(start = 12.dp), size = 20.sp, weight = FontWeight.ExtraBold)
             Spacer(Modifier.height(14.dp))
             choices.forEachIndexed { index, choice ->
                 Focusable(
                     onClick = {
                         choice.onClick()
-                        onClose()
+                        if (!choice.opens) onClose()
                     },
-                    modifier = Modifier.padding(vertical = 3.dp).then(if (index == initial) Modifier.focusRequester(focus) else Modifier),
+                    modifier = Modifier.padding(vertical = 2.dp).then(if (index == initial) Modifier.focusRequester(focus) else Modifier),
                     shape = RoundedCornerShape(8.dp),
                     scale = 1.02f,
                 ) { focused ->
                     Row(
-                        Modifier.fillMaxWidth().background(if (focused) T1 else Color.Transparent).padding(horizontal = 12.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        Modifier.fillMaxWidth().background(if (focused) T1 else Color.Transparent).padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Txt(if (choice.current) "●" else "○", size = 10.sp, color = if (focused) BG else if (choice.current) ACCENT else T3)
-                        Txt(choice.label, size = 14.sp, weight = FontWeight.Medium, color = if (focused) BG else T1, maxLines = 2)
+                        // (a menu leading to others has no check column)
+                        if (!submenus) {
+                            Box(Modifier.size(18.dp), Alignment.Center) {
+                                if (choice.current) IconView(Icon.Check, 18.dp, if (focused) BG else ACCENT)
+                            }
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Txt(
+                                choice.label,
+                                size = 15.sp,
+                                weight = if (choice.current || choice.opens) FontWeight.Bold else FontWeight.Medium,
+                                color = if (focused) BG else if (choice.current || choice.opens) T1 else T2,
+                                maxLines = 2,
+                            )
+                            choice.detail?.let {
+                                Txt(it, size = 12.sp, color = if (focused) Color(0xFF4A515C) else T3, maxLines = 1)
+                            }
+                        }
+                        if (choice.opens) IconView(Icon.ChevronRight, 18.dp, if (focused) BG else T3)
                     }
                 }
             }

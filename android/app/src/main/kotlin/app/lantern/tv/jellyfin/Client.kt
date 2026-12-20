@@ -31,7 +31,10 @@ private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
 private const val DETAIL_FIELDS =
-    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating"
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay"
+
+/** Accents, once a text is decomposed (NFD): removed to sort while ignoring them. */
+private val MARKS = Regex("\\p{Mn}+")
 
 /** Jellyfin's JSON: PascalCase fields, unknown ones ignored, `null` read as the default. */
 @OptIn(ExperimentalSerializationApi::class)
@@ -111,10 +114,29 @@ class Client(val session: Session) {
     private suspend inline fun <reified T> get(path: String, vararg query: Pair<String, String>): T =
         decode(call("GET", path, query.toList()))
 
-    private inline fun <reified T> decode(text: String): T = try {
-        JSON.decodeFromString<T>(text)
-    } catch (e: Exception) {
-        throw JellyfinException("réponse illisible du serveur")
+    /** Off the main thread: a record with all its fields takes a moment to read on a TV box. */
+    private suspend inline fun <reified T> decode(text: String): T = withContext(Dispatchers.Default) {
+        try {
+            JSON.decodeFromString<T>(text)
+        } catch (e: Exception) {
+            throw JellyfinException("réponse illisible du serveur")
+        }
+    }
+
+    /** A sheet of previews (JPEG), see `TrickplayInfo`. */
+    suspend fun trickplaySheet(itemId: String, sourceId: String, width: Int, index: Int): ByteArray = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(url("/Videos/$itemId/Trickplay/$width/$index.jpg?mediaSourceId=$sourceId"))
+            .header("Authorization", authHeader())
+            .build()
+        try {
+            http.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) throw JellyfinException("erreur HTTP ${resp.code}")
+                resp.body.bytes()
+            }
+        } catch (e: java.io.IOException) {
+            throw JellyfinException("serveur injoignable (${e.message ?: e.javaClass.simpleName})")
+        }
     }
 
     /** The same client, signed in with this authentication result. */
@@ -188,13 +210,43 @@ class Client(val session: Session) {
         else -> "Movie,Series,Video,Folder,BoxSet"
     }
 
-    /** Contents of a library, sorted by name. */
-    suspend fun library(library: Item, start: Int, limit: Int): ItemsResult = get(
-        "/Items",
-        "userId" to user, "parentId" to library.id, "includeItemTypes" to libraryTypes(library),
-        "recursive" to "true", "sortBy" to "SortName", "sortOrder" to "Ascending", "fields" to LIST_FIELDS,
-        "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
-    )
+    /** Contents of a library, with the sort and the filters of `query`. */
+    suspend fun library(library: Item, start: Int, limit: Int, query: LibraryQuery = LibraryQuery()): ItemsResult {
+        val (sortBy, naturalAscending) = when (query.sort) {
+            Sort.Name -> "SortName" to true
+            Sort.DateAdded -> "DateCreated,SortName" to false
+            Sort.Year -> "ProductionYear,PremiereDate,SortName" to false
+        }
+        val ascending = naturalAscending != query.reversed
+        val types = libraryTypes(library)
+        val params = mutableListOf(
+            "userId" to user, "parentId" to library.id, "includeItemTypes" to types,
+            "recursive" to "true", "sortBy" to sortBy, "sortOrder" to if (ascending) "Ascending" else "Descending",
+            "fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
+        )
+        if (query.unplayed) params += "isPlayed" to "false"
+        query.genre?.let { genre ->
+            // genre rebuilt from tags: any of its tags (Jellyfin reads "|" as "or")
+            val tags = TAG_GENRES[genre]?.takeIf { types == "Series" }
+            params += if (tags != null) "tags" to tags.joinToString("|") else "genres" to genre
+        }
+        return get("/Items", *params.toTypedArray())
+    }
+
+    /** Genres of a library, with those the series only have as tags (Romance, Isekai…). */
+    suspend fun libraryGenres(library: Item): List<String> {
+        val types = libraryTypes(library)
+        val filters = get<QueryFilters>("/Items/Filters", "userId" to user, "parentId" to library.id, "includeItemTypes" to types)
+        val genres = filters.genres.toMutableList()
+        if (types == "Series") {
+            for ((name, wanted) in TAG_GENRES) {
+                val present = filters.tags.any { t -> wanted.any { it.equals(t, ignoreCase = true) } }
+                if (present && name !in genres) genres += name
+            }
+        }
+        // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
+        return genres.sortedBy { java.text.Normalizer.normalize(it.lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
+    }
 
     /** Episode that follows `episode` in the series (next season included). */
     suspend fun nextEpisode(episode: Item): Item? {

@@ -1,23 +1,51 @@
-// A library (films, series…) as a grid of posters, and the search page.
+// A library (films, series…) as a grid of posters, with its sort and filters (as on the
+// desktop), and the search page. Both keep the side navigation on their left.
 package app.lantern.tv.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,43 +56,140 @@ import app.lantern.tv.SearchScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.jellyfin.LibraryQuery
+import app.lantern.tv.jellyfin.Sort
 import kotlinx.coroutines.delay
 
 /** Posters are loaded page by page, as the grid is scrolled. */
 private const val PAGE = 120
 
-/** `takesFocus`: the first poster gets the focus when nothing of the screen had it. */
+/** Posters per row: they fill the width left by the navigation. */
+private const val COLUMNS = 6
+private val GRID_POSTER_W = 120.dp
+
+/**
+ * Grid of posters under `header` (which scrolls with it, leaving the screen to the
+ * posters). `takesFocus`: the first poster gets the focus when nothing of the screen had it.
+ */
 @Composable
-private fun PosterGrid(screen: Screen, state: LazyGridState, items: List<Item>, takesFocus: Boolean = true) {
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(7),
-        state = state,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = EDGE, end = EDGE, top = 10.dp, bottom = 40.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
-            Box(contentAlignment = Alignment.Center) {
-                PosterCard(item, Modifier.screenFocus(screen, item.id, default = takesFocus && index == 0)) { openItem(item) }
-            }
+private fun PosterGrid(
+    screen: Screen,
+    state: LazyGridState,
+    items: List<Item>,
+    takesFocus: Boolean = true,
+    withKind: Boolean = false,
+    header: LazyGridScope.() -> Unit = {},
+) {
+    // Up and down keep the column: the system's own search lands on the first poster of a
+    // row not laid out yet. The posters laid out register here.
+    val requesters = remember(items) { HashMap<Int, FocusRequester>() }
+    var focused by remember { mutableIntStateOf(-1) }
+    val scope = rememberCoroutineScope()
+    val rowGap = with(LocalDensity.current) { 20.dp.toPx() }
+
+    fun moveTo(target: Int, down: Boolean) {
+        val now = requesters[target]
+        if (now != null && runCatching { now.requestFocus() }.getOrDefault(false)) return
+        // row not laid out: scroll by one row, then focus the poster once it is there
+        val height = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == items.getOrNull(focused)?.id }?.size?.height ?: return
+        scope.launch {
+            state.animateScrollBy((height + rowGap) * if (down) 1 else -1)
+            withFrameNanos { }
+            requesters[target]?.let { r -> runCatching { r.requestFocus() } }
         }
     }
+
+    fun columnKey(event: KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown || focused < 0) return false
+        val target = when (event.key) {
+            Key.DirectionDown -> {
+                val below = focused + COLUMNS
+                when {
+                    below < items.size -> below
+                    // last row shorter: its last poster
+                    focused / COLUMNS < (items.size - 1) / COLUMNS -> items.size - 1
+                    else -> return false
+                }
+            }
+            // (from the first row, up leaves for the toolbar)
+            Key.DirectionUp -> (focused - COLUMNS).takeIf { it >= 0 } ?: return false
+            else -> return false
+        }
+        moveTo(target, event.key == Key.DirectionDown)
+        return true
+    }
+
+    MinimalScroll { LazyVerticalGrid(
+        columns = GridCells.Fixed(COLUMNS),
+        state = state,
+        modifier = Modifier.fillMaxSize().focusRestorer().onPreviewKeyEvent { columnKey(it) },
+        contentPadding = PaddingValues(start = PAGE_X, end = EDGE, top = 0.dp, bottom = 40.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        header()
+        itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
+            val requester = remember { FocusRequester() }
+            DisposableEffect(index, requester) {
+                requesters[index] = requester
+                onDispose { if (requesters[index] === requester) requesters.remove(index) }
+            }
+            Box(contentAlignment = Alignment.TopCenter) {
+                PosterCard(
+                    item,
+                    Modifier
+                        .focusRequester(requester)
+                        .onFocusChanged { if (it.isFocused) focused = index else if (focused == index) focused = -1 }
+                        .screenFocus(screen, item.id, default = takesFocus && index == 0),
+                    width = GRID_POSTER_W,
+                    withKind = withKind,
+                ) { openItem(item) }
+            }
+        }
+    } }
 }
+
+/** A line of the grid as wide as the grid (title, toolbar). */
+private fun LazyGridScope.fullLine(key: String, content: @Composable () -> Unit) {
+    item(key = key, span = { GridItemSpan(maxLineSpan) }) { content() }
+}
+
+/** Page title (28, extra bold) with a second text beside it. */
+@Composable
+internal fun PageTitle(icon: Icon?, title: String, count: String?) {
+    Row(
+        Modifier.padding(top = 30.dp, bottom = 18.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) IconView(icon, 26.dp, ACCENT)
+        Txt(title, size = 28.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+        if (count != null) Txt(count, Modifier.padding(top = 5.dp), size = 15.sp, color = T2, weight = FontWeight.Medium)
+    }
+}
+
+/** "1 234" (narrow space between thousands, as on the desktop). */
+private fun thousands(n: Int): String = String.format(java.util.Locale.ROOT, "%,d", n).replace(',', '\u202F')
 
 @Composable
 fun Library(screen: LibraryScreen) {
     suspend fun loadMore() {
+        val query = screen.query
         if (screen.loading || (screen.total >= 0 && screen.items.size >= screen.total)) return
         screen.loading = true
-        attempt({ screen.error = it }) {
-            val page = App.client.library(screen.library, screen.items.size, PAGE)
-            screen.total = page.totalRecordCount
-            val known = screen.items.mapTo(HashSet()) { it.id }
-            screen.items += page.items.filterNot { it.id in known }
-            if (page.items.isEmpty()) screen.total = screen.items.size
+        try {
+            attempt({ screen.error = it }) {
+                val page = App.client.library(screen.library, screen.items.size, PAGE, query)
+                // (the sort or a filter changed meanwhile: this page is no longer wanted)
+                if (screen.query != query) return@attempt
+                screen.total = page.totalRecordCount
+                val known = screen.items.mapTo(HashSet()) { it.id }
+                screen.items += page.items.filterNot { it.id in known }
+                if (page.items.isEmpty()) screen.total = screen.items.size
+            }
+        } finally {
+            screen.loading = false
         }
-        screen.loading = false
     }
 
     // catalogue changed (playback ended, app back to the front, every minute): the
@@ -72,7 +197,9 @@ fun Library(screen: LibraryScreen) {
     LaunchedEffect(catalogueVersion) {
         if (screen.items.isEmpty() || screen.loading) return@LaunchedEffect
         attempt {
-            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, PAGE))
+            val query = screen.query
+            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, PAGE), query)
+            if (screen.query != query) return@attempt
             screen.total = page.totalRecordCount
             if (page.items != screen.items.toList()) {
                 screen.items.clear()
@@ -81,29 +208,96 @@ fun Library(screen: LibraryScreen) {
         }
     }
 
+    // first page, and again from the start when the sort or a filter changes (the page
+    // shown again after another one keeps its posters and its scroll position)
+    LaunchedEffect(screen.query) {
+        if (screen.items.isNotEmpty() && screen.loadedQuery == screen.query) return@LaunchedEffect
+        screen.loadedQuery = screen.query
+        screen.items.clear()
+        screen.total = -1
+        screen.error = null
+        // (a page of the previous query finishing: it is dropped)
+        while (screen.loading) delay(50)
+        loadMore()
+    }
+
     LaunchedEffect(screen) {
-        if (screen.items.isEmpty()) loadMore()
+        if (screen.genres.isEmpty()) attempt { screen.genres = App.client.libraryGenres(screen.library) }
         // next page when the end of the loaded posters comes close
         snapshotFlow { screen.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { last -> if (last >= screen.items.size - 28) loadMore() }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.padding(start = EDGE, end = EDGE, top = 26.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            Txt(screen.library.name, size = 24.sp, weight = FontWeight.ExtraBold)
-            if (screen.total >= 0) {
-                Txt(if (screen.total > 1) "${screen.total} titres" else "${screen.total} titre", size = 13.sp, color = T3, modifier = Modifier.padding(bottom = 3.dp))
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
+            val count = when {
+                screen.total > 1 -> "${thousands(screen.total)} titres"
+                screen.total >= 0 -> "${screen.total} titre"
+                else -> null
+            }
+            val header: LazyGridScope.() -> Unit = {
+                fullLine("title") { PageTitle(libraryIcon(screen.library), screen.library.name, count) }
+                fullLine("toolbar") { Toolbar(screen) }
+            }
+            // (shown even when empty: the toolbar stays reachable, a filter may leave nothing)
+            PosterGrid(screen, screen.grid, screen.items, header = header)
+        }
+        SideNav(NavPlace.Library(screen.library.id))
+        if (screen.items.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(start = RAIL_W, top = 200.dp)) {
+                when {
+                    screen.error != null -> Notice("Chargement impossible : ${screen.error}", error = true)
+                    screen.total == 0 && screen.query != LibraryQuery() -> Notice("Aucun titre ne correspond à ces filtres.")
+                    screen.total == 0 -> Notice("Cette bibliothèque est vide.")
+                    else -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
+                }
             }
         }
-        when {
-            screen.items.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.items)
-            screen.error != null -> Notice("Chargement impossible : ${screen.error}", error = true)
-            screen.total == 0 -> Notice("Cette bibliothèque est vide.")
-            else -> Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+    }
+}
+
+/** Sort (name, date added, year, direction), unwatched only, then the genres. */
+@Composable
+private fun Toolbar(screen: LibraryScreen) {
+    val q = screen.query
+    // (the first chip takes the focus when the grid is empty: nothing else to focus)
+    val first = if (screen.items.isEmpty() && screen.total == 0) {
+        Modifier.screenFocus(screen, "sort|Name", default = true)
+    } else {
+        Modifier.screenFocus(screen, "sort|Name")
+    }
+    Column(Modifier.padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Txt("Trier par", Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
+            for ((sort, label) in listOf(Sort.Name to "Nom", Sort.DateAdded to "Date d'ajout", Sort.Year to "Année")) {
+                Chip(
+                    label,
+                    q.sort == sort,
+                    { screen.query = q.copy(sort = sort, reversed = false) },
+                    if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort"),
+                )
+            }
+            val direction = when {
+                q.sort == Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
+                else -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
+            }
+            Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
+            Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(22.dp).background(LINE))
+            Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
+        }
+        if (screen.genres.isNotEmpty()) {
+            LazyRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "all") {
+                    Chip("Tous les genres", q.genre == null, { screen.query = q.copy(genre = null) }, Modifier.screenFocus(screen, "genre|"))
+                }
+                items(screen.genres, key = { it }) { genre ->
+                    val on = q.genre == genre
+                    Chip(genre, on, { screen.query = q.copy(genre = if (on) null else genre) }, Modifier.screenFocus(screen, "genre|$genre"))
+                }
+            }
         }
     }
 }
@@ -119,25 +313,30 @@ fun Search(screen: SearchScreen) {
         }
         delay(350)
         screen.searching = true
-        attempt { screen.results = App.client.search(term, 56) }
+        attempt { screen.results = App.client.search(term, 60) }
         screen.searching = false
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.padding(start = EDGE, end = EDGE, top = 26.dp, bottom = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Txt("Recherche", size = 24.sp, weight = FontWeight.ExtraBold)
-            Field(screen.term, { screen.term = it }, "Titre d'un film ou d'une série", Modifier.width(420.dp).screenFocus(screen, "field", default = true))
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
+            Column(Modifier.padding(start = PAGE_X, end = EDGE, bottom = 20.dp)) {
+                PageTitle(null, "Rechercher", null)
+                Field(
+                    screen.term,
+                    { screen.term = it },
+                    "Titre d'un film ou d'une série",
+                    Modifier.width(460.dp).screenFocus(screen, "field", default = true),
+                    icon = Icon.Search,
+                )
+            }
+            when {
+                // (the results appear while typing: the focus stays in the field)
+                screen.results.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.results, takesFocus = false, withKind = true)
+                screen.searching -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
+                screen.term.trim().length >= 2 -> Notice("Aucun résultat pour « ${screen.term.trim()} ».")
+                else -> Notice("Saisis au moins deux lettres.")
+            }
         }
-        when {
-            // (the results appear while typing: the focus stays in the field)
-            screen.results.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.results, takesFocus = false)
-            screen.searching -> Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
-            screen.term.trim().length >= 2 -> Notice("Aucun résultat.")
-            else -> Notice("Saisis au moins deux lettres.")
-        }
+        SideNav(NavPlace.Search)
     }
 }

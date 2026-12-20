@@ -1,9 +1,11 @@
-// Home page: the libraries, then rows of cards ("Reprendre", "À suivre", latest
-// additions). The upper part of the screen describes the card that has the focus.
+// Home page: the side navigation, then rows of cards ("Reprendre", "À suivre", latest
+// additions). The upper part of the screen describes the card that has the focus, over
+// its backdrop.
 package app.lantern.tv.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
@@ -31,10 +33,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -48,9 +51,7 @@ import app.lantern.tv.DetailScreen
 import app.lantern.tv.HomeData
 import app.lantern.tv.HomeRow
 import app.lantern.tv.HomeScreen
-import app.lantern.tv.LibraryScreen
 import app.lantern.tv.PlayerScreen
-import app.lantern.tv.SearchScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
@@ -58,7 +59,6 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** Loads the rows of the home page (all requests at the same time). */
 private suspend fun loadHome(): HomeData = coroutineScope {
@@ -72,10 +72,11 @@ private suspend fun loadHome(): HomeData = coroutineScope {
         add(HomeRow("resume", "Reprendre", resume.await(), landscape = true))
         add(HomeRow("nextup", "À suivre", nextUp.await(), landscape = true))
         for ((lib, items) in latest) {
-            add(HomeRow("latest-${lib.id}", "Derniers ajouts · ${lib.name}", items.await(), landscape = false))
+            add(HomeRow("latest-${lib.id}", "Ajouts récents — ${lib.name}", items.await(), landscape = false))
         }
     }.filter { it.items.isNotEmpty() }
-    HomeData(views.await(), rows)
+    // (the navigation lists what plays video: no music, books or photos)
+    HomeData(views.await().filter { it.collectionType !in setOf("music", "books", "photos", "playlists", "livetv") }, rows)
 }
 
 /** What pressing OK on a card does: plays an episode or a film in progress, opens the rest. */
@@ -90,11 +91,11 @@ fun openItem(item: Item, play: Boolean = false) {
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun Home(screen: HomeScreen) {
-    var focused by remember { mutableStateOf<Item?>(null) }
+    var focused by remember { mutableStateOf<Pair<Item, HomeRow>?>(null) }
     // The card described in the upper part of the screen: the focused one, once the
     // focus rests on it. Changing the large backdrop at every step of a held key
     // would cost more than the device's graphics chip can draw in a frame.
-    var described by remember { mutableStateOf<Item?>(null) }
+    var described by remember { mutableStateOf<Pair<Item, HomeRow>?>(null) }
     LaunchedEffect(focused) {
         if (described != null) delay(220)
         if (focused != null) described = focused
@@ -105,13 +106,19 @@ fun Home(screen: HomeScreen) {
             val data = loadHome()
             // the focused card may be gone (item finished): the first card takes over
             val keys = data.rows.flatMap { r -> r.items.map { "${r.key}|${it.id}" } } + data.views.map { "lib|${it.id}" }
-            if (screen.focusKey !in keys + listOf("search", "signout")) screen.focusKey = null
+            if (screen.focusKey !in keys) screen.focusKey = null
             screen.error = null
             screen.data = data
-            // (nothing described yet, the focus being in the top bar: the first card)
-            if (described == null) described = data.rows.firstOrNull()?.items?.firstOrNull()
+            App.views = data.views
+            // (nothing described yet: the first card)
+            if (described == null) described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
         }
     }
+
+    val nav = remember { FocusRequester() }
+    // back on the home page: first to the navigation, then the app closes
+    var navFocused by remember { mutableStateOf(false) }
+    BackHandler(enabled = !navFocused && screen.data != null) { runCatching { nav.requestFocus() } }
 
     val data = screen.data
     if (data == null) {
@@ -119,18 +126,22 @@ fun Home(screen: HomeScreen) {
         return
     }
 
+    // nothing to show yet: the focus goes to the navigation, to pick a library
+    LaunchedEffect(data.rows.isEmpty()) {
+        if (data.rows.isEmpty()) runCatching { nav.requestFocus() }
+    }
+
     Box(Modifier.fillMaxSize()) {
-        Backdrop(described)
-        Column(Modifier.fillMaxSize()) {
-            TopBar(screen, data)
-            Hero(described, Modifier.height(168.dp))
+        Backdrop(described?.first)
+        Column(Modifier.fillMaxSize().padding(start = RAIL_W).focusRestorer()) {
+            Hero(described, Modifier.padding(top = 30.dp).height(226.dp))
             if (data.rows.isEmpty()) {
-                Notice("Rien à afficher pour l'instant : choisis une bibliothèque.")
+                Notice("Rien à afficher pour l'instant : choisis une bibliothèque à gauche.")
             }
             // the row of the focused card is kept at the top of the list: its cards sit
             // just under its title, whatever the direction the focus came from
             val rowSpec = LocalBringIntoViewSpec.current
-            val cardTop = with(LocalDensity.current) { 38.dp.toPx() }
+            val cardTop = with(LocalDensity.current) { 40.dp.toPx() }
             val pinned = remember(cardTop) {
                 object : BringIntoViewSpec {
                     override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float) = offset - cardTop
@@ -140,11 +151,14 @@ fun Home(screen: HomeScreen) {
                 LazyColumn(state = screen.list, contentPadding = PaddingValues(bottom = 400.dp), modifier = Modifier.fillMaxSize()) {
                     itemsIndexed(data.rows, key = { _, r -> r.key }) { index, row ->
                         CompositionLocalProvider(LocalBringIntoViewSpec provides rowSpec) {
-                            CardRow(screen, data, row, default = index == 0) { item -> focused = item }
+                            CardRow(screen, data, row, default = index == 0) { item -> focused = item to row }
                         }
                     }
                 }
             }
+        }
+        Box(Modifier.onFocusChanged { navFocused = it.hasFocus }) {
+            SideNav(NavPlace.Home, nav)
         }
     }
 }
@@ -206,54 +220,28 @@ private fun Backdrop(item: Item?) {
     }
 }
 
-@Composable
-private fun TopBar(screen: HomeScreen, data: HomeData) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = EDGE, end = EDGE, top = 22.dp, bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Txt("Lantern", size = 20.sp, weight = FontWeight.ExtraBold, color = LANTERN)
-        Spacer(Modifier.width(14.dp))
-        for (lib in data.views) {
-            PillButton(lib.name, { App.open(LibraryScreen(lib)) }, Modifier.screenFocus(screen, "lib|${lib.id}", default = data.rows.isEmpty() && lib == data.views.first()))
-        }
-        PillButton("Recherche", { App.open(SearchScreen()) }, Modifier.screenFocus(screen, "search"))
-        Spacer(Modifier.weight(1f))
-        Txt(App.client.session.userName, size = 13.sp, color = T3)
-        // signing in again with a remote is tedious: a second press confirms
-        var confirming by remember { mutableStateOf(false) }
-        LaunchedEffect(confirming) {
-            if (confirming) {
-                delay(5000)
-                confirming = false
-            }
-        }
-        PillButton(if (confirming) "Confirmer la déconnexion" else "Déconnexion", {
-            if (!confirming) {
-                confirming = true
-            } else {
-                val client = App.client
-                App.scope.launch { client.logout() }
-                App.signOut()
-            }
-        }, Modifier.screenFocus(screen, "signout").onFocusChanged { if (!it.isFocused) confirming = false })
-    }
+/** What the row of a card says about it, above its title: "REPRENDRE", "À SUIVRE"… */
+private fun overline(row: HomeRow): String = when {
+    row.key == "resume" -> "Reprendre"
+    row.key == "nextup" -> "À suivre"
+    else -> "Ajout récent · " + row.title.substringAfter("— ")
 }
 
-/** Title, facts and overview of the focused card. */
+/** Overline, title (its logo when there is one), facts, progress and overview of the focused card. */
 @Composable
-private fun Hero(item: Item?, modifier: Modifier) {
-    Column(modifier.fillMaxWidth().padding(horizontal = EDGE), verticalArrangement = Arrangement.Center) {
-        if (item == null) return@Column
+private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
+    Column(modifier.fillMaxWidth().padding(start = PAGE_X, end = EDGE), verticalArrangement = Arrangement.Bottom) {
+        val (item, row) = described ?: return@Column
+        Overline(overline(row))
+        Spacer(Modifier.height(8.dp))
         val logo = App.client.logoUrl(item)
         val title = item.seriesName ?: item.name
         if (logo != null) {
-            AsyncImage(logo, title, Modifier.height(64.dp).width(300.dp), contentScale = ContentScale.Fit, alignment = Alignment.CenterStart)
+            AsyncImage(logo, title, Modifier.height(72.dp).width(320.dp), contentScale = ContentScale.Fit, alignment = Alignment.BottomStart)
         } else {
-            Txt(title, size = 30.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+            Txt(title, Modifier.fillMaxWidth(0.6f), size = 32.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 36.sp)
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         MetaLine(
             buildList {
                 if (item.kind == "Episode") {
@@ -261,35 +249,38 @@ private fun Hero(item: Item?, modifier: Modifier) {
                     add(item.name)
                 }
                 item.productionYear?.let { add("$it") }
-                item.runtimeSecs?.let { add(fmtRuntime(it)) }
+                item.runtimeSecs?.takeIf { item.kind != "Series" }?.let { add(fmtRuntime(it)) }
                 if (item.kind == "Series") item.childCount?.let { add(if (it > 1) "$it saisons" else "1 saison") }
-                addAll(item.genres.take(2))
+                if (item.genres.isNotEmpty()) add(item.genres.take(3).joinToString(", "))
             },
+            rating = item.communityRating,
         )
+        if (leftText(item) != null) {
+            Spacer(Modifier.height(10.dp))
+            ProgressLine(item)
+        }
         item.overview?.takeIf { it.isNotBlank() }?.let {
-            Spacer(Modifier.height(6.dp))
-            Txt(it, Modifier.fillMaxWidth(0.52f), size = 13.sp, color = T2, maxLines = 3, lineHeight = 18.sp)
+            Spacer(Modifier.height(8.dp))
+            Txt(it, Modifier.fillMaxWidth(0.55f), size = 13.sp, color = T2, maxLines = 2, lineHeight = 19.sp)
         }
     }
 }
 
 @Composable
 private fun CardRow(screen: HomeScreen, data: HomeData, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
-    Column(Modifier.padding(bottom = 18.dp)) {
-        Txt(row.title, Modifier.padding(start = EDGE, bottom = 10.dp, top = 4.dp), size = 15.sp, weight = FontWeight.SemiBold, color = T1)
+    Column(Modifier.padding(bottom = 20.dp)) {
+        SectionTitle(row.title, Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
         LazyRow(
             state = screen.rows.getOrPut(row.key) { LazyListState() },
-            contentPadding = PaddingValues(horizontal = EDGE),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(start = PAGE_X, end = EDGE),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             itemsIndexed(row.items, key = { _, it -> it.id }) { index, item ->
                 val focus = Modifier.screenFocus(screen, "${row.key}|${item.id}", default = default && index == 0, version = data)
                 if (row.landscape) {
-                    val (title, sub) = if (item.kind == "Episode") {
-                        (item.seriesName ?: item.name) to "${item.episodeCode.orEmpty()} · ${item.name}"
-                    } else {
-                        item.name to item.productionYear?.toString()
-                    }
+                    // started: "38 % · reste 24 min", otherwise "S01E06 · Titre" or the year
+                    val title = if (item.kind == "Episode") item.seriesName ?: item.name else item.name
+                    val sub = leftText(item) ?: cardSubtitle(item).ifEmpty { null }
                     LandscapeCard(item, title, sub, focus, onFocus = { onFocus(item) }) { openItem(item, play = true) }
                 } else {
                     PosterCard(item, focus, onFocus = { onFocus(item) }) { openItem(item) }

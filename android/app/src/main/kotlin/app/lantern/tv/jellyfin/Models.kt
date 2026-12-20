@@ -113,6 +113,8 @@ data class Item(
     val seriesName: String? = null,
     val seasonId: String? = null,
     val childCount: Int? = null,
+    /** Episodes of a series (all seasons). */
+    val recursiveItemCount: Int? = null,
     /** Image type → tag (version of the image, for the cache). */
     val imageTags: Map<String, String> = emptyMap(),
     val backdropImageTags: List<String> = emptyList(),
@@ -124,6 +126,8 @@ data class Item(
     val parentLogoImageTag: String? = null,
     val userData: UserData? = null,
     val mediaSources: List<MediaSource> = emptyList(),
+    /** Progress bar previews: file id → width → sheets. */
+    val trickplay: Map<String, Map<String, TrickplayInfo>>? = null,
 ) {
     val isPlayable: Boolean get() = kind in setOf("Movie", "Episode", "Video", "MusicVideo")
     val runtimeSecs: Double? get() = runTimeTicks?.let { it / TICKS_PER_SEC }
@@ -151,6 +155,39 @@ data class Item(
             productionYear?.let { "$name ($it)" } ?: name
         }
 }
+
+/** Genres and tags present in a library. */
+@Serializable
+data class QueryFilters(val genres: List<String> = emptyList(), val tags: List<String> = emptyList())
+
+/**
+ * Genres the server does not have for series, rebuilt from their tags (same table as the
+ * desktop app): shown among the genres, filtered by any of their tags.
+ */
+val TAG_GENRES: Map<String, List<String>> = linkedMapOf(
+    "Romance" to listOf("romance", "romcom", "high school romance", "adult romance"),
+    "Tranche de vie" to listOf("slice of life"),
+    "École" to listOf("school", "school life", "high school", "japanese high school", "middle school"),
+    "Fantasy" to listOf("fantasy", "magic", "fantasy world", "witch", "elves"),
+    "Isekai" to listOf("isekai", "parallel world", "another world", "reincarnation"),
+    "Surnaturel" to listOf("supernatural"),
+    "Super-héros" to listOf("superhero", "super power"),
+    "Policier" to listOf("crime investigation", "police procedural", "fbi"),
+    "Médical" to listOf("medical", "medical drama", "hospital"),
+    "Historique" to listOf("historical", "historical drama"),
+    "Post-apocalyptique" to listOf("post-apocalyptic future", "dystopia"),
+    "Musique" to listOf("music"),
+)
+
+enum class Sort { Name, DateAdded, Year }
+
+/** Sort and filters of a library. `reversed`: opposite of the natural direction (name A→Z, dates newest first). */
+data class LibraryQuery(
+    val sort: Sort = Sort.Name,
+    val reversed: Boolean = false,
+    val unplayed: Boolean = false,
+    val genre: String? = null,
+)
 
 @Serializable
 data class PlaybackInfo(val mediaSources: List<MediaSource> = emptyList(), val playSessionId: String? = null)
@@ -232,4 +269,25 @@ data class Session(
     val deviceId: String = "",
 ) {
     val loggedIn: Boolean get() = token.isNotEmpty() && server.isNotEmpty()
+}
+
+/**
+ * Preview sheets ("trickplay"): JPEGs of `tileWidth` × `tileHeight` thumbnails of
+ * `width` × `height` pixels, one every `interval` ms.
+ */
+@Serializable
+data class TrickplayInfo(
+    val width: Int = 0,
+    val height: Int = 0,
+    val tileWidth: Int = 0,
+    val tileHeight: Int = 0,
+    val thumbnailCount: Int = 0,
+    val interval: Int = 0,
+)
+
+/** Previews of the file `sourceId`, in the smallest width of at least 240 px (as on the desktop). */
+fun Item.trickplayFor(sourceId: String): TrickplayInfo? {
+    val sizes = trickplay?.get(sourceId)?.values?.filter { it.thumbnailCount > 0 && it.tileWidth > 0 && it.interval > 0 }
+        ?.sortedBy { it.width } ?: return null
+    return sizes.firstOrNull { it.width >= 240 } ?: sizes.lastOrNull()
 }
