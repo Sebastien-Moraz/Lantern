@@ -2877,6 +2877,7 @@ dependencies = [
  "libc",
  "libloading",
  "raw-window-handle",
+ "rustls",
  "serde",
  "serde_json",
  "smallvec",
@@ -2884,6 +2885,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols 0.31.2",
+ "webpki-roots",
  "windows",
  "zbus",
 ]

@@ -56,7 +56,7 @@ fun normalizeServer(input: String): String {
 
 fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
 
-private val http: OkHttpClient = OkHttpClient.Builder()
+internal val http: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .build()
@@ -68,7 +68,7 @@ class Client(val session: Session) {
     private fun url(path: String) = session.server + path
 
     /** Jellyfin identification header (client, device, token). */
-    private fun authHeader(): String {
+    internal fun authHeader(): String {
         val device = Build.MODEL?.replace("\"", "")?.takeIf { it.isNotBlank() } ?: "Android TV"
         val base = "MediaBrowser Client=\"$CLIENT_NAME\", Device=\"$device\", " +
             "DeviceId=\"${session.deviceId}\", Version=\"$CLIENT_VERSION\""

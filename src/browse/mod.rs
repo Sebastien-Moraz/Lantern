@@ -124,6 +124,10 @@ pub struct Browser {
     retry_at: Option<std::time::Instant>,
     /// Last silent refresh of the displayed page (see `refresh`).
     refreshed_at: std::time::Instant,
+    /// The server's news (see `follow_server`), while logged in.
+    live: Option<crate::jellyfin::live::Live>,
+    /// News arrived during a playback: the catalogue catches up after it.
+    live_pending: bool,
     /// A file is being dragged over the "Local files" page.
     pub(crate) drag_over: bool,
     /// Actual width of the page area (measured during the previous render).
@@ -240,12 +244,15 @@ impl Browser {
             search_seq: 0,
             retry_at: None,
             refreshed_at: std::time::Instant::now(),
+            live: None,
+            live_pending: false,
             drag_over: false,
             warmed: Default::default(),
             hovered: None,
             _subs: subs,
             _tasks: vec![image_task],
         };
+        this.live = this.client.as_ref().map(|c| crate::jellyfin::live::Live::start(c.session()));
         this.load_home(cx);
         // not logged in yet: the cursor is in the server field
         if this.client.is_none() {
@@ -462,6 +469,7 @@ impl Browser {
         client.session().save();
         self.session = client.session().clone();
         self.images.set_client(Some(client.clone()));
+        self.live = Some(crate::jellyfin::live::Live::start(client.session()));
         self.client = Some(client);
         self.login.busy = false;
         self.stack.clear();
@@ -472,6 +480,7 @@ impl Browser {
     /// The session is no longer accepted by the server: log in again.
     fn session_expired(&mut self, cx: &mut Context<Self>) {
         self.client = None;
+        self.live = None;
         self.session.token.clear();
         self.session.save();
         self.images.set_client(None);
@@ -487,6 +496,7 @@ impl Browser {
         if let Some(c) = self.client.take() {
             cx.background_executor().spawn(async move { c.logout() }).detach();
         }
+        self.live = None;
         self.session.token.clear();
         self.session.save();
         self.images.set_client(None);
@@ -536,6 +546,23 @@ impl Browser {
                 }
             },
         );
+    }
+
+    /// Follows the server's news: the catalogue catches up as soon as something changes
+    /// there (once no video plays: `idle`). Returns `true` when the news do not arrive
+    /// (not connected): the catalogue is then polled every minute.
+    pub fn follow_server(&mut self, idle: bool, cx: &mut Context<Self>) -> bool {
+        let Some(live) = &self.live else { return true };
+        let polled = !live.connected();
+        if live.take_changed() {
+            self.live_pending = true;
+        }
+        // (`refresh` takes one every 5 s at most: a burst of news gives one or two)
+        if self.live_pending && idle && self.refreshed_at.elapsed() >= std::time::Duration::from_secs(5) {
+            self.live_pending = false;
+            self.refresh(cx);
+        }
+        polled
     }
 
     /// Reloads the home and the displayed page without emptying them: new series and

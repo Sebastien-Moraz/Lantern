@@ -459,8 +459,11 @@ impl Player {
             }
         }
         self.jellyfin_tick(cx);
-        // catalogue on screen: refreshed every minute (new episodes, watched marks)
-        if self.st.idle && self.ticks % 400 == 0 && window.is_window_active() {
+        // catalogue on screen: caught up with the server's news as they come, otherwise
+        // (no connection for them) every minute: new episodes, watched marks
+        let idle = self.st.idle;
+        let polled = self.browser.update(cx, |b, cx| b.follow_server(idle, cx));
+        if polled && idle && self.ticks % 400 == 0 && window.is_window_active() {
             self.browser.update(cx, |b, cx| b.refresh(cx));
         }
 

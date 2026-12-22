@@ -8,6 +8,7 @@
 pub mod blurhash;
 pub mod discovery;
 pub mod images;
+pub mod live;
 pub mod models;
 pub mod pending;
 pub mod tracks;
@@ -170,16 +171,7 @@ impl Client {
 
     /// Jellyfin identification header (client, device, token).
     fn auth_header(&self) -> String {
-        let s = &self.0.session;
-        let device = device_name();
-        let mut h = format!(
-            r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{}", Version="{CLIENT_VERSION}""#,
-            s.device_id
-        );
-        if !s.token.is_empty() {
-            h.push_str(&format!(r#", Token="{}""#, s.token));
-        }
-        h
+        authorization(&self.0.session)
     }
 
     /// HTTP error → message, with the start of the server's response.
@@ -631,4 +623,17 @@ pub fn save_quality(q: Option<Quality>) {
     let _ = std::fs::create_dir_all(f.parent().unwrap());
     let text = q.map(|q| format!("{}x{}@{}", q.width, q.height, q.bitrate)).unwrap_or_default();
     let _ = std::fs::write(f, text);
+}
+
+/// Jellyfin identification header (client, device, token) of `s`.
+pub(crate) fn authorization(s: &Session) -> String {
+    let device = device_name();
+    let mut h = format!(
+        r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{}", Version="{CLIENT_VERSION}""#,
+        s.device_id
+    );
+    if !s.token.is_empty() {
+        h.push_str(&format!(r#", Token="{}""#, s.token));
+    }
+    h
 }

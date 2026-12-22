@@ -32,6 +32,7 @@ import app.lantern.tv.ui.Player
 import app.lantern.tv.ui.Search
 import app.lantern.tv.ui.Settings
 import kotlinx.coroutines.delay
+import app.lantern.tv.jellyfin.Live
 
 /** Changes each time the catalogue may have changed (playback ended, "watched" toggled). */
 var catalogueVersion by mutableIntStateOf(0)
@@ -87,10 +88,38 @@ class MainActivity : ComponentActivity() {
 private fun Root() {
     val screen = App.stack.lastOrNull()
     BackHandler(enabled = App.stack.size > 1 && screen !is PlayerScreen) { App.back() }
-    // catalogue on screen: refreshed every minute (new episodes, watched marks), in place
+    // catalogue on screen, caught up in place (new episodes, watched marks): as soon as the
+    // server tells, while the app is on screen; every minute while it cannot tell
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(screen is PlayerScreen) {
-        if (screen is PlayerScreen) return@LaunchedEffect
+    val client = App.client
+    val live = remember(client) { Live(client) }
+    DisposableEffect(live, lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> live.start()
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> live.stop()
+                else -> {}
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            live.stop()
+        }
+    }
+    // (news during a playback, its own progress among them: the end of the playback
+    // reloads the catalogue anyway). A burst of news (a library scan) gives one reload.
+    var caughtUp by remember(live) { mutableIntStateOf(0) }
+    LaunchedEffect(live.changes, screen is PlayerScreen) {
+        if (screen is PlayerScreen) caughtUp = live.changes
+        if (live.changes == caughtUp) return@LaunchedEffect
+        delay(1500)
+        caughtUp = live.changes
+        if (BuildConfig.DEBUG) android.util.Log.d("LanternLive", "catalogue reloaded")
+        catalogueVersion++
+    }
+    LaunchedEffect(screen is PlayerScreen, live.connected) {
+        if (screen is PlayerScreen || live.connected) return@LaunchedEffect
         while (true) {
             delay(60_000)
             if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) catalogueVersion++
