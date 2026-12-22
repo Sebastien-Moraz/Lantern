@@ -3,6 +3,7 @@
 // focus enters it (left key from the first card), and closes when the focus leaves it.
 package app.lantern.tv.ui
 
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -86,10 +87,10 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
             Modifier
                 .fillMaxHeight()
                 .fillMaxWidth()
-                .graphicsLayer { alpha = labels }
+                .graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }
                 .background(Brush.horizontalGradient(0f to S0, 0.56f to S0, 0.75f to S0.copy(alpha = 0.8f), 1f to Color.Transparent)),
         )
-        Box(Modifier.fillMaxHeight().width(RAIL_W + 24.dp).graphicsLayer { alpha = 1f - labels }
+        Box(Modifier.fillMaxHeight().width(RAIL_W + 24.dp).graphicsLayer { alpha = 1f - labels; compositingStrategy = CompositingStrategy.ModulateAlpha }
             .background(Brush.horizontalGradient(0f to BG.copy(alpha = 0.85f), 1f to Color.Transparent)))
         Column(
             Modifier
@@ -108,7 +109,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
             Row(Modifier.height(44.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconView(Icon.Logo, 24.dp, LANTERN)
                 Spacer(Modifier.width(12.dp))
-                Txt("Lantern", Modifier.graphicsLayer { alpha = labels }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+                Txt("Lantern", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
             }
             Spacer(Modifier.height(18.dp))
             NavEntry(Icon.Home, "Accueil", place == NavPlace.Home, labels, current) { App.navigate(HomeScreen()) }
@@ -117,7 +118,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 Spacer(Modifier.height(14.dp))
                 Box(Modifier.height(18.dp).padding(start = 12.dp), Alignment.CenterStart) {
                     if (labels > 0f) {
-                        Txt("BIBLIOTHÈQUES", Modifier.graphicsLayer { alpha = labels }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
+                        Txt("BIBLIOTHÈQUES", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
                     } else {
                         Box(Modifier.width(24.dp).height(1.dp).background(LINE))
                     }
@@ -169,7 +170,7 @@ private fun NavEntry(icon: Icon, label: String, here: Boolean, labels: Float, cu
             Spacer(Modifier.width(14.dp))
             Txt(
                 label,
-                Modifier.graphicsLayer { alpha = labels },
+                Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha },
                 size = 15.sp,
                 color = if (focused) BG else if (here) T1 else T2,
                 weight = FontWeight.SemiBold,
@@ -216,7 +217,7 @@ private fun Account(labels: Float) {
                 Txt(name.take(1).uppercase(), size = 13.sp, color = if (focused) BG else T1, weight = FontWeight.ExtraBold)
             }
             Spacer(Modifier.width(10.dp))
-            Column(Modifier.graphicsLayer { alpha = labels }) {
+            Column(Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }) {
                 Txt(
                     if (confirming) "Confirmer ?" else name,
                     size = 13.sp,

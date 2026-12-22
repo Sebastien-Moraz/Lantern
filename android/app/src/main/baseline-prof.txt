@@ -1,0 +1,5 @@
+# Code of the app compiled ahead of time at installation (with the profiles the Compose
+# libraries ship). Without it, the interface code first runs interpreted: on the TV
+# Streamer, frames took 25 ms instead of 20 while browsing.
+HSPLapp/lantern/tv/**->**(**)**
+Lapp/lantern/tv/**;

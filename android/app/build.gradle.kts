@@ -66,4 +66,6 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("dev.jdtech.mpv:libmpv:1.0.0")
+    // installs the baseline profile (src/main/baseline-prof.txt) on a sideloaded app
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 }

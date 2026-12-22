@@ -100,7 +100,9 @@ private fun Root() {
     // The screen under the player stays composed, hidden: leaving the player shows it at
     // once, instead of building it again (about 2 s for the home page).
     val under = if (screen is PlayerScreen) App.stack.getOrNull(App.stack.size - 2) else null
-    Box(Modifier.fillMaxSize().background(if (screen is PlayerScreen) androidx.compose.ui.graphics.Color.Transparent else BG)) {
+    // (no background: the window's (BG, see themes.xml) is there already; painting it again
+    // made the graphics chip fill the whole screen once more at each frame)
+    Box(Modifier.fillMaxSize()) {
         for (shown in listOfNotNull(under) + listOf(screen)) key(shown) {
             val hidden = shown !== screen
             Box(

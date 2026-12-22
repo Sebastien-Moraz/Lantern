@@ -3,6 +3,10 @@
 // the list of its episodes. The whole page scrolls as the focus goes down.
 package app.lantern.tv.ui
 
+import androidx.compose.runtime.remember
+import coil3.request.transformations
+import coil3.request.ImageRequest
+import coil3.compose.LocalPlatformContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,7 +32,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -72,12 +75,19 @@ fun Detail(screen: DetailScreen) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        // backdrop, darkened towards the text and the bottom of the page
+        // backdrop, darkened towards the text and the bottom of the page (in the image itself,
+        // see `Faded`: one image to draw at each frame of a scroll instead of three layers,
+        // 37 ms a frame before on the TV Streamer's graphics chip)
         App.client.backdropUrl(item)?.let {
-            AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+            val context = LocalPlatformContext.current
+            AsyncImage(
+                remember(it) { ImageRequest.Builder(context).data(it).transformations(DETAIL_FADE).build() },
+                null,
+                Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+            )
         }
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to BG.copy(alpha = 0.96f), 0.55f to BG.copy(alpha = 0.78f), 1f to BG.copy(alpha = 0.35f))))
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to Color.Transparent, 0.75f to BG.copy(alpha = 0.9f), 1f to BG)))
 
         MinimalScroll(top = 140.dp) { LazyColumn(state = screen.page, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 48.dp)) {
             item(key = "header") { Header(screen, item) }
@@ -212,7 +222,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
 private fun SeasonTabs(screen: DetailScreen, series: Item) {
     val scope = rememberCoroutineScope()
     Column(Modifier.padding(bottom = 10.dp)) {
-        LazyRow(contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        MinimalScroll(top = EDGE, bottom = EDGE) { LazyRow(contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(screen.seasons, key = { it.id }) { season ->
                 val current = season.id == screen.season
                 Focusable({
@@ -240,7 +250,7 @@ private fun SeasonTabs(screen: DetailScreen, series: Item) {
                     }
                 }
             }
-        }
+        } }
         Box(Modifier.padding(horizontal = EDGE).fillMaxWidth().height(1.dp).background(LINE))
     }
 }
@@ -285,3 +295,10 @@ private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean) {
         }
     }
 }
+
+/** Gradients of the detail backdrop: towards the text on the left and the bottom of the page. */
+private val DETAIL_FADE = Faded(
+    "detail",
+    across = listOf(0f to 0.96f, 0.55f to 0.78f, 1f to 0.35f),
+    down = listOf(0.3f to 0f, 0.75f to 0.9f, 1f to 1f),
+)

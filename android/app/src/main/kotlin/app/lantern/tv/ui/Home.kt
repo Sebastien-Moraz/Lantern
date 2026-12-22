@@ -3,6 +3,9 @@
 // its backdrop.
 package app.lantern.tv.ui
 
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import coil3.request.transformations
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.activity.compose.BackHandler
@@ -39,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -140,7 +142,6 @@ fun Home(screen: HomeScreen) {
             }
             // the row of the focused card is kept at the top of the list: its cards sit
             // just under its title, whatever the direction the focus came from
-            val rowSpec = LocalBringIntoViewSpec.current
             val cardTop = with(LocalDensity.current) { 40.dp.toPx() }
             val pinned = remember(cardTop) {
                 object : BringIntoViewSpec {
@@ -150,7 +151,8 @@ fun Home(screen: HomeScreen) {
             CompositionLocalProvider(LocalBringIntoViewSpec provides pinned) {
                 LazyColumn(state = screen.list, contentPadding = PaddingValues(bottom = 400.dp), modifier = Modifier.fillMaxSize()) {
                     itemsIndexed(data.rows, key = { _, r -> r.key }) { index, row ->
-                        CompositionLocalProvider(LocalBringIntoViewSpec provides rowSpec) {
+                        // across: the row moves only once the card reaches an edge
+                        MinimalScroll(top = PAGE_X, bottom = EDGE) {
                             CardRow(screen, data, row, default = index == 0) { item -> focused = item to row }
                         }
                     }
@@ -165,8 +167,9 @@ fun Home(screen: HomeScreen) {
 
 /**
  * Backdrop of the described item, in the upper right part, fading into the page.
- * A new image fades in over the previous one once it is loaded (the images are drawn
- * with their own opacity: no intermediate surface for the graphics chip to fill).
+ * A new image fades in over the previous one once it is loaded. Its gradients are part of
+ * the image (`Faded`, applied once when it loads): the screen draws one image instead of
+ * an image and two gradients, at each frame of a move (10 ms out of 18 on the TV Streamer).
  */
 @Composable
 private fun Backdrop(item: Item?) {
@@ -188,12 +191,13 @@ private fun Backdrop(item: Item?) {
         incoming = null
         fade.snapTo(0f)
     }
+    val context = LocalPlatformContext.current
     Box(Modifier.fillMaxSize()) {
         for (image in listOfNotNull(shown, incoming)) {
             // (keyed: the image that has faded in stays in place, without being loaded again)
             key(image) {
                 AsyncImage(
-                    image,
+                    remember(image) { ImageRequest.Builder(context).data(image).transformations(HOME_FADE).build() },
                     null,
                     Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).height(330.dp),
                     contentScale = ContentScale.Crop,
@@ -203,20 +207,6 @@ private fun Backdrop(item: Item?) {
                 )
             }
         }
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .fillMaxWidth(0.68f)
-                .height(331.dp)
-                .background(Brush.horizontalGradient(0f to BG, 0.55f to BG.copy(alpha = 0.35f), 1f to Color.Transparent)),
-        )
-        Box(
-            Modifier
-                .align(Alignment.TopEnd)
-                .fillMaxWidth()
-                .height(331.dp)
-                .background(Brush.verticalGradient(0f to BG.copy(alpha = 0.45f), 0.3f to Color.Transparent, 0.62f to BG.copy(alpha = 0.5f), 1f to BG)),
-        )
     }
 }
 
@@ -289,3 +279,10 @@ private fun CardRow(screen: HomeScreen, data: HomeData, row: HomeRow, default: B
         }
     }
 }
+
+/** Gradients of the home backdrop: towards the text on the left, at the top and at the bottom. */
+private val HOME_FADE = Faded(
+    "home",
+    across = listOf(0f to 1f, 0.55f to 0.35f, 1f to 0f),
+    down = listOf(0f to 0.45f, 0.3f to 0f, 0.62f to 0.5f, 1f to 1f),
+)

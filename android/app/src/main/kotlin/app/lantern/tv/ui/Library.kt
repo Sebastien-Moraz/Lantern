@@ -286,7 +286,7 @@ private fun Toolbar(screen: LibraryScreen) {
             Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
         }
         if (screen.genres.isNotEmpty()) {
-            LazyRow(
+            MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -297,7 +297,7 @@ private fun Toolbar(screen: LibraryScreen) {
                     val on = q.genre == genre
                     Chip(genre, on, { screen.query = q.copy(genre = if (on) null else genre) }, Modifier.screenFocus(screen, "genre|$genre"))
                 }
-            }
+            } }
         }
     }
 }

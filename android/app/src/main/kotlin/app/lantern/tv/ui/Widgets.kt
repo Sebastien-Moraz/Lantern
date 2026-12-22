@@ -3,6 +3,26 @@
 // shows clearly when it has the focus.
 package app.lantern.tv.ui
 
+import coil3.transform.RoundedCornersTransformation
+import coil3.request.transformations
+import coil3.request.ImageRequest
+import coil3.compose.LocalPlatformContext
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.AnimatedVisibilityScope
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
+import coil3.size.Size as CoilSize
+import android.graphics.Bitmap
+import android.graphics.LinearGradient
+import android.graphics.Shader
+import androidx.core.graphics.createBitmap
+import androidx.compose.ui.graphics.toArgb
+import coil3.size.pxOrElse
+import coil3.transform.Transformation
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -35,6 +55,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,7 +77,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -205,6 +227,8 @@ fun Focusable(
     shape: Shape = RoundedCornerShape(10.dp),
     scale: Float = 1.06f,
     onFocus: () -> Unit = {},
+    // (false: the content is already shaped, as card images are, see `CardImage`)
+    clipContent: Boolean = true,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -220,7 +244,7 @@ fun Focusable(
                 scaleX = zoom
                 scaleY = zoom
             }
-            .clip(shape)
+            .then(if (clipContent) Modifier.clip(shape) else Modifier)
             .then(if (focused) Modifier.border(2.dp, T1, shape) else Modifier)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
         content = { content(focused) },
@@ -454,21 +478,33 @@ private fun BoxScope.CardBadge(item: Item) {
     }
 }
 
-private val PLACEHOLDER = ColorPainter(S2)
+private val CARD_RADIUS = 8.dp
+private val CARD_SHAPE = RoundedCornerShape(CARD_RADIUS)
+
+/** Plain rounded surface of a card without its image. */
+private class CardSurface(private val radius: Float) : Painter() {
+    override val intrinsicSize = Size.Unspecified
+    override fun DrawScope.onDraw() = drawRoundRect(S2, cornerRadius = CornerRadius(radius))
+}
 
 /**
  * Image filling a card; a plain surface while it loads or when there is none (drawn in
  * its place, not under it: every layer of a card is filled again at each frame of a scroll).
+ * Its rounded corners are cut in the image when it loads: clipping each card instead cost
+ * the graphics chip 3 ms a frame (out of 10) on a page of posters.
  */
 @Composable
 private fun CardImage(url: String?) {
+    val radius = with(LocalDensity.current) { CARD_RADIUS.toPx() }
+    val context = LocalPlatformContext.current
+    val surface = remember(radius) { CardSurface(radius) }
     AsyncImage(
-        url,
+        remember(url, radius) { ImageRequest.Builder(context).data(url).transformations(RoundedCornersTransformation(radius)).build() },
         null,
         Modifier.fillMaxSize(),
-        placeholder = PLACEHOLDER,
-        error = PLACEHOLDER,
-        fallback = PLACEHOLDER,
+        placeholder = surface,
+        error = surface,
+        fallback = surface,
         contentScale = ContentScale.Crop,
     )
 }
@@ -493,6 +529,22 @@ fun cardSubtitle(item: Item, withKind: Boolean = false): String = buildList {
     }
 }.joinToString(" · ")
 
+/**
+ * A card focused is scrolled into view whole, with its texts under the picture: otherwise
+ * only the picture is, and its title and year may stay hidden at the bottom of the screen.
+ * Returns the modifier of the card and what to call once it has the focus.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun wholeCard(onFocus: () -> Unit): Pair<Modifier, () -> Unit> {
+    val requester = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    return Modifier.bringIntoViewRequester(requester) to {
+        onFocus()
+        scope.launch { withFrameNanos { }; runCatching { requester.bringIntoView() } }
+    }
+}
+
 /** Portrait poster, its title and a second line (year). */
 @Composable
 fun PosterCard(
@@ -503,8 +555,9 @@ fun PosterCard(
     onFocus: () -> Unit = {},
     onClick: () -> Unit,
 ) {
-    Column(modifier.width(width)) {
-        Focusable(onClick, Modifier.size(width, width * 1.5f), RoundedCornerShape(8.dp), onFocus = onFocus) {
+    val (whole, focused) = wholeCard(onFocus)
+    Column(modifier.then(whole).width(width)) {
+        Focusable(onClick, Modifier.size(width, width * 1.5f), CARD_SHAPE, onFocus = focused, clipContent = false) {
             val url = App.client.posterUrl(item)
             CardImage(url)
             // no poster: the title in capitals (real posters already carry it)
@@ -538,8 +591,9 @@ fun LandscapeCard(
     onFocus: () -> Unit = {},
     onClick: () -> Unit,
 ) {
-    Column(modifier.width(LANDSCAPE_W)) {
-        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), RoundedCornerShape(8.dp), onFocus = onFocus) {
+    val (whole, focused) = wholeCard(onFocus)
+    Column(modifier.then(whole).width(LANDSCAPE_W)) {
+        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), CARD_SHAPE, onFocus = focused, clipContent = false) {
             CardImage(App.client.landscapeUrl(item))
             CardBadge(item)
             CardProgress(item.progress.takeIf { item.kind != "Series" })
@@ -582,8 +636,9 @@ fun MetaLine(parts: List<String>, modifier: Modifier = Modifier, rating: Float? 
 
 /**
  * Scrolling that moves only as far as needed to show the focused element, keeping `top`
- * free above it. (Android TV's own keeps it a third down the screen, which scrolls the
- * page titles away as soon as a page opens.)
+ * free before it and `bottom` after it (left and right in a row). (Android TV's own keeps
+ * it a third into the list, which scrolls the page titles away as soon as a page opens, and
+ * makes a row of cards jump by several cards at once.)
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
@@ -604,4 +659,54 @@ fun MinimalScroll(top: Dp = 96.dp, bottom: Dp = 32.dp, content: @Composable () -
         }
     }
     CompositionLocalProvider(LocalBringIntoViewSpec provides spec, content = content)
+}
+
+/**
+ * A backdrop with its gradients drawn into it, once when it loads: cut to the size it is
+ * shown at (from the top), then darkened with the page colour `across` (left to right)
+ * and `down` (top to bottom), as (position, opacity) stops. Drawing gradients over the
+ * image instead filled the area two more times at each frame, which the graphics chip of
+ * a TV box cannot afford while the page moves.
+ */
+class Faded(name: String, private val across: List<Pair<Float, Float>>, private val down: List<Pair<Float, Float>>) : Transformation() {
+    override val cacheKey = "faded-$name-1"
+
+    override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap {
+        val w = size.width.pxOrElse { input.width }
+        val h = size.height.pxOrElse { input.height }
+        val out = createBitmap(w, h)
+        val canvas = AndroidCanvas(out)
+        val scale = maxOf(w.toFloat() / input.width, h.toFloat() / input.height)
+        canvas.translate((w - input.width * scale) / 2, 0f)
+        canvas.scale(scale, scale)
+        canvas.drawBitmap(input, 0f, 0f, AndroidPaint(AndroidPaint.FILTER_BITMAP_FLAG))
+        canvas.setMatrix(null)
+        val bg = BG.toArgb() and 0xFFFFFF
+        fun shader(stops: List<Pair<Float, Float>>, x1: Float, y1: Float) = LinearGradient(
+            0f, 0f, x1, y1,
+            stops.map { (_, alpha) -> bg or ((alpha * 255).toInt() shl 24) }.toIntArray(),
+            stops.map { it.first }.toFloatArray(),
+            Shader.TileMode.CLAMP,
+        )
+        val paint = AndroidPaint()
+        paint.shader = shader(across, w.toFloat(), 0f)
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+        paint.shader = shader(down, 0f, h.toFloat())
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), paint)
+        return out
+    }
+}
+
+/**
+ * Fade of what an `AnimatedVisibility` shows, applied to each drawing directly. Its own
+ * fadeIn/fadeOut draw the content into an intermediate surface first: over the whole screen
+ * for the player's controls, a cost the graphics chip of a TV box feels, the video included.
+ */
+@Composable
+fun AnimatedVisibilityScope.lightFade(): Modifier {
+    val alpha by transition.animateFloat(label = "fade") { if (it == EnterExitState.Visible) 1f else 0f }
+    return Modifier.graphicsLayer {
+        this.alpha = alpha
+        compositingStrategy = CompositingStrategy.ModulateAlpha
+    }
 }

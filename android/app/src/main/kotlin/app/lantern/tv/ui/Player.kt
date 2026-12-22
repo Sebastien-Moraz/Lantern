@@ -8,6 +8,8 @@
 // device cannot decode goes through the server instead, which transcodes the video.
 package app.lantern.tv.ui
 
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.EnterTransition
 import android.app.Activity
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.SurfaceHolder
@@ -32,8 +34,6 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.runtime.key
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
@@ -244,6 +244,18 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         return subs.filter { it.external == null }.getOrNull(pos)
     }
 
+    /**
+     * The tracks mpv opens the file with (its "aid" and "sid"), so that none changes once it
+     * plays: a change then restarts the audio, which can lock mpv up with the direct hardware
+     * decoder (The Grand Tour, whose sound starts late). `null`: its own choice.
+     */
+    fun startTracks(stream: Stream, wish: Wish): Pair<String?, String> {
+        val aid = if (stream.quality == null) wish.audio?.let { audio.indexOf(it) }?.takeIf { it >= 0 }?.let { "${it + 1}" } else null
+        val sub = wish.subtitle?.takeIf { stream.burned == null && stream.quality == null && !it.isExternal }
+        val sid = sub?.let { subtitles.filterNot { s -> s.isExternal }.indexOf(it) }?.takeIf { it >= 0 }?.let { "${it + 1}" } ?: "no"
+        return aid to sid
+    }
+
     /** Original file only: a transcoded stream has a single audio track. */
     fun selectAudio(mpv: Mpv, stream: MediaStream) {
         mpv.tracks.filter { it.type == "audio" }.getOrNull(audio.indexOf(stream))?.let { mpv.selectAudio(it.id) }
@@ -336,9 +348,10 @@ fun Player(screen: PlayerScreen) {
         p.stream = stream
         p.wish = wish
         // the output chosen before the file opens: switching it after starts the decoder again
+        mpv.closeFile()
         mpv.drawSubtitles(stream.quality == null && stream.burned == null && p.gpuCanDraw &&
             wish.subtitle?.codec?.lowercase() in setOf("ass", "ssa"))
-        mpv.load(stream.url, pos)
+        mpv.load(stream.url, pos, p.startTracks(stream, wish))
         runCatching { p.client.reportStart(p.report(mpv)) }
     }
 
@@ -449,7 +462,11 @@ fun Player(screen: PlayerScreen) {
     val shownSub = current?.currentSubtitle(mpv.tracks)
     val styled = stream != null && stream.quality == null && shownSub != null &&
         shownSub.codec?.lowercase() in setOf("ass", "ssa") && current.gpuCanDraw
-    LaunchedEffect(styled) { mpv.drawSubtitles(styled) }
+    // only for the file opened and its own tracks: while the next one opens, the tracks of the
+    // last one (or none yet) would switch the output back and forth, which can lock the
+    // hardware decoder up; `open` has already chosen the output of the new file
+    val settled = mpv.loaded && stream != null && mpv.url == stream.url
+    LaunchedEffect(styled, settled) { if (settled) mpv.drawSubtitles(styled) }
 
     // previews of the progress bar, shown while seeking
     val trickplay = remember(current) {
@@ -707,8 +724,8 @@ fun Player(screen: PlayerScreen) {
             Spinner(Modifier.align(Alignment.Center), size = 56.dp)
         }
 
-        AnimatedVisibility(controls, enter = fadeIn(), exit = fadeOut()) {
-            Controls(
+        AnimatedVisibility(controls, enter = EnterTransition.None, exit = ExitTransition.None) {
+            Box(lightFade()) { Controls(
                 playback = current,
                 mpv = mpv,
                 seekTarget = seekTarget,
@@ -721,7 +738,7 @@ fun Player(screen: PlayerScreen) {
                 onPlayPause = { mpv.pause(!mpv.paused) },
                 onSeek = { seekBy(it) },
                 onUp = { runCatching { root.requestFocus() } },
-            )
+            ) }
         }
 
         stats?.let { lines ->
@@ -754,11 +771,13 @@ fun Player(screen: PlayerScreen) {
             AnimatedVisibility(
                 controls || skipFresh,
                 Modifier.align(Alignment.BottomEnd).padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp),
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = EnterTransition.None,
+                exit = ExitTransition.None,
             ) {
-                SkipButton(label, icon, reachable = controls, hint = !controls, focus = skipFocus, onClick = { skipSegment() }) {
-                    runCatching { root.requestFocus() }
+                Box(lightFade()) {
+                    SkipButton(label, icon, reachable = controls, hint = !controls, focus = skipFocus, onClick = { skipSegment() }) {
+                        runCatching { root.requestFocus() }
+                    }
                 }
             }
         }

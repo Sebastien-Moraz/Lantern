@@ -46,8 +46,19 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     private val lib = MPVLib.create(context) ?: error("libmpv could not be created")
     private val main = Handler(Looper.getMainLooper())
 
-    /** Runs the commands that wait for the network, then the destruction of the player. */
+    /** Runs the commands that wait for the network (subtitle files). */
     private val slow = Executors.newSingleThreadExecutor()
+
+    /**
+     * Runs every other command, in the order asked, then the destruction of the player. Never
+     * the main thread: mpv may not answer for a while (a hardware decoder that stalls, a
+     * change of output), and the whole app would freeze with it.
+     */
+    private val cmd = Executors.newSingleThreadExecutor()
+
+    private fun send(block: () -> Unit) {
+        if (!destroyed) runCatching { cmd.execute { if (!destroyed) runCatching(block) } }
+    }
 
     @Volatile
     private var destroyed = false
@@ -66,6 +77,10 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
 
     /** The file is opened: tracks are known, seeking works. */
     var loaded by mutableStateOf(false)
+
+    /** The address of the file asked for last (`loaded` is about it once true). */
+    var url by mutableStateOf<String?>(null)
+        private set
 
     /** The end of the file was reached. */
     /** The stream stopped well before the end (connection lost): not "watched". */
@@ -308,7 +323,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             if (!destroyed && holding && id == holdId) {
                 holding = false
                 buffering = !loaded
-                lib.setPropertyBoolean("pause", false)
+                send { lib.setPropertyBoolean("pause", false) }
             }
         }, delay)
     }
@@ -347,7 +362,8 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     // ------------------------------------------------------------ commands (main thread)
 
     /** Opens `url`, starting at `start` seconds. */
-    fun load(url: String, start: Double) {
+    /** `with`: the audio ("aid", `null` for mpv's choice) and subtitle ("sid") to open it with. */
+    fun load(url: String, start: Double, with: Pair<String?, String> = null to "auto") {
         if (destroyed) return
         loaded = false
         buffering = true
@@ -364,9 +380,15 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         holding = true
         holdId++
         releaseIn(6000)
-        lib.setOptionString("start", if (start > 1) "%.2f".format(java.util.Locale.ROOT, start) else "none")
-        lib.setPropertyBoolean("pause", true)
-        lib.command(arrayOf("loadfile", url))
+        this.url = url
+        val begin = if (start > 1) "%.2f".format(java.util.Locale.ROOT, start) else "none"
+        send {
+            lib.setOptionString("start", begin)
+            lib.setOptionString("aid", with.first ?: "auto")
+            lib.setOptionString("sid", with.second)
+            lib.setPropertyBoolean("pause", true)
+            lib.command(arrayOf("loadfile", url))
+        }
     }
 
     fun pause(value: Boolean) {
@@ -377,24 +399,30 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             buffering = !loaded
             paused = value
         }
-        lib.setPropertyBoolean("pause", value)
+        send { lib.setPropertyBoolean("pause", value) }
     }
 
     fun seekTo(secs: Double) {
         if (destroyed) return
         pos = secs
         ended = false
-        lib.command(arrayOf("seek", "%.2f".format(java.util.Locale.ROOT, secs), "absolute"))
+        val to = "%.2f".format(java.util.Locale.ROOT, secs)
+        send { lib.command(arrayOf("seek", to, "absolute")) }
     }
 
     /** `id`: an audio track of `tracks`. */
     fun selectAudio(id: Int) {
-        if (!destroyed) lib.setPropertyString("aid", "$id")
+        // (choosing the track already playing would still restart the audio, which with the
+        // direct hardware decoder can lock mpv up: The Grand Tour, whose sound starts late)
+        if (destroyed || tracks.any { it.type == "audio" && it.id == id && it.selected }) return
+        send { lib.setPropertyString("aid", "$id") }
     }
 
     /** `id`: a subtitle track of `tracks`, or `null` for none. */
     fun selectSubtitle(id: Int?) {
-        if (!destroyed) lib.setPropertyString("sid", id?.toString() ?: "no")
+        val subs = tracks.filter { it.type == "sub" }
+        if (destroyed || (id == null && subs.none { it.selected }) || subs.any { it.id == id && it.selected }) return
+        send { lib.setPropertyString("sid", id?.toString() ?: "no") }
     }
 
     /**
@@ -431,13 +459,15 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             // without the system's compressor: at least the one described in Dolby tracks
             "ad-lavc-ac3drc" to if (value.night && compressor == null) "1" else "0",
         )) {
-            lib.setPropertyString(k, v)
+            send { lib.setPropertyString(k, v) }
         }
         // a track being played is opened again with the new output
         if (!first && loaded) {
             val current = tracks.firstOrNull { it.type == "audio" && it.selected }?.id ?: return
-            lib.setPropertyString("aid", "no")
-            lib.setPropertyString("aid", "$current")
+            send {
+                lib.setPropertyString("aid", "no")
+                lib.setPropertyString("aid", "$current")
+            }
         }
     }
 
@@ -476,12 +506,20 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     private var lastOutput: Future<*>? = null
 
     private fun output(block: () -> Unit) {
-        lastOutput = runCatching { slow.submit { runCatching(block) } }.getOrNull()
+        lastOutput = runCatching { cmd.submit { runCatching(block) } }.getOrNull()
     }
 
     /** Waits a little for the output changes asked so far (the surface is going away). */
     private fun awaitOutput() {
         runCatching { lastOutput?.get(1500, TimeUnit.MILLISECONDS) }
+    }
+
+    /**
+     * Closes the file being played before another one opens: the output may then change
+     * without a decoder still at work (a decoder replaced mid-file can stall).
+     */
+    fun closeFile() {
+        if (url != null) send { lib.command(arrayOf("stop")) }
     }
 
     /** Switches between the two ways of showing the video (the decoder starts again). */
@@ -504,12 +542,19 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         }
     }
 
-    /** `false` when the device has no hardware decoder for this video: nothing is shown. */
-    fun hardwareDecoding(): Boolean =
-        destroyed || runCatching { lib.getPropertyString("hwdec-current") }.getOrNull().let { it != null && it != "no" }
+    /**
+     * `false` when the device has no hardware decoder for this video: nothing is shown.
+     * (`true` when mpv does not answer: nothing to conclude)
+     */
+    suspend fun hardwareDecoding(): Boolean {
+        if (destroyed) return true
+        val answer = runCatching { cmd.submit<String?> { if (destroyed) "" else lib.getPropertyString("hwdec-current") } }.getOrNull() ?: return true
+        val hw = withTimeoutOrNull(3000) { while (!answer.isDone) delay(20); answer.get() } ?: return true
+        return hw != "no"
+    }
 
     fun resize(width: Int, height: Int) {
-        if (!destroyed) lib.setPropertyString("android-surface-size", "${width}x$height")
+        send { lib.setPropertyString("android-surface-size", "${width}x$height") }
     }
 
     /** Set by `letGo`: the player is closing, mpv's news no longer reach the page. */
@@ -556,16 +601,21 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         destroyed = true
         runCatching { effect?.release() }
         displays?.unregisterDisplayListener(displayListener)
-        lib.removeObserver(this)
-        output {
-            lib.setPropertyString("vo", "null")
-            lib.detachSurface()
+        val observer = this
+        runCatching {
+            cmd.execute {
+                runCatching {
+                    lib.removeObserver(observer)
+                    lib.setPropertyString("vo", "null")
+                    lib.detachSurface()
+                }
+                // (ends the playback at once, and with it a subtitle download still in progress)
+                runCatching { lib.command(arrayOf("stop")) }
+                slow.shutdown()
+                runCatching { slow.awaitTermination(5, TimeUnit.SECONDS) }
+                runCatching { lib.destroy() }
+            }
         }
-        slow.execute {
-            // (ends the playback at once, and with it a subtitle download still in progress)
-            runCatching { lib.command(arrayOf("stop")) }
-            lib.destroy()
-        }
-        slow.shutdown()
+        cmd.shutdown()
     }
 }
