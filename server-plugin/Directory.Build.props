@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- bin/ and obj/ go to target/, like every other build output of the repository -->
+    <ArtifactsPath>$(MSBuildThisFileDirectory)../target/plugin-build</ArtifactsPath>
+    <JellyfinVersion>12.4.0</JellyfinVersion>
+    <!-- The version shipped by Jellyfin 12.4.0 -->
+    <SqliteVersion>10.0.14</SqliteVersion>
+  </PropertyGroup>
+</Project>
