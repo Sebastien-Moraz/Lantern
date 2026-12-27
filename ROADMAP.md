@@ -4,10 +4,8 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 
 ## 1. Fonctionnalités Jellyfin (ordinateur & Android TV)
 
-- **Filtres avancés** : par année, note et HDR.
-- **SyncPlay** : lecture synchronisée à plusieurs.
 - **File d'attente à distance** : « Lire ensuite » et « Ajouter à la file » depuis un autre client Jellyfin (la lecture immédiate et les commandes de lecture sont déjà prises en charge).
-- **Téléchargement / mode hors-ligne** : mise en cache locale de films ou d'épisodes.
+- **Téléchargement / mode hors-ligne sur Android TV** : déjà disponible sur ordinateur (PC).
 - **Autres types de bibliothèques Jellyfin** : musique, TV en direct / DVR, photos, livres / livres audio.
 
 ## 2. Fonctionnalités du lecteur vidéo
@@ -15,12 +13,10 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 - **Décalage audio et sous-titres** (`audio-delay`, `sub-delay`) pour corriger une désynchronisation en cours de lecture.
 - **Personnalisation des sous-titres** : taille, police, couleur, fond / contour, position verticale, et recherche / téléchargement de sous-titres via les plugins Jellyfin.
 - **Zoom / recadrage et ratio d'aspect** : remplir un écran 21:9, forcer 4:3 ou 16:9.
-- **Écran « Épisode suivant » avec compte à rebours** en fin d'épisode (au lieu d'un enchaînement immédiat à la fin du fichier).
 - **File d'attente / lecture multi-fichiers locale** sur ordinateur (glisser-déposer plusieurs fichiers ou ouvrir un dossier complet).
-- **Aide des raccourcis clavier** intégrée dans l'interface ordinateur (et personnalisation éventuelle).
 
 ## 3. Langues, plateformes et distribution
 
-- **Internationalisation et langues préférées** : traduction de l'interface (actuellement uniquement en français) et ouverture des préférences audio / sous-titres au-delà de Français / Japonais / Anglais.
+- **Langues d'interface supplémentaires** : français et anglais sont déjà disponibles ; l'architecture est prête pour d'autres traductions (espagnol, allemand, etc.).
 - **Nouvelles plateformes** : Linux sous X11, macOS, smartphones / tablettes Android et iOS.
-- **Packaging et mises à jour** : vérification automatique des nouvelles versions et paquets de distribution (Flatpak, AppImage, installateur Windows).
+- **Licence** : ajouter un fichier `LICENSE` selon la licence choisie.

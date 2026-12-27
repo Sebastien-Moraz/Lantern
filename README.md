@@ -5,25 +5,27 @@ Un lecteur pour ton serveur [Jellyfin](https://jellyfin.org), en deux applicatio
 - **Ordinateur** (Linux sous Wayland, Windows) : en Rust, avec GPUI pour l'interface et libmpv pour la lecture.
 - **Android TV / Google TV** : en Kotlin, avec Jetpack Compose et la même libmpv.
 
-L'interface est en français. L'application pour ordinateur lit aussi les fichiers locaux, sans serveur.
+L'interface est disponible en français et en anglais. L'application pour ordinateur lit aussi les fichiers locaux, sans serveur, et permet le téléchargement hors-ligne.
 
 ## Ce que Lantern sait faire
 
 **Catalogue**
 - Accueil avec « Reprendre », « À suivre » et « Favoris », bibliothèques, playlists, collections et recherche (titres, acteurs, réalisateurs).
-- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, filtrées par genres, non vus, favoris et 4K.
+- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, avec panneau « Filtres » unifié (non vus, favoris, 4K, HDR, note minimale, décennie/année et multi-genres).
 - Fiches des films et des séries : choix de version, actions par épisode, favoris, sagas/collections, distribution, titres similaires, bande-annonce, informations techniques.
 - Page d'un acteur, avec tous ses titres présents sur le serveur.
 - Catalogue tenu à jour en direct : un ajout ou une lecture sur un autre appareil apparaît sans recharger.
 - Plusieurs comptes (avec avatars), sur un ou plusieurs serveurs, sans se déconnecter.
 - Connexion par Quick Connect ou par mot de passe, serveur trouvé tout seul sur le réseau local.
+- Vérification de mise à jour (GitHub Releases) dans « À propos ».
 
 **Lecture**
 - Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
-- Choix de la langue et des sous-titres (y compris incrustation serveur des sous-titres image en transcodage), réglages du son (dialogues, mode nuit, normalisation, vitesse, volume).
-- Aperçus et chapitres sur la barre de progression, saut des génériques, épisode suivant.
+- Choix de la langue et des sous-titres (français, anglais, japonais, espagnol, allemand, italien, portugais, coréen, originale ; incrustation serveur des sous-titres image en transcodage), réglages du son (dialogues, mode nuit, normalisation, passthrough HDMI, vitesse, volume).
+- Aperçus et chapitres sur la barre de progression, saut des génériques, écran « Épisode suivant » avec compte à rebours.
+- **SyncPlay** : regarder ensemble dans un groupe synchronisé entre appareils.
 - Pilotage à distance depuis Jellyfin Web ou l'application mobile : lancer un titre, pause, avance, arrêt, épisode suivant.
-- Sur ordinateur : agrandissement de l'image par shaders (Anime4K, FSRCNNX), réglable par catégorie.
+- Sur ordinateur : téléchargement et lecture hors-ligne (avec synchronisation de la progression au retour en ligne), agrandissement de l'image par shaders (Anime4K, FSRCNNX) réglable par catégorie, aide et personnalisation des raccourcis clavier.
 
 Les bandes-annonces s'ouvrent dans YouTube : le navigateur sur ordinateur, l'application YouTube sur la TV.
 
@@ -81,7 +83,13 @@ scripts/build-android.sh
 
 Sans cette première étape, l'APK fonctionne normalement mais le son reste décodé par l'appareil.
 
-## Raccourcis clavier
+### Paquets (AppImage, Flatpak, installateur Windows)
+
+- **AppImage (Linux)** : `scripts/build-appimage.sh` produit `target/appimage-dist/Lantern-<version>-x86_64.AppImage`.
+- **Flatpak (Linux)** : manifeste et métadonnées dans `packaging/flatpak/`.
+- **Installateur Windows** : si `iscc` (Inno Setup) est installé, `scripts/build-windows.sh` génère aussi l'installateur depuis `packaging/windows/lantern.iss`.
+
+## Raccourcis clavier (personnalisables dans Préférences)
 
 | Touche | Action |
 |---|---|
@@ -95,6 +103,7 @@ Sans cette première étape, l'APK fonctionne normalement mais le son reste déc
 | `S` | Passer le générique |
 | `Page préc.` `Page suiv.`, `[` `]` | Chapitre précédent / suivant |
 | `I` | Statistiques de lecture |
+| `?`, `F1` | Aide des raccourcis clavier |
 | `Retour arrière`, `Ctrl+W` | Fermer la vidéo |
 | `Q`, `Ctrl+Q` | Quitter |
 
