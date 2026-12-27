@@ -10,7 +10,8 @@ L'interface est en français. L'application pour ordinateur lit aussi les fichie
 ## Ce que Lantern sait faire
 
 **Catalogue**
-- Accueil avec « Reprendre » et « À suivre », bibliothèques, recherche.
+- Accueil avec « Reprendre » et « À suivre », bibliothèques, recherche (titres, acteurs, réalisateurs).
+- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, filtrées par genres, non vus et 4K.
 - Fiches des films et des séries : distribution, titres similaires, bande-annonce, informations techniques.
 - Page d'un acteur, avec tous ses titres présents sur le serveur.
 - Catalogue tenu à jour en direct : un ajout ou une lecture sur un autre appareil apparaît sans recharger.

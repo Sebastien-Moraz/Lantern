@@ -130,6 +130,12 @@ fn playlist_page(mut all: Vec<Item>, start: u32, limit: u32) -> ItemsResult {
     ItemsResult { items, total_record_count }
 }
 
+/// Can the titles of a library be filtered by resolution? The server only looks at the
+/// files of the titles themselves: a series or a collection has none, nothing would be left.
+pub fn has_resolution_filter(library: &Item) -> bool {
+    library_types(library).contains("Movie")
+}
+
 /// Machine name, shown in Jellyfin (devices, sessions). Never empty:
 /// Jellyfin rejects requests without a device name (`/etc/hostname` may be empty).
 fn device_name() -> &'static str {
@@ -358,8 +364,8 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
     }
 
-    /// Contents of a library: films or series, sorted by name. A playlist keeps its own
-    /// order, without sort nor filters.
+    /// Contents of a library, with the sort and the filters of `query`. A playlist keeps its
+    /// own order, without sort nor filters.
     pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
         if library.kind == "Playlist" {
             let q = [("userId", self.user()), ("fields", LIST_FIELDS)];
@@ -370,6 +376,9 @@ impl Client {
             Sort::Name => ("SortName", true),
             Sort::DateAdded => ("DateCreated,SortName", false),
             Sort::Year => ("ProductionYear,PremiereDate,SortName", false),
+            Sort::Rating => ("CommunityRating,SortName", false),
+            Sort::Runtime => ("Runtime,SortName", false),
+            Sort::Random => ("Random", true),
         };
         let ascending = natural_ascending != query.reversed;
         let (start, limit) = (start.to_string(), limit.to_string());
@@ -392,17 +401,33 @@ impl Client {
         if query.favorites_only {
             q.push(("isFavorite", "true"));
         }
-        let tags;
-        if let Some(g) = query.genre.as_deref() {
-            // genre rebuilt from tags: any of its tags (Jellyfin reads "|" as "or")
-            if let Some(t) = tag_genre(g).filter(|_| library_types(library) == "Series") {
-                tags = t.join("|");
-                q.push(("tags", tags.as_str()));
-            } else {
-                q.push(("genres", g));
+        if query.only_4k {
+            q.push(("is4K", "true"));
+        }
+        // Any of the genres (Jellyfin reads "|" as "or"), any of their tags for those rebuilt
+        // from tags. (With both kinds, the server wants one of the genres and one of the tags.)
+        let (mut genres, mut tags) = (Vec::new(), Vec::new());
+        for g in &query.genres {
+            match tag_genre(g).filter(|_| library_types(library) == "Series") {
+                Some(t) => tags.extend_from_slice(t),
+                None => genres.push(g.as_str()),
             }
         }
+        let (genres, tags) = (genres.join("|"), tags.join("|"));
+        if !genres.is_empty() {
+            q.push(("genres", &genres));
+        }
+        if !tags.is_empty() {
+            q.push(("tags", &tags));
+        }
         self.get_json("/Items", &q)
+    }
+
+    /// The titles `ids`, as a library lists them.
+    pub fn items(&self, ids: &[String]) -> Result<Vec<Item>> {
+        let ids = ids.join(",");
+        let q = [("userId", self.user()), ("ids", &ids), ("fields", LIST_FIELDS)];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
     }
 
     /// Number of titles in a library (films or series).
@@ -528,6 +553,14 @@ impl Client {
             ("fields", LIST_FIELDS),
         ];
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
+    }
+
+    /// Search for actors, directors… by name.
+    pub fn search_people(&self, term: &str, limit: u32) -> Result<Vec<Person>> {
+        let limit = limit.to_string();
+        let q = [("searchTerm", term), ("limit", &limit), ("userId", self.user())];
+        let items = self.get_json::<ItemsResult>("/Persons", &q)?.items;
+        Ok(items.into_iter().map(Person::from_item).collect())
     }
 
     /// Titles close to `item_id`.
@@ -961,5 +994,89 @@ mod tests {
         let body = transcode_body("user", "source", q, 0., None, None);
         assert!(body.get("AudioStreamIndex").is_none());
         assert!(body.get("SubtitleStreamIndex").is_none());
+    }
+
+    /// Runs `request` against a pretend server that gives `answer`: its result, and the
+    /// path and query (decoded) it asked for.
+    fn asked<R>(answer: &str, request: impl FnOnce(&Client) -> Result<R>) -> (R, String) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let answer = answer.to_string();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map(|l| l.unwrap()).take_while(|l| !l.is_empty()).collect();
+            let size = answer.len();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{answer}").unwrap();
+            head[0].split(' ').nth(1).unwrap().to_string()
+        });
+        let session = Session { server, user_id: "user1".into(), token: "secret".into(), ..Default::default() };
+        let result = request(&Client::new(session)).unwrap();
+        let target = thread.join().unwrap();
+        (result, target.replace("%2C", ",").replace("%7C", "|").replace("%20", " ").replace('+', " "))
+    }
+
+    /// Parameters sent for `query` in a library of films or series (`collection`).
+    fn library_params(collection: &str, query: LibraryQuery) -> Vec<String> {
+        let library = Item { id: "lib".into(), collection_type: Some(collection.into()), ..Default::default() };
+        let (_, target) = asked(r#"{"Items":[]}"#, |c| c.library(&library, &query, 0, 120));
+        target.strip_prefix("/Items?").unwrap().split('&').map(String::from).collect()
+    }
+
+    #[track_caller]
+    fn assert_has(params: &[String], wanted: &[&str]) {
+        for w in wanted {
+            assert!(params.iter().any(|p| p == w), "{w} not in {params:?}");
+        }
+    }
+
+    #[test]
+    fn sorts_have_their_natural_direction() {
+        for (sort, reversed, by, order) in [
+            (Sort::Name, false, "sortBy=SortName", "sortOrder=Ascending"),
+            (Sort::Rating, false, "sortBy=CommunityRating,SortName", "sortOrder=Descending"),
+            (Sort::Rating, true, "sortBy=CommunityRating,SortName", "sortOrder=Ascending"),
+            (Sort::Runtime, false, "sortBy=Runtime,SortName", "sortOrder=Descending"),
+            (Sort::Random, false, "sortBy=Random", "sortOrder=Ascending"),
+        ] {
+            assert_has(&library_params("movies", LibraryQuery { sort, reversed, ..Default::default() }), &[by, order]);
+        }
+    }
+
+    #[test]
+    fn filters_are_only_sent_when_chosen() {
+        let params = library_params("movies", LibraryQuery::default());
+        assert!(!params.iter().any(|p| ["is4K", "genres", "tags", "isPlayed"].iter().any(|k| p.starts_with(k))));
+        let query = LibraryQuery {
+            only_4k: true,
+            genres: vec!["Drame".into(), "Romance".into()], // (not from tags for films)
+            ..Default::default()
+        };
+        assert_has(&library_params("movies", query), &["is4K=true", "genres=Drame|Romance"]);
+    }
+
+    #[test]
+    fn genres_rebuilt_from_tags_are_sent_as_tags() {
+        let genres = ["Drame", "Isekai", "Musique"].map(String::from).to_vec();
+        let params = library_params("tvshows", LibraryQuery { genres, ..Default::default() });
+        assert_has(&params, &["genres=Drame", "tags=isekai|parallel world|another world|reincarnation|music"]);
+    }
+
+    #[test]
+    fn resolution_filter_only_for_films() {
+        let library = |kind: &str| Item { collection_type: Some(kind.into()), ..Default::default() };
+        assert!(has_resolution_filter(&library("movies")));
+        assert!(!has_resolution_filter(&library("tvshows")));
+        assert!(!has_resolution_filter(&library("boxsets")));
+    }
+
+    #[test]
+    fn people_are_searched_by_name() {
+        let answer = r#"{"Items":[{"Id":"p","Name":"Tom Hanks","Type":"Person","ImageTags":{"Primary":"t"}}]}"#;
+        let (people, target) = asked(answer, |c| c.search_people("tom hanks", 20));
+        assert_eq!(target, "/Persons?searchTerm=tom hanks&limit=20&userId=user1");
+        assert_eq!((people[0].id.as_str(), people[0].name.as_str()), ("p", "Tom Hanks"));
+        assert_eq!(people[0].primary_image_tag.as_deref(), Some("t"));
     }
 }

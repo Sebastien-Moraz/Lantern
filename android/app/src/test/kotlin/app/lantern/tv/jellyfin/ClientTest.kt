@@ -182,6 +182,62 @@ class ClientTest {
         assertEquals(3, server.requestCount)
     }
 
+    @Test
+    fun `people are searched by name`() = runBlocking {
+        answer("""{"Items":[{"Id":"p","Name":"Tom Hanks","Type":"Person","ImageTags":{"Primary":"t"}}]}""")
+        assertEquals(listOf(Person("p", "Tom Hanks", kind = "Person", primaryImageTag = "t")), client.searchPeople("tom hanks", 20))
+        val url = server.takeRequest().url
+        assertEquals("/Persons", url.encodedPath)
+        assertEquals(listOf("tom hanks", "20", "user1"), listOf("searchTerm", "limit", "userId").map(url::queryParameter))
+    }
+
+    private fun library(type: String) = Item(id = "lib", collectionType = type)
+
+    /** Address asked for by `query` in a library of films or series (`type`). */
+    private suspend fun asked(type: String, query: LibraryQuery) = run {
+        answer("""{"Items":[]}""")
+        client.library(library(type), 0, 120, query)
+        server.takeRequest().url
+    }
+
+    @Test
+    fun `sorts have their natural direction`() = runBlocking {
+        for ((query, by, order) in listOf(
+            Triple(LibraryQuery(), "SortName", "Ascending"),
+            Triple(LibraryQuery(Sort.Rating), "CommunityRating,SortName", "Descending"),
+            Triple(LibraryQuery(Sort.Rating, reversed = true), "CommunityRating,SortName", "Ascending"),
+            Triple(LibraryQuery(Sort.Runtime), "Runtime,SortName", "Descending"),
+            Triple(LibraryQuery(Sort.Random), "Random", "Ascending"),
+        )) {
+            val url = asked("movies", query)
+            assertEquals(by to order, url.queryParameter("sortBy") to url.queryParameter("sortOrder"))
+        }
+    }
+
+    @Test
+    fun `filters are only sent when chosen`() = runBlocking {
+        val none = asked("movies", LibraryQuery())
+        for (name in listOf("is4K", "genres", "tags", "isPlayed")) assertNull(none.queryParameter(name))
+        // (Romance is rebuilt from tags for series only)
+        val url = asked("movies", LibraryQuery(only4k = true, genres = setOf("Drame", "Romance")))
+        assertEquals("true", url.queryParameter("is4K"))
+        assertEquals("Drame|Romance", url.queryParameter("genres"))
+        assertNull(url.queryParameter("tags"))
+    }
+
+    @Test
+    fun `genres rebuilt from tags are sent as tags`() = runBlocking {
+        val url = asked("tvshows", LibraryQuery(genres = setOf("Drame", "Isekai", "Musique")))
+        assertEquals("Drame", url.queryParameter("genres"))
+        assertEquals("isekai|parallel world|another world|reincarnation|music", url.queryParameter("tags"))
+    }
+
+    @Test
+    fun `resolution filter only for films`() {
+        assertTrue(client.hasResolutionFilter(library("movies")))
+        for (type in listOf("tvshows", "boxsets")) assertFalse(client.hasResolutionFilter(library(type)))
+    }
+
     private val mib = 1L shl 20
 
     @Test

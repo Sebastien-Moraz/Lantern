@@ -377,7 +377,7 @@ impl Render for Browser {
             Some(Page::Series { .. }) => self.series_page(window, cx),
             Some(Page::Detail { .. }) => self.detail_page(window, cx),
             Some(Page::Person { .. }) => self.person_page(window, cx),
-            Some(Page::Search { .. }) => self.search_page(window, cx),
+            Some(Page::Search(_)) => self.search_page(window, cx),
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),
         };

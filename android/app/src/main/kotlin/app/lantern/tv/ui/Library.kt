@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lantern.tv.App
 import app.lantern.tv.LibraryScreen
+import app.lantern.tv.PersonScreen
 import app.lantern.tv.Screen
 import app.lantern.tv.SearchScreen
 import app.lantern.tv.attempt
@@ -58,6 +59,7 @@ import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.LibraryQuery
 import app.lantern.tv.jellyfin.Sort
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
 /** Posters are loaded page by page, as the grid is scrolled. */
@@ -79,6 +81,12 @@ internal fun replaceBlock(items: MutableList<Item>, start: Int, fresh: List<Item
     if (count < 0 || fresh.size < count || (0 until count).any { items[start + it].id != fresh[it].id }) return false
     for (i in 0 until count) if (items[start + i] != fresh[i]) items[start + i] = fresh[i]
     return true
+}
+
+/** Puts the `fresh` titles in place of the same ones in `items`, wherever they are. */
+internal fun replaceTitles(items: MutableList<Item>, fresh: List<Item>) {
+    val byId = fresh.associateBy { it.id }
+    for (i in items.indices) byId[items[i].id]?.let { if (it != items[i]) items[i] = it }
 }
 
 /** Posters per row: they fill the width left by the navigation. */
@@ -197,7 +205,7 @@ fun Library(screen: LibraryScreen) {
         screen.loading = true
         try {
             attempt({ screen.error = it }) {
-                val page = App.client.library(screen.library, screen.items.size, PAGE, query)
+                val page = App.client.library(screen.library, screen.items.size, query.pageSize(PAGE), query)
                 // (the sort or a filter changed meanwhile: this page is no longer wanted)
                 if (screen.query != query) return@attempt
                 screen.total = page.totalRecordCount
@@ -240,6 +248,13 @@ fun Library(screen: LibraryScreen) {
                 var done = false
                 attempt {
                     val query = screen.query
+                    if (query.sort == Sort.Random) {
+                        // (the same request would shuffle the titles again)
+                        val ids = screen.items.drop(block * PAGE).take(PAGE).map { it.id }
+                        if (ids.isNotEmpty()) replaceTitles(screen.items, App.client.items(ids))
+                        done = true
+                        return@attempt
+                    }
                     val page = App.client.library(screen.library, block * PAGE, PAGE, query)
                     if (screen.query == query) {
                         if (page.totalRecordCount != screen.total || !replaceBlock(screen.items, block * PAGE, page.items)) reloadAll(query)
@@ -317,7 +332,7 @@ fun Library(screen: LibraryScreen) {
     }
 }
 
-/** Sort (name, date added, year, direction), unwatched only, favorites only, then the genres. */
+/** Sort and its direction, then the filters: unwatched only, favorites, 4K only, genres. */
 @Composable
 private fun Toolbar(screen: LibraryScreen) {
     // a playlist keeps its own order: nothing to sort nor to filter (the line stays, the
@@ -333,37 +348,70 @@ private fun Toolbar(screen: LibraryScreen) {
     Column(Modifier.padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Txt("Trier par", Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
-            for ((sort, label) in listOf(Sort.Name to "Nom", Sort.DateAdded to "Date d'ajout", Sort.Year to "Année")) {
+            for ((sort, label) in SORTS) {
                 Chip(
                     label,
                     q.sort == sort,
-                    { screen.query = q.copy(sort = sort, reversed = false) },
+                    // (random order: another click shuffles again)
+                    { screen.query = q.copy(sort = sort, reversed = false, shuffle = if (sort == Sort.Random) q.shuffle + 1 else 0) },
                     if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort"),
                 )
             }
-            val direction = when {
-                q.sort == Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
-                else -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
+            val direction = when (q.sort) {
+                Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
+                Sort.DateAdded, Sort.Year -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
+                Sort.Rating -> if (q.reversed) "Moins bons d'abord" else "Meilleurs d'abord"
+                Sort.Runtime -> if (q.reversed) "Courts d'abord" else "Longs d'abord"
+                Sort.Random -> null
             }
-            Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
-            Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(22.dp).background(LINE))
-            Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
-            Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, Modifier.screenFocus(screen, "favorites"), icon = Icon.Heart)
+            if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
         }
-        if (screen.genres.isNotEmpty()) {
-            MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item(key = "all") {
-                    Chip("Tous les genres", q.genre == null, { screen.query = q.copy(genre = null) }, Modifier.screenFocus(screen, "genre|"))
+        MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            item(key = "|unplayed") {
+                Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
+            }
+            item(key = "|favorites") {
+                Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, Modifier.screenFocus(screen, "favorites"), icon = Icon.Heart)
+            }
+            if (App.client.hasResolutionFilter(screen.library)) item(key = "|4k") {
+                Chip("4K", q.only4k, { screen.query = q.copy(only4k = !q.only4k) }, Modifier.screenFocus(screen, "4k"))
+            }
+            if (screen.genres.isNotEmpty()) {
+                item(key = "|line") { Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(22.dp).background(LINE)) }
+                item(key = "|all") {
+                    Chip("Tous les genres", q.genres.isEmpty(), { screen.query = q.copy(genres = emptySet()) }, Modifier.screenFocus(screen, "genre|"))
                 }
                 items(screen.genres, key = { it }) { genre ->
-                    val on = q.genre == genre
-                    Chip(genre, on, { screen.query = q.copy(genre = if (on) null else genre) }, Modifier.screenFocus(screen, "genre|$genre"))
+                    Chip(genre, genre in q.genres, { screen.query = q.toggleGenre(genre) }, Modifier.screenFocus(screen, "genre|$genre"))
                 }
-            } }
-        }
+            }
+        } }
+    }
+}
+
+private val SORTS = listOf(
+    Sort.Name to "Nom",
+    Sort.DateAdded to "Date d'ajout",
+    Sort.Year to "Année",
+    Sort.Rating to "Note",
+    Sort.Runtime to "Durée",
+    Sort.Random to "Aléatoire",
+)
+
+/** Row of the people found by a search, above the titles. */
+@Composable
+private fun PeopleRow(screen: SearchScreen) {
+    Column(Modifier.padding(bottom = 6.dp)) {
+        SectionTitle("Personnes", Modifier.padding(bottom = 12.dp))
+        MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            items(screen.people, key = { it.id }) { person ->
+                PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
+            }
+        } }
     }
 }
 
@@ -374,11 +422,32 @@ fun Search(screen: SearchScreen) {
         val term = screen.term.trim()
         if (term.length < 2) {
             screen.results = emptyList()
+            screen.people = emptyList()
+            screen.searched = ""
+            screen.searching = false
             return@LaunchedEffect
         }
         delay(350)
         screen.searching = true
-        attempt { screen.results = App.client.search(term, 60) }
+        // (page shown again: same text, it keeps its scroll position)
+        val again = screen.searched == term
+        screen.searched = term
+        // titles and people, each shown as soon as it arrives
+        coroutineScope {
+            launch {
+                attempt {
+                    screen.people = App.client.searchPeople(term, 20)
+                    // (the grid holds on to its first poster: the row above it would stay hidden)
+                    if (!again && screen.grid.firstVisibleItemIndex <= 1) screen.grid.requestScrollToItem(0)
+                }
+            }
+            launch {
+                attempt {
+                    screen.results = App.client.search(term, 60)
+                    if (!again) screen.grid.requestScrollToItem(0)
+                }
+            }
+        }
         screen.searching = false
     }
 
@@ -389,14 +458,17 @@ fun Search(screen: SearchScreen) {
                 Field(
                     screen.term,
                     { screen.term = it },
-                    "Titre d'un film, d'une série ou d'un épisode",
+                    "Film, série, épisode, acteur ou réalisateur",
                     Modifier.width(460.dp).screenFocus(screen, "field", default = true),
                     icon = Icon.Search,
                 )
             }
             when {
                 // (the results appear while typing: the focus stays in the field)
-                screen.results.isNotEmpty() -> PosterGrid(screen, screen.grid, screen.results, takesFocus = false, withKind = true)
+                screen.results.isNotEmpty() || screen.people.isNotEmpty() ->
+                    PosterGrid(screen, screen.grid, screen.results, takesFocus = false, withKind = true) {
+                        if (screen.people.isNotEmpty()) fullLine("people") { PeopleRow(screen) }
+                    }
                 screen.searching -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
                 screen.term.trim().length >= 2 -> Notice("Aucun résultat pour « ${screen.term.trim()} ».")
                 else -> Notice("Saisis au moins deux lettres.")

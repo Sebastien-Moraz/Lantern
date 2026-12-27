@@ -14,6 +14,8 @@ use crate::ui::widgets::icon_button;
 /// Side of a portrait, and width of its card (the names are wider than the disc).
 const PORTRAIT: f32 = 96.;
 const CARD_W: f32 = 116.;
+/// Scroll of a row of people at each click on its arrows.
+const CARDS_STEP: f32 = (CARD_W + GAP) * 4.;
 
 /// "John Krasinski" → "JK".
 fn initials(name: &str) -> String {
@@ -27,8 +29,13 @@ impl Browser {
     pub(super) fn cast_row(&self, item: &Item, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cards: Vec<AnyElement> =
             item.cast().into_iter().map(|p| self.person_card(p, cx).into_any_element()).collect();
-        let step = (CARD_W + GAP) * 4.;
-        self.scroll_row(&format!("cast-{}", item.id), "Distribution".into(), None, step, cards, cx)
+        self.scroll_row(&format!("cast-{}", item.id), "Distribution".into(), None, CARDS_STEP, cards, cx)
+    }
+
+    /// Row of the people found by a search.
+    pub(super) fn people_row(&self, people: &[Person], cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cards = people.iter().map(|p| self.person_card(p, cx).into_any_element()).collect();
+        self.scroll_row("people", "Personnes".into(), None, CARDS_STEP, cards, cx)
     }
 
     /// Round portrait (the initials without one), name, role: a click opens the page.

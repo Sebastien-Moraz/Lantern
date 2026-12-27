@@ -10,7 +10,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Window};
 
-use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Session, normalize_server};
+use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, Session, Sort, normalize_server};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 /// Size of a library page loaded in one go.
@@ -28,6 +28,15 @@ fn replace_block(items: &mut [Item], start: usize, fresh: Vec<Item>) -> bool {
         *a = b;
     }
     true
+}
+
+/// Puts the `fresh` titles in place of the same ones in `items`, wherever they are.
+fn replace_titles(items: &mut [Item], fresh: Vec<Item>) {
+    for item in fresh {
+        if let Some(old) = items.iter_mut().find(|i| i.id == item.id) {
+            *old = item;
+        }
+    }
 }
 
 pub enum BrowseEvent {
@@ -102,6 +111,15 @@ struct Home {
     error: Option<String>,
 }
 
+/// What the search found: films, series and episodes, then people.
+#[derive(Default)]
+struct SearchPage {
+    results: Vec<Item>,
+    loading: bool,
+    people: Vec<Person>,
+    loading_people: bool,
+}
+
 #[allow(clippy::large_enum_variant)] // a few pages in the navigation stack
 enum Page {
     Library {
@@ -136,10 +154,7 @@ enum Page {
         person: Item,
         items: Option<Vec<Item>>,
     },
-    Search {
-        results: Vec<Item>,
-        loading: bool,
-    },
+    Search(SearchPage),
     Local,
     Prefs,
 }
@@ -751,7 +766,7 @@ impl Browser {
                 );
             }
             // (search results: left as they are, rerunning would scroll back to the top)
-            Some(Page::Search { .. } | Page::Person { .. } | Page::Local | Page::Prefs) | None => {}
+            Some(Page::Search(_) | Page::Person { .. } | Page::Local | Page::Prefs) | None => {}
         }
     }
 
@@ -904,7 +919,7 @@ impl Browser {
         self.fetch(
             true,
             cx,
-            move |c| c.library(&lib, &query, start, PAGE),
+            move |c| c.library(&lib, &query, start, query.page_size(PAGE)),
             |this, r, _| {
                 if let Some(Page::Library { items, total, loading, .. }) = this.stack.last_mut() {
                     *loading = false;
@@ -919,14 +934,35 @@ impl Browser {
 
     /// The titles `shown` are on screen: those loaded before the last change of the
     /// catalogue are loaded again, in place. If titles were added, removed or moved, the
-    /// whole grid is (`reload_library`).
+    /// whole grid is (`reload_library`). In random order, the titles are asked for one by
+    /// one instead: the same request would shuffle them again.
     fn refresh_shown(&mut self, shown: std::ops::Range<usize>, cx: &mut Context<Self>) {
-        let Some(Page::Library { lib, query, stale, .. }) = self.stack.last_mut() else { return };
+        let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
         if shown.is_empty() || stale.is_empty() {
             return;
         }
         let page = PAGE as usize;
         let blocks: Vec<usize> = (shown.start / page..=(shown.end - 1) / page).filter(|b| stale.remove(b)).collect();
+        if query.sort == Sort::Random {
+            let ids: Vec<Vec<String>> = blocks
+                .iter()
+                .filter_map(|b| items.chunks(page).nth(*b))
+                .map(|block| block.iter().map(|i| i.id.clone()).collect())
+                .collect();
+            for ids in ids {
+                self.fetch(
+                    true,
+                    cx,
+                    move |c| c.items(&ids),
+                    |this, r, _| {
+                        if let (Ok(fresh), Some(Page::Library { items, .. })) = (r, this.stack.last_mut()) {
+                            replace_titles(items, fresh);
+                        }
+                    },
+                );
+            }
+            return;
+        }
         let (lib, query) = (lib.clone(), query.clone());
         for block in blocks {
             let (lib, query) = (lib.clone(), query.clone());
@@ -949,7 +985,7 @@ impl Browser {
     fn reload_library(&mut self, cx: &mut Context<Self>) {
         let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
         stale.clear();
-        let n = (items.len() as u32).max(PAGE);
+        let n = (items.len() as u32).max(query.page_size(PAGE));
         let (lib, query, genres_lib) = (lib.clone(), query.clone(), lib.clone());
         self.fetch(
             true,
@@ -1230,37 +1266,59 @@ impl Browser {
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |f, cx| f.set_text("", cx));
-        if let Some(Page::Search { results, loading }) = self.stack.last_mut() {
-            results.clear();
-            *loading = false;
+        if let Some(page) = self.search_results() {
+            *page = SearchPage::default();
         }
         self.search.read(cx).focus(window);
         cx.notify();
     }
 
+    /// The search page, even under the page of one of its results.
+    fn search_results(&mut self) -> Option<&mut SearchPage> {
+        self.stack.iter_mut().find_map(|p| if let Page::Search(s) = p { Some(s) } else { None })
+    }
+
+    /// The search page, if `term` is still what is searched for (late answers are dropped).
+    fn search_results_for(&mut self, term: &str, cx: &Context<Self>) -> Option<&mut SearchPage> {
+        if self.search.read(cx).text.trim() != term {
+            return None;
+        }
+        self.search_results()
+    }
+
+    /// Searches for the titles and for the people, each shown as soon as it arrives.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let term = self.search.read(cx).text.trim().to_string();
+        let Some(page) = self.search_results() else { return };
         if term.is_empty() {
-            if let Some(Page::Search { results, loading }) = self.stack.last_mut() {
-                results.clear();
-                *loading = false;
-            }
+            *page = SearchPage::default();
             cx.notify();
             return;
         }
-        if let Some(Page::Search { loading, .. }) = self.stack.last_mut() {
-            *loading = true;
-        }
-        self.fetch(
-            true,
-            cx,
-            move |c| c.search(&term, 60),
-            |this, r, _| {
-                if let Some(Page::Search { results, loading }) = this.stack.last_mut() {
-                    *loading = false;
-                    *results = r.unwrap_or_default();
+        page.loading = true;
+        page.loading_people = true;
+        let asked = term.clone();
+        self.fetch(false, cx, move |c| c.search(&asked, 60), {
+            let term = term.clone();
+            move |this, r, cx| {
+                let Some(page) = this.search_results_for(&term, cx) else { return };
+                page.loading = false;
+                page.results = r.unwrap_or_default();
+                if matches!(this.stack.last(), Some(Page::Search(_))) {
                     this.reset_page_scroll(); // new results: back to the top
                 }
+            }
+        });
+        let asked = term.clone();
+        self.fetch(
+            false,
+            cx,
+            move |c| c.search_people(&asked, 20),
+            move |this, r, cx| {
+                let Some(page) = this.search_results_for(&term, cx) else { return };
+                page.loading_people = false;
+                page.people = r.unwrap_or_default();
+                this.scroll_handle("people").set_offset(gpui::Point::default());
             },
         );
     }
@@ -1346,7 +1404,7 @@ impl Browser {
         match self.stack.first() {
             None if self.local_only => Nav::Local,
             None => Nav::Home,
-            Some(Page::Search { .. }) => Nav::Search,
+            Some(Page::Search(_)) => Nav::Search,
             Some(Page::Library { lib, .. }) => Nav::Library(lib.id.clone()),
             Some(Page::Local) => Nav::Local,
             Some(Page::Prefs) => Nav::Prefs,
@@ -1363,7 +1421,7 @@ impl Browser {
         match nav {
             Nav::Home => self.load_home(cx),
             Nav::Search => {
-                self.stack.push(Page::Search { results: Vec::new(), loading: false });
+                self.stack.push(Page::Search(SearchPage::default()));
                 self.run_search(cx);
                 self.search.read(cx).focus(window);
             }
@@ -1461,7 +1519,7 @@ impl Browser {
             "detail" => self.open_detail(Item { id: arg.into(), ..Default::default() }, cx),
             "series" => self.open_series(Item { id: arg.into(), ..Default::default() }, cx),
             "search" => {
-                self.stack.push(Page::Search { results: Vec::new(), loading: false });
+                self.stack.push(Page::Search(SearchPage::default()));
                 self.search.update(cx, |f, cx| f.set_text(arg, cx));
                 self.run_search(cx);
             }
@@ -1605,7 +1663,7 @@ impl Browser {
             Some(Page::Series { series, .. }) => series.name.clone(),
             Some(Page::Detail { item, .. }) => item.name.clone(),
             Some(Page::Person { person, .. }) => person.name.clone(),
-            Some(Page::Search { .. }) => "Rechercher".into(),
+            Some(Page::Search(_)) => "Rechercher".into(),
             Some(Page::Local) => "Fichiers locaux".into(),
             Some(Page::Prefs) => "Préférences".into(),
         }
@@ -1637,5 +1695,14 @@ mod tests {
         assert!(!replace_block(&mut items, 0, titles(0..page - 1, "new")));
         assert!(!replace_block(&mut items, page * 3, Vec::new()));
         assert_eq!(items[0].name, "old");
+    }
+
+    #[test]
+    fn titles_in_random_order_are_replaced_where_they_are() {
+        let mut items = titles(0..4, "old");
+        items.swap(0, 3);
+        replace_titles(&mut items, titles(2..6, "new"));
+        let shown: Vec<_> = items.iter().map(|i| (i.id.as_str(), i.name.as_str())).collect();
+        assert_eq!(shown, [("3", "new"), ("1", "old"), ("2", "new"), ("0", "old")]);
     }
 }

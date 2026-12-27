@@ -8,7 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LibraryTest {
-    private fun titles(ids: IntRange, name: String) = ids.map { Item(id = "$it", name = name) }
+    private fun titles(ids: Iterable<Int>, name: String) = ids.map { Item(id = "$it", name = name) }
 
     @Test
     fun `a collection or a folder has the folder icon`() {
@@ -41,5 +41,12 @@ class LibraryTest {
         assertFalse(replaceBlock(items, 0, titles(0 until PAGE - 1, "new")))
         assertFalse(replaceBlock(items, PAGE * 3, emptyList()))
         assertEquals("old", items[0].name)
+    }
+
+    @Test
+    fun `titles in random order are replaced where they are`() {
+        val items = titles(listOf(3, 1, 2, 0), "old").toMutableList()
+        replaceTitles(items, titles(2..5, "new"))
+        assertEquals(listOf("3" to "new", "1" to "old", "2" to "new", "0" to "old"), items.map { it.id to it.name })
     }
 }

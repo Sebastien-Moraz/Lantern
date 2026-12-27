@@ -106,6 +106,10 @@ class DetailScreen(val itemId: String) : Screen() {
 class SearchScreen : Screen() {
     var term by mutableStateOf("")
     var results by mutableStateOf<List<Item>>(emptyList())
+    var people by mutableStateOf<List<app.lantern.tv.jellyfin.Person>>(emptyList())
+
+    /** Text the results are for: another one brings the page back to its top. */
+    var searched = ""
     var searching by mutableStateOf(false)
     val grid = LazyGridState()
 }

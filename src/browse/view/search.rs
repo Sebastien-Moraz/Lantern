@@ -1,17 +1,19 @@
-//! Search: field (icon, clear), result count, poster grid.
+//! Search: field (icon, clear), result count, people found, poster grid.
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px, svg};
 
 use super::library::grid_columns;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, secondary};
-use crate::browse::{Browser, Page};
+use crate::browse::{Browser, Page, SearchPage};
 use crate::icons::Icon;
 use crate::ui::theme::{LINE, S2, T3, accent, c};
 use crate::ui::widgets::icon_button;
 
 impl Browser {
     pub(super) fn search_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Search { results, loading }) = self.stack.last() else { return div().into_any_element() };
+        let Some(Page::Search(SearchPage { results, loading, people, loading_people })) = self.stack.last() else {
+            return div().into_any_element();
+        };
         let (cols, card) = grid_columns(self.content_width(window));
         let term = self.search.read(cx).text.trim().to_string();
         let focused = self.search.read(cx).is_focused(window);
@@ -36,14 +38,15 @@ impl Browser {
                 )
             });
 
-        let status = if *loading {
+        let n = results.len() + people.len();
+        // (nothing found among the titles: the people may still come)
+        let status = if *loading || (n == 0 && *loading_people) {
             Some("Recherche…".to_string())
         } else if term.is_empty() {
             None
-        } else if results.is_empty() {
+        } else if n == 0 {
             Some(format!("Aucun résultat pour « {term} »."))
         } else {
-            let n = results.len();
             Some(format!("{n} résultat{}", if n > 1 { "s" } else { "" }))
         };
         let rows: Vec<AnyElement> = results
@@ -75,6 +78,7 @@ impl Browser {
                     .text_color(secondary())
                     .child(s)
             }))
+            .children(self.people_row(people, cx).map(|row| div().flex_none().mb(px(ROW_GAP)).child(row)))
             .child(div().flex().flex_col().gap(px(ROW_GAP)).children(rows));
         self.scrolling(page, cx)
     }

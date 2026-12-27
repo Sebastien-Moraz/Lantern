@@ -1,5 +1,6 @@
-//! Library: title and number of titles, sort (name, date added, year, direction),
-//! filters (unwatched, favorites, genres), poster grid loaded as you scroll.
+//! Library: title and number of titles, sort (name, date added, year, rating, duration,
+//! random; direction),
+//! filters (unwatched, favorites, 4K, genres), poster grid loaded as you scroll.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
 
@@ -7,7 +8,7 @@ use super::shell::thousands;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
 use crate::browse::{Browser, Page};
 use crate::icons::Icon;
-use crate::jellyfin::{Item, Sort};
+use crate::jellyfin::{Item, Sort, has_resolution_filter};
 use crate::ui::theme::{LINE, S2, T2, c};
 use crate::ui::widgets::{chip, icon_button, segment, segmented};
 
@@ -37,7 +38,14 @@ impl Browser {
         let rows = items.len().div_ceil(cols);
         let count = if *total > 0 || !*loading { format!("{} titres", thousands(*total)) } else { String::new() };
 
-        let sorts = [(Sort::Name, "Nom"), (Sort::DateAdded, "Date d'ajout"), (Sort::Year, "Année")];
+        let sorts = [
+            (Sort::Name, "Nom"),
+            (Sort::DateAdded, "Date d'ajout"),
+            (Sort::Year, "Année"),
+            (Sort::Rating, "Note"),
+            (Sort::Runtime, "Durée"),
+            (Sort::Random, "Aléatoire"),
+        ];
         let toolbar = div()
             .flex()
             .flex_wrap()
@@ -59,16 +67,18 @@ impl Browser {
                     },
                 ))
             })))
-            // sort direction
-            .child(
-                div().bg(c(S2)).rounded(px(8.)).child(
-                    icon_button("sort-dir", Icon::Sort, false)
-                        .when(query.reversed, |d| d.text_color(crate::ui::theme::accent()))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.set_library_query(|q| q.reversed = !q.reversed, cx)),
-                        ),
-                ),
-            )
+            // sort direction (none in random order: another click on it shuffles again)
+            .when(query.sort != Sort::Random, |d| {
+                d.child(
+                    div().bg(c(S2)).rounded(px(8.)).child(
+                        icon_button("sort-dir", Icon::Sort, false)
+                            .when(query.reversed, |d| d.text_color(crate::ui::theme::accent()))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_library_query(|q| q.reversed = !q.reversed, cx)),
+                            ),
+                    ),
+                )
+            })
             .child(div().w(px(1.)).h(px(24.)).mx_2().bg(c(LINE)))
             .child(chip("f-unplayed", Some(Icon::Eye), "Non vus", query.unplayed_only).on_click(
                 cx.listener(|this, _, _, cx| this.set_library_query(|q| q.unplayed_only = !q.unplayed_only, cx)),
@@ -76,15 +86,17 @@ impl Browser {
             .child(chip("f-favorites", Some(Icon::Heart), "Favoris", query.favorites_only).on_click(
                 cx.listener(|this, _, _, cx| this.set_library_query(|q| q.favorites_only = !q.favorites_only, cx)),
             ))
+            .when(has_resolution_filter(lib), |d| {
+                d.child(
+                    chip("f-4k", None, "4K", query.only_4k)
+                        .on_click(cx.listener(|this, _, _, cx| this.set_library_query(|q| q.only_4k = !q.only_4k, cx))),
+                )
+            })
             .children(genres.iter().map(|g| {
-                let on = query.genre.as_deref() == Some(g.as_str());
+                let on = query.genres.contains(g);
                 let genre = g.clone();
-                chip(SharedString::from(format!("g-{g}")), None, g.clone(), on).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let genre = genre.clone();
-                        this.set_library_query(move |q| q.genre = if on { None } else { Some(genre) }, cx)
-                    },
-                ))
+                chip(SharedString::from(format!("g-{g}")), None, g.clone(), on)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_library_query(|q| q.toggle_genre(&genre), cx)))
             }));
 
         // a playlist keeps its own order: nothing to sort nor to filter

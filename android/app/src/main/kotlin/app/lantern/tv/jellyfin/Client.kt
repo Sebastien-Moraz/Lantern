@@ -276,6 +276,12 @@ class Client(val session: Session) {
     }
 
     /**
+     * Can the titles of a library be filtered by resolution? The server only looks at the files
+     * of the titles themselves: a series or a collection has none, nothing would be left.
+     */
+    fun hasResolutionFilter(library: Item): Boolean = "Movie" in libraryTypes(library)
+
+    /**
      * Contents of a library, with the sort and the filters of `query`. A playlist keeps its
      * own order, without sort nor filters.
      */
@@ -288,6 +294,9 @@ class Client(val session: Session) {
             Sort.Name -> "SortName" to true
             Sort.DateAdded -> "DateCreated,SortName" to false
             Sort.Year -> "ProductionYear,PremiereDate,SortName" to false
+            Sort.Rating -> "CommunityRating,SortName" to false
+            Sort.Runtime -> "Runtime,SortName" to false
+            Sort.Random -> "Random" to true
         }
         val ascending = naturalAscending != query.reversed
         val types = libraryTypes(library)
@@ -299,13 +308,20 @@ class Client(val session: Session) {
         )
         if (query.unplayed) params += "isPlayed" to "false"
         if (query.favorites) params += "isFavorite" to "true"
-        query.genre?.let { genre ->
-            // genre rebuilt from tags: any of its tags (Jellyfin reads "|" as "or")
-            val tags = TAG_GENRES[genre]?.takeIf { types == "Series" }
-            params += if (tags != null) "tags" to tags.joinToString("|") else "genres" to genre
-        }
+        if (query.only4k) params += "is4K" to "true"
+        // Any of the genres (Jellyfin reads "|" as "or"), any of their tags for those rebuilt from
+        // tags. (With both kinds, the server wants one of the genres and one of the tags.)
+        val (fromTags, genres) = query.genres.partition { types == "Series" && it in TAG_GENRES }
+        if (genres.isNotEmpty()) params += "genres" to genres.joinToString("|")
+        if (fromTags.isNotEmpty()) params += "tags" to fromTags.flatMap { TAG_GENRES.getValue(it) }.joinToString("|")
         return get("/Items", *params.toTypedArray())
     }
+
+    /** The titles `ids`, as a library lists them. */
+    suspend fun items(ids: List<String>): List<Item> = get<ItemsResult>(
+        "/Items",
+        "userId" to user, "ids" to ids.joinToString(","), "fields" to LIST_FIELDS,
+    ).items
 
     /** Genres of a library, with those the series only have as tags (Romance, Isekai…). */
     suspend fun libraryGenres(library: Item): List<String> {
@@ -389,6 +405,12 @@ class Client(val session: Session) {
         "userId" to user, "searchTerm" to term, "includeItemTypes" to "Movie,Series,Episode",
         "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS,
     ).items
+
+    /** Search for actors, directors… by name. */
+    suspend fun searchPeople(term: String, limit: Int): List<Person> = get<ItemsResult>(
+        "/Persons",
+        "searchTerm" to term, "limit" to "$limit", "userId" to user,
+    ).items.distinctBy { it.id }.map { Person(id = it.id, name = it.name, kind = it.kind, primaryImageTag = it.imageTags["Primary"]) }
 
     /** Titles close to `itemId`, films and series alike. */
     suspend fun similar(itemId: String, limit: Int): List<Item> = get<ItemsResult>(

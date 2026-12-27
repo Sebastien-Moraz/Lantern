@@ -339,16 +339,36 @@ val TAG_GENRES: Map<String, List<String>> = linkedMapOf(
     "Musique" to listOf("music"),
 )
 
-enum class Sort { Name, DateAdded, Year }
+/** `Random`: a new order at each request, see `LibraryQuery.pageSize`. */
+enum class Sort { Name, DateAdded, Year, Rating, Runtime, Random }
 
-/** Sort and filters of a library. `reversed`: opposite of the natural direction (name A→Z, dates newest first). */
+/** Titles asked for at once in random order: in practice, the whole library. */
+private const val RANDOM_LIMIT = 10_000
+
+/**
+ * Sort and filters of a library. `reversed`: opposite of the natural direction (name A→Z, the
+ * others: newest, best rated or longest first). `genres`: titles of any of them (empty: all).
+ * `shuffle`: changes each time a new random order is wanted.
+ */
 data class LibraryQuery(
     val sort: Sort = Sort.Name,
     val reversed: Boolean = false,
     val unplayed: Boolean = false,
     val favorites: Boolean = false,
-    val genre: String? = null,
-)
+    val only4k: Boolean = false,
+    val genres: Set<String> = emptySet(),
+    val shuffle: Int = 0,
+) {
+    /**
+     * Number of titles to ask for at once, `page` in general. The server shuffles again at each
+     * request: pages in random order would repeat some titles and miss others, so everything
+     * comes in one go.
+     */
+    fun pageSize(page: Int): Int = if (sort == Sort.Random) RANDOM_LIMIT else page
+
+    /** With `genre` added to the filter, or removed from it. */
+    fun toggleGenre(genre: String) = copy(genres = if (genre in genres) genres - genre else genres + genre)
+}
 
 @Serializable
 data class PlaybackInfo(val mediaSources: List<MediaSource> = emptyList(), val playSessionId: String? = null)

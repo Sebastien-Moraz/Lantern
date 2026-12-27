@@ -228,6 +228,18 @@ impl Person {
             ..Default::default()
         }
     }
+
+    /// The person behind a catalogue item of type "Person" (search results).
+    pub fn from_item(item: Item) -> Self {
+        Self {
+            primary_image_tag: item.image_tags.get("Primary").cloned(),
+            image_blur_hashes: Some(item.image_blur_hashes),
+            id: item.id,
+            name: item.name,
+            kind: item.kind,
+            role: None,
+        }
+    }
 }
 
 /// A trailer on the web (YouTube, nearly always).
@@ -473,17 +485,44 @@ pub enum Sort {
     Name,
     DateAdded,
     Year,
+    Rating,
+    Runtime,
+    /// A new order at each request: see [`LibraryQuery::page_size`].
+    Random,
 }
+
+/// Titles asked for at once in random order: in practice, the whole library.
+const RANDOM_LIMIT: u32 = 10_000;
 
 /// Library query: sort, direction, filters.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LibraryQuery {
     pub sort: Sort,
-    /// Opposite of the natural direction (name: A→Z; date and year: most recent first).
+    /// Opposite of the natural direction (name: A→Z; the others: most recent, best rated
+    /// or longest first).
     pub reversed: bool,
     pub unplayed_only: bool,
     pub favorites_only: bool,
-    pub genre: Option<String>,
+    pub only_4k: bool,
+    /// Titles of any of these genres (empty: all).
+    pub genres: Vec<String>,
+}
+
+impl LibraryQuery {
+    /// Number of titles to ask for at once, `page` in general. The server shuffles again at
+    /// each request: pages in random order would repeat some titles and miss others, so
+    /// everything comes in one go.
+    pub fn page_size(&self, page: u32) -> u32 {
+        if self.sort == Sort::Random { RANDOM_LIMIT } else { page }
+    }
+
+    /// Adds `genre` to the filter, or removes it.
+    pub fn toggle_genre(&mut self, genre: &str) {
+        match self.genres.iter().position(|g| g == genre) {
+            Some(i) => drop(self.genres.remove(i)),
+            None => self.genres.push(genre.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -581,6 +620,23 @@ mod tests {
         assert_eq!(id(None), Some("a"));
         assert_eq!(id(Some("gone")), Some("a"));
         assert!(Item::default().source(Some("a")).is_none());
+    }
+
+    #[test]
+    fn genres_are_added_then_removed() {
+        let mut query = LibraryQuery::default();
+        query.toggle_genre("Drame");
+        query.toggle_genre("Action");
+        assert_eq!(query.genres, ["Drame", "Action"]);
+        query.toggle_genre("Drame");
+        assert_eq!(query.genres, ["Action"]);
+    }
+
+    #[test]
+    fn random_order_is_asked_for_in_one_go() {
+        let query = |sort| LibraryQuery { sort, ..Default::default() };
+        assert_eq!(query(Sort::Rating).page_size(120), 120);
+        assert_eq!(query(Sort::Random).page_size(120), RANDOM_LIMIT);
     }
 
     #[test]

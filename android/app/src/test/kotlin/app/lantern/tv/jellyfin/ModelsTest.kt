@@ -201,4 +201,17 @@ class ModelsTest {
         assertEquals("http://192.168.1.10:8096", normalizeServer(" 192.168.1.10:8096/ "))
         assertEquals("https://jelly.example", normalizeServer("https://jelly.example"))
     }
+
+    @Test
+    fun `genres are added then removed`() {
+        val both = LibraryQuery().toggleGenre("Drame").toggleGenre("Action")
+        assertEquals(setOf("Drame", "Action"), both.genres)
+        assertEquals(setOf("Action"), both.toggleGenre("Drame").genres)
+    }
+
+    @Test
+    fun `random order is asked for in one go`() {
+        assertEquals(120, LibraryQuery(Sort.Rating).pageSize(120))
+        assertEquals(10_000, LibraryQuery(Sort.Random).pageSize(120))
+    }
 }
