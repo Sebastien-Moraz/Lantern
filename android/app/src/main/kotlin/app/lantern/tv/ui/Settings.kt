@@ -268,6 +268,16 @@ fun Settings(screen: SettingsScreen) {
                         App.choosePrefs(prefs.copy(statsAtLaunch = it))
                     }
                 }
+                item("chapters") {
+                    SwitchRow(
+                        screen, "chapters",
+                        tr("Afficher les chapitres", "Show chapters"),
+                        tr("Repères sur la barre de progression et menu des chapitres pendant la lecture.", "Markers on the progress bar and chapters menu during playback."),
+                        prefs.showChapters,
+                    ) {
+                        App.choosePrefs(prefs.copy(showChapters = it))
+                    }
+                }
 
                 item("account") { Section(tr("Compte", "Account")) }
                 item("server") {

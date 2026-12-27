@@ -520,6 +520,15 @@ impl Browser {
                 )),
                 self.pref_toggle("t-stats", p.stats_at_launch, cx, |p, v| p.stats_at_launch = v),
                 false,
+            ))
+            .child(row(
+                tr("Afficher les chapitres", "Show chapters"),
+                Some(tr(
+                    "Repères sur la barre de progression et menu des chapitres pendant la lecture.",
+                    "Markers on the progress bar and chapters menu during playback.",
+                )),
+                self.pref_toggle("t-chapters", p.show_chapters, cx, |p, v| p.show_chapters = v),
+                false,
             ));
 
         // ------------------------------------------------------------ keyboard shortcuts

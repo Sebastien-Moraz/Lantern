@@ -221,7 +221,11 @@ impl Player {
     }
 
     /// Chapters of the video: the server's, or those mpv reads in a local file.
+    /// Empty when chapters are turned off in preferences.
     pub(super) fn chapters(&self) -> &[Chapter] {
+        if !crate::prefs::show_chapters() {
+            return &[];
+        }
         self.jellyfin.as_ref().map_or(&self.local_chapters, |j| &j.item.chapters)
     }
 

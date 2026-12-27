@@ -903,8 +903,11 @@ fun Player(screen: PlayerScreen) {
     val segment = remember(current) {
         derivedStateOf { current?.segments?.firstOrNull { it.kind in SKIPPABLE && mpv.pos >= it.start && mpv.pos < it.end - 1 } }
     }.value
+    val showChapters = App.prefs.showChapters
     // (read by the menus only)
-    val chapterNow = remember(current) { derivedStateOf { current?.item?.chapters?.currentAt(mpv.pos) } }
+    val chapterNow = remember(current, showChapters) {
+        derivedStateOf { if (showChapters) current?.item?.chapters?.currentAt(mpv.pos) else null }
+    }
     // credits running to the end of the file: skipping them ends the item
     val segmentEndsFile = segment != null && segment.kind == "Outro" && mpv.duration > 0 && segment.end >= mpv.duration - 3
 
@@ -1043,12 +1046,12 @@ fun Player(screen: PlayerScreen) {
             AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) playNext(); true }
             // chapters: only on remotes (or keyboards) that have these keys, the others use the menu
             AndroidKeyEvent.KEYCODE_PAGE_UP, AndroidKeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> {
-                if (event.type == KeyEventType.KeyDown) current?.item?.chapters?.previousBefore(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
-                true
+                if (event.type == KeyEventType.KeyDown && showChapters) current?.item?.chapters?.previousBefore(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
+                showChapters
             }
             AndroidKeyEvent.KEYCODE_PAGE_DOWN, AndroidKeyEvent.KEYCODE_MEDIA_SKIP_FORWARD -> {
-                if (event.type == KeyEventType.KeyDown) current?.item?.chapters?.nextAfter(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
-                true
+                if (event.type == KeyEventType.KeyDown && showChapters) current?.item?.chapters?.nextAfter(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
+                showChapters
             }
             else -> false
         }
@@ -1271,7 +1274,7 @@ fun Player(screen: PlayerScreen) {
                     Choice(tr("Qualité", "Quality"), false, quality?.label ?: tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), opens = true, id = Menu.Quality) {
                         menu = Menu.Quality
                     },
-                    current.item.chapters.takeIf { it.isNotEmpty() }?.let { chapters ->
+                    current.item.chapters.takeIf { showChapters && it.isNotEmpty() }?.let { chapters ->
                         Choice(tr("Chapitres", "Chapters"), false, chapterNow.value?.let { chapters.label(it) } ?: "${chapters.size}", opens = true, id = Menu.Chapters) {
                             menu = Menu.Chapters
                         }
@@ -1377,7 +1380,7 @@ private fun Controls(
         }
 
         Column(Modifier.align(Alignment.BottomStart).padding(start = EDGE, end = EDGE, bottom = 22.dp)) {
-            SeekBar(position, mpv.duration, active = barFocused, seeking = seeking, preview = preview, chapters = playback?.item?.chapters.orEmpty())
+            SeekBar(position, mpv.duration, active = barFocused, seeking = seeking, preview = preview, chapters = if (App.prefs.showChapters) playback?.item?.chapters.orEmpty() else emptyList())
             Spacer(Modifier.height(4.dp))
             TimeLabels(position, mpv.duration)
             Spacer(Modifier.height(10.dp))

@@ -240,6 +240,8 @@ pub struct Prefs {
     pub last_library: Option<String>,
     pub start_fullscreen: bool,
     pub stats_at_launch: bool,
+    /// Show chapter markers on the progress bar and the chapters menu.
+    pub show_chapters: bool,
     /// Sound processing (also changed from the player's menu).
     pub sound: crate::audio::Sound,
     /// Keyboard shortcuts changed by the user (see `keys`).
@@ -262,6 +264,7 @@ impl Default for Prefs {
             last_library: None,
             start_fullscreen: false,
             stats_at_launch: false,
+            show_chapters: false,
             sound: Default::default(),
             shortcuts: Default::default(),
         }
@@ -325,6 +328,12 @@ pub fn sound() -> crate::audio::Sound {
 pub fn resume() -> bool {
     let known = PREFS.read().unwrap().as_ref().map(|p| p.resume);
     known.unwrap_or_else(|| get().resume)
+}
+
+/// "Show chapters" alone (read by the player bar and menus).
+pub fn show_chapters() -> bool {
+    let known = PREFS.read().unwrap().as_ref().map(|p| p.show_chapters);
+    known.unwrap_or_else(|| get().show_chapters)
 }
 
 /// Audio language alone (read by the page of a title).

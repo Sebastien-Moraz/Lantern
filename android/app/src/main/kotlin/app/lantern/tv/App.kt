@@ -240,6 +240,8 @@ data class Prefs(
     val lastLibraryId: String? = null,
     /** Language of the interface. */
     val uiLang: UiLang = UiLang.French,
+    /** Shows chapter markers on the progress bar and the chapters menu. */
+    val showChapters: Boolean = false,
 )
 
 /**
