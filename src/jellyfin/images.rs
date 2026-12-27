@@ -282,7 +282,11 @@ fn worker(shared: Arc<Shared>) {
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
-        let client = shared.client.lock().unwrap().clone();
+        let mut client = shared.client.lock().unwrap().clone();
+        // avatars are public: the saved accounts show theirs while signed out
+        if client.is_none() && is_avatar(&url) {
+            client = Some(Client::new(Default::default()));
+        }
         let image = client.and_then(|c| {
             let (address, square) = match url.strip_suffix(SQUARE) {
                 Some(address) => (address, true),
@@ -314,6 +318,11 @@ fn worker(shared: Arc<Shared>) {
     }
 }
 
+/// Is it the address of a user's avatar (see `Session::user_image_url`)?
+fn is_avatar(url: &str) -> bool {
+    url.contains("/Users/") && url.contains("/Images/")
+}
+
 fn cache_dir() -> Option<PathBuf> {
     Some(crate::paths::cache_dir()?.join("images"))
 }
@@ -329,7 +338,9 @@ fn cache_name(url: &str) -> String {
 
 /// From the disk cache, otherwise the server (then cached).
 fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
-    let path = cache_dir().map(|d| d.join(cache_name(url)));
+    // an avatar without a tag may change behind the same address: not kept on disk
+    let keep = !is_avatar(url) || url.contains("&tag=");
+    let path = cache_dir().filter(|_| keep).map(|d| d.join(cache_name(url)));
     if let Some(p) = &path
         && let Ok(bytes) = std::fs::read(p)
     {

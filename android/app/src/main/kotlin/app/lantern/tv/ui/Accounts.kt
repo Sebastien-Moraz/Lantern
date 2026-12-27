@@ -40,7 +40,11 @@ fun Accounts(screen: AccountsScreen) {
                     if (current) "Compte actuel" else account.serverName.ifEmpty { account.server.substringAfter("://") },
                     Modifier.screenFocus(screen, account.userId, default = current),
                     { if (current) App.back() else App.useClient(Client(account)) },
-                ) { Txt(initials(name), size = 38.sp, color = if (current) ACCENT else T1, weight = FontWeight.ExtraBold) }
+                ) {
+                    Txt(initials(name), size = 38.sp, color = if (current) ACCENT else T1, weight = FontWeight.ExtraBold)
+                    // (the client's session in use may be fresher than the saved one)
+                    Avatar(if (current) App.client.session else account)
+                }
             }
             item(key = "add") {
                 Tile("Ajouter un compte", null, Modifier.screenFocus(screen, "add"), { App.open(AddAccountScreen()) }) {

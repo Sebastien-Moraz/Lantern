@@ -617,9 +617,28 @@ impl Browser {
         self.load_home_with(false, cx);
     }
 
+    /// The avatar may have been changed, added or removed since the sign-in.
+    fn refresh_avatar(&mut self, cx: &mut Context<Self>) {
+        self.fetch(
+            false,
+            cx,
+            |c| c.current_user(),
+            |this, r, _| {
+                let Ok(user) = r else { return };
+                if this.session.primary_image_tag != user.primary_image_tag {
+                    this.session.primary_image_tag = user.primary_image_tag;
+                    this.session.save();
+                    crate::jellyfin::accounts::add(&mut this.accounts, &this.session);
+                    crate::jellyfin::accounts::save(&this.accounts);
+                }
+            },
+        );
+    }
+
     /// `quiet`: a failure keeps the home already shown (background refresh) rather
     /// than showing the "server unreachable" page.
     fn load_home_with(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        self.refresh_avatar(cx);
         self.fetch(
             false,
             cx,

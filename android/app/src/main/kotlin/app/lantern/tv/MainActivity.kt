@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
         val server = intent.getStringExtra("server") ?: return
         val token = intent.getStringExtra("token") ?: return
         val user = intent.getStringExtra("user") ?: return
-        App.useClient(Client(App.client.session.copy(server = server, token = token, userId = user)))
+        App.useClient(Client(App.client.session.copy(server = server, token = token, userId = user, primaryImageTag = null)))
         intent.getStringExtra("open")?.let { App.open(DetailScreen(it)) }
         intent.getStringExtra("play")?.let { App.open(PlayerScreen(it, intent.getStringExtra("at")?.toDoubleOrNull())) }
     }
@@ -114,6 +114,7 @@ private fun Root() {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val client = App.client
     val live = remember(client) { Live(client) }
+    LaunchedEffect(client.session.userId, client.session.server, catalogueVersion) { App.refreshAvatar() }
     DisposableEffect(live, lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {

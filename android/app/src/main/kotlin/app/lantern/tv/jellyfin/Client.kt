@@ -82,6 +82,16 @@ fun normalizeServer(input: String): String {
     return if (s.contains("://")) s else "http://$s"
 }
 
+/**
+ * URL of the user's avatar, on the account's own server (which answers 404 when the user
+ * has none). `null` without a user. As `Session::user_image_url` on the desktop.
+ */
+fun userAvatarUrl(session: Session, maxWidth: Int = 200): String? {
+    if (session.server.isEmpty() || session.userId.isEmpty()) return null
+    val base = "${session.server}/Users/${session.userId}/Images/Primary?maxWidth=$maxWidth&quality=90&format=Jpg"
+    return session.primaryImageTag?.let { "$base&tag=$it" } ?: base
+}
+
 fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
 
 internal val http: OkHttpClient = OkHttpClient.Builder()
@@ -169,7 +179,8 @@ class Client(val session: Session) {
 
     /** The same client, signed in with this authentication result. */
     fun withAuth(auth: AuthResult, serverName: String) = Client(
-        session.copy(userId = auth.user.id, userName = auth.user.name, token = auth.accessToken, serverName = serverName),
+        session.copy(userId = auth.user.id, userName = auth.user.name, token = auth.accessToken, serverName = serverName,
+            primaryImageTag = auth.user.primaryImageTag),
     )
 
     // ------------------------------------------------------------ sign-in
@@ -204,6 +215,9 @@ class Client(val session: Session) {
     suspend fun logout() {
         runCatching { call("POST", "/Sessions/Logout") }
     }
+
+    /** The signed-in user, as the server knows it now. */
+    suspend fun currentUser(): User = get("/Users/${session.userId}")
 
     // ------------------------------------------------------------ catalogue
 

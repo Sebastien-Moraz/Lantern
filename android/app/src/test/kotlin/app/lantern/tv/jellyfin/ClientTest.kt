@@ -159,4 +159,24 @@ class ClientTest {
         assertTrue(client.absoluteUrl("/a").endsWith("/a?api_key=secret"))
         assertTrue(client.absoluteUrl("/a?ApiKey=x").endsWith("/a?ApiKey=x"))
     }
+
+    @Test
+    fun `the avatar is on the account's server, with its tag`() {
+        val session = Session(server = "http://host/jf", userId = "u1")
+        val plain = "http://host/jf/Users/u1/Images/Primary?maxWidth=200&quality=90&format=Jpg"
+        assertEquals(plain, userAvatarUrl(session))
+        assertEquals("$plain&tag=abc", userAvatarUrl(session.copy(primaryImageTag = "abc")))
+        assertNull(userAvatarUrl(session.copy(userId = "")))
+    }
+
+    @Test
+    fun `the avatar tag is kept from the sign-in`() {
+        val auth = JSON.decodeFromString<AuthResult>(
+            """{"User":{"Id":"u1","Name":"Seb","PrimaryImageTag":"abc"},"AccessToken":"t"}""",
+        )
+        assertEquals("abc", auth.user.primaryImageTag)
+        assertEquals("abc", client.withAuth(auth, "Test").session.primaryImageTag)
+        // a session saved before avatars
+        assertNull(JSON.decodeFromString<Session>("""{"Server":"s","UserId":"u"}""").primaryImageTag)
+    }
 }

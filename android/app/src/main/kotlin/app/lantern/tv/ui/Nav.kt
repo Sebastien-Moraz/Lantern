@@ -211,6 +211,7 @@ private fun Account(labels: Float) {
         ) {
             Box(Modifier.size(32.dp).background(if (focused) Color(0x1F000000) else S3, RoundedCornerShape(50)), Alignment.Center) {
                 Txt(name.take(1).uppercase(), size = 13.sp, color = if (focused) BG else T1, weight = FontWeight.ExtraBold)
+                Avatar(session, maxWidth = 96)
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }) {

@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, div, linear_color_stop, linear_
 use crate::browse::{Browser, LoginStep};
 use crate::icons::Icon;
 use crate::jellyfin::Session;
-use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, S3, T2, T3, c};
+use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, T2, T3, c};
 use crate::ui::widgets::{Btn, button, icon, mini_spinner};
 
 /// Field label (12 px, bold, secondary).
@@ -126,38 +126,15 @@ impl Browser {
     /// Initial, name and server of an account.
     pub(super) fn account_label(&self, account: &Session) -> Div {
         let initial: String = account.user_name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .size(px(32.))
-                    .flex_none()
-                    .rounded(px(16.))
-                    .bg(c(S3))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .child(initial),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(account.user_name.clone()),
-                    )
-                    .child(div().text_size(px(12.)).text_color(c(T3)).truncate().child(account.server_name.clone())),
-            )
+        div().flex_1().min_w_0().flex().items_center().gap_3().child(self.avatar(Some(account), initial)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div().text_size(px(14.)).font_weight(FontWeight::BOLD).truncate().child(account.user_name.clone()),
+                )
+                .child(div().text_size(px(12.)).text_color(c(T3)).truncate().child(account.server_name.clone())),
+        )
     }
 
     /// Accounts to go on with without signing in again.

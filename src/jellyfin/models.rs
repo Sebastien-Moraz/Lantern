@@ -13,6 +13,8 @@ pub const TICKS_PER_SEC: f64 = 10_000_000.;
 pub struct User {
     pub id: String,
     pub name: String,
+    /// Version of the avatar; absent when the user has none.
+    pub primary_image_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

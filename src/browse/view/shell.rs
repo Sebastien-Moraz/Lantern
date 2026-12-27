@@ -193,19 +193,10 @@ impl Browser {
                             .hover(|s| s.bg(c(S2)))
                             .when(compact, |d| d.justify_center())
                             .on_click(go(Nav::Prefs))
-                            .child(
-                                div()
-                                    .size(px(32.))
-                                    .flex_none()
-                                    .rounded(px(16.))
-                                    .bg(c(S3))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .child(if connected { initial } else { "–".into() }),
-                            )
+                            .child(self.avatar(
+                                connected.then_some(&self.session),
+                                if connected { initial } else { "–".into() },
+                            ))
                             .when(!compact, |d| {
                                 d.child(
                                     div()

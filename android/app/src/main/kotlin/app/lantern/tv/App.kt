@@ -285,16 +285,30 @@ object App {
         client = c
         views = emptyList()
         carry = null
-        accounts = accounts.withAccount(c.session)
-        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
-            .putString("session", JSON.encodeToString(Session.serializer(), c.session))
-            .putString("accounts", JSON.encodeToString(ACCOUNTS, accounts)).apply()
+        save(c.session)
         // (the home page of the new account fills the TV's row again)
         if (changed) scope.launch { WatchNext.clear(context) }
         stack.clear()
         if (c.session.loggedIn) {
             stack += HomeScreen()
         }
+    }
+
+    private fun save(session: Session) {
+        accounts = accounts.withAccount(session)
+        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
+            .putString("session", JSON.encodeToString(Session.serializer(), session))
+            .putString("accounts", JSON.encodeToString(ACCOUNTS, accounts)).apply()
+    }
+
+    /** The avatar may have been changed, added or removed since the sign-in. */
+    suspend fun refreshAvatar() {
+        val c = client
+        if (!c.session.loggedIn) return
+        val user = runCatching { c.currentUser() }.getOrNull() ?: return
+        if (client !== c || user.primaryImageTag == c.session.primaryImageTag) return
+        client = Client(c.session.copy(primaryImageTag = user.primaryImageTag))
+        save(client.session)
     }
 
     /** Shows what is in progress on the TV's own home screen. */
@@ -333,6 +347,6 @@ object App {
     /** The session is no longer valid, or the user signs out: back to the sign-in page. */
     fun signOut() {
         accounts = accounts.withoutAccount(client.session)
-        useClient(Client(client.session.copy(token = "", userId = "", userName = "")))
+        useClient(Client(client.session.copy(token = "", userId = "", userName = "", primaryImageTag = null)))
     }
 }

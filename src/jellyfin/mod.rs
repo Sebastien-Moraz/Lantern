@@ -45,6 +45,8 @@ pub struct Session {
     pub user_name: String,
     pub token: String,
     pub device_id: String,
+    /// Version of the user's avatar, if the server told there is one.
+    pub primary_image_tag: Option<String>,
 }
 
 impl Session {
@@ -78,6 +80,21 @@ impl Session {
 
     pub fn logged_in(&self) -> bool {
         !self.token.is_empty() && !self.server.is_empty()
+    }
+
+    /// URL of the user's avatar, on the account's own server (which answers 404 when the
+    /// user has none). `None` without a user.
+    pub fn user_image_url(&self, max_width: u32) -> Option<String> {
+        if self.server.is_empty() || self.user_id.is_empty() {
+            return None;
+        }
+        let (server, id) = (&self.server, &self.user_id);
+        let mut url = format!("{server}/Users/{id}/Images/Primary?maxWidth={max_width}&quality=90&format=Jpg");
+        if let Some(tag) = &self.primary_image_tag {
+            url.push_str("&tag=");
+            url.push_str(tag);
+        }
+        Some(url)
     }
 }
 
@@ -163,6 +180,7 @@ impl Client {
         let mut s = self.0.session.clone();
         s.user_id = auth.user.id.clone();
         s.user_name = auth.user.name.clone();
+        s.primary_image_tag = auth.user.primary_image_tag.clone();
         s.token = auth.access_token.clone();
         s.server_name = server_name.to_string();
         Self::new(s)
@@ -227,8 +245,12 @@ impl Client {
 
     /// Raw bytes (images).
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        let mut resp =
-            self.0.agent.get(url).header("Authorization", self.auth_header()).call().map_err(|e| e.to_string())?;
+        let mut req = self.0.agent.get(url);
+        // the token only goes to its own server (avatars come from other accounts' too)
+        if url.strip_prefix(&self.0.session.server).is_some_and(|rest| rest.starts_with('/')) {
+            req = req.header("Authorization", self.auth_header());
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
         Self::check(&mut resp, "image")?;
         resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())
     }
@@ -469,6 +491,11 @@ impl Client {
         }
     }
 
+    /// The signed-in user, as the server knows it now.
+    pub fn current_user(&self) -> Result<models::User> {
+        self.get_json(&format!("/Users/{}", self.user()), &[])
+    }
+
     // ------------------------------------------------------------ images
 
     /// URL of an image (`kind`: "Primary", "Backdrop", "Thumb"…), in JPEG format,
@@ -688,6 +715,30 @@ pub(crate) fn authorization(s: &Session) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_avatar_is_on_the_accounts_server_with_its_tag() {
+        let mut s = Session { server: "http://host/jf".into(), user_id: "u1".into(), ..Default::default() };
+        let plain = "http://host/jf/Users/u1/Images/Primary?maxWidth=96&quality=90&format=Jpg";
+        assert_eq!(s.user_image_url(96).as_deref(), Some(plain));
+        s.primary_image_tag = Some("abc".into());
+        assert_eq!(s.user_image_url(96), Some(format!("{plain}&tag=abc")));
+        s.user_id.clear();
+        assert_eq!(s.user_image_url(96), None);
+    }
+
+    #[test]
+    fn the_avatar_tag_is_read_from_the_sign_in() {
+        let auth: AuthResult =
+            serde_json::from_str(r#"{"User":{"Id":"u1","Name":"Seb","PrimaryImageTag":"abc"},"AccessToken":"t"}"#)
+                .unwrap();
+        assert_eq!(auth.user.primary_image_tag.as_deref(), Some("abc"));
+        let s = Client::new(Session::default()).with_auth(&auth, "Server");
+        assert_eq!(s.session().primary_image_tag.as_deref(), Some("abc"));
+        // a session saved before avatars
+        let old = r#"{"server":"s","server_name":"n","user_id":"u","user_name":"n","token":"t","device_id":"d"}"#;
+        assert_eq!(serde_json::from_str::<Session>(old).unwrap().primary_image_tag, None);
+    }
 
     #[test]
     fn transcode_body_names_the_burned_subtitle_only_when_there_is_one() {

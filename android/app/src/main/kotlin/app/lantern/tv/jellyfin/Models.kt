@@ -10,7 +10,12 @@ import java.util.Locale
 const val TICKS_PER_SEC = 10_000_000.0
 
 @Serializable
-data class User(val id: String = "", val name: String = "")
+data class User(
+    val id: String = "",
+    val name: String = "",
+    /** Version of the avatar; absent when the user has none. */
+    val primaryImageTag: String? = null,
+)
 
 @Serializable
 data class AuthResult(val user: User = User(), val accessToken: String = "", val serverId: String = "")
@@ -353,6 +358,8 @@ data class Session(
     val userName: String = "",
     val token: String = "",
     val deviceId: String = "",
+    /** Version of the user's avatar, if the server told there is one. */
+    val primaryImageTag: String? = null,
 ) {
     val loggedIn: Boolean get() = token.isNotEmpty() && server.isNotEmpty()
 }

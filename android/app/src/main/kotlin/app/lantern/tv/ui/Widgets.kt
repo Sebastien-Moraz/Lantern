@@ -113,6 +113,10 @@ import app.lantern.tv.Screen
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.Person
 import coil3.compose.AsyncImage
+import app.lantern.tv.jellyfin.userAvatarUrl
+import app.lantern.tv.jellyfin.Session
+import coil3.request.CachePolicy
+import androidx.compose.foundation.shape.CircleShape
 
 /** Background of pages. */
 val BG = Color(0xFF0A0C0F)
@@ -583,6 +587,22 @@ fun PosterCard(
         val sub = if (series != null) listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else cardSubtitle(item, withKind)
         if (sub.isNotEmpty()) Txt(sub, size = 12.sp, color = T3, maxLines = 1)
     }
+}
+
+/**
+ * Avatar of an account, over its initials: these stay when it has none and while it loads.
+ */
+@Composable
+fun Avatar(session: Session, maxWidth: Int = 200) {
+    val url = userAvatarUrl(session, maxWidth) ?: return
+    val context = LocalPlatformContext.current
+    val request = remember(url) {
+        ImageRequest.Builder(context).data(url)
+            // without a tag the picture may change behind the same address: not kept on disk
+            .diskCachePolicy(if (session.primaryImageTag != null) CachePolicy.ENABLED else CachePolicy.DISABLED)
+            .build()
+    }
+    AsyncImage(request, null, Modifier.fillMaxSize().clip(CircleShape), contentScale = ContentScale.Crop)
 }
 
 /** Portrait of an actor or a director (their initials without one), name and role. */

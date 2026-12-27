@@ -22,8 +22,9 @@ use gpui::{
 };
 
 use super::{Browser, Page};
-use crate::jellyfin::Item;
-use crate::ui::theme::{self, BG, S2, T2, T3, c};
+use crate::jellyfin::images::SQUARE;
+use crate::jellyfin::{Item, Session};
+use crate::ui::theme::{self, BG, S2, S3, T2, T3, c};
 
 /// Page margins (top, sides, bottom).
 pub(super) const PAD_TOP: f32 = 28.;
@@ -238,6 +239,27 @@ impl Browser {
             Some((image, _)) => Some(Picture { image, fade_from: None }),
             None => self.blur(blur, shape).map(|image| Picture { image, fade_from: None }),
         }
+    }
+
+    /// Disc of an account (32 px): its initial, covered by its avatar when it has one.
+    pub(super) fn avatar(&self, account: Option<&Session>, initial: String) -> Div {
+        let picture = account
+            .and_then(|a| a.user_image_url(96))
+            .and_then(|url| self.images.get(&format!("{url}{SQUARE}")))
+            .map(|(image, _)| Picture { image, fade_from: None });
+        div()
+            .relative()
+            .size(px(32.))
+            .flex_none()
+            .rounded(px(16.))
+            .bg(c(S3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .when(picture.is_none(), |d| d.child(initial))
+            .children(cover(picture, 16.))
     }
 
     /// Loads ahead of time, after the images on screen, the one of a card about to be.
