@@ -9,8 +9,9 @@
 //! timestamps). The remaining delay (≈ 2 to 5 s) is the time the server needs to start
 //! transcoding; the last frame stays on screen meanwhile.
 
-use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Sender, channel};
 
 use super::trickplay::Trickplay;
 use super::up_next::{self, UpNext};
@@ -49,6 +50,115 @@ impl AnimeCache {
         if let Some(series) = &item.series_id {
             self.0.insert(series.clone(), anime);
         }
+    }
+}
+
+/// The "previous" media key goes to the start of the episode when more than this was played.
+const PREVIOUS_RESTARTS_AFTER: f64 = 10.;
+/// A next episode prepared longer ago (playback paused on its card) is prepared again.
+const PREPARED_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Position an episode that follows on starts from.
+pub(super) fn start_of(episode: &Item) -> f64 {
+    if crate::prefs::get().resume { episode.resume_secs() } else { 0. }
+}
+
+/// The subtitle after `current` among `choices`: each in turn, then none.
+fn next_sub(choices: &[i32], current: Option<i32>) -> Option<i32> {
+    match current.and_then(|c| choices.iter().position(|i| *i == c)) {
+        Some(at) => choices.get(at + 1).copied(),
+        None => choices.first().copied(),
+    }
+}
+
+/// Episode before `id` in its season.
+fn episode_before(mut episodes: Vec<Item>, id: &str) -> Option<Item> {
+    let at = episodes.iter().position(|e| e.id == id)?.checked_sub(1)?;
+    Some(episodes.swap_remove(at))
+}
+
+/// Segments already skipped in this playback (their start): going back into one is meant.
+#[derive(Default)]
+struct Skipped(HashSet<i64>);
+
+impl Skipped {
+    /// `true` the first time only.
+    fn first_time(&mut self, segment: &MediaSegment) -> bool {
+        self.0.insert(segment.start_ticks)
+    }
+}
+
+/// A title ready to be given to mpv.
+type Prepared = (Item, MediaSource, Stream, Option<(Offline, Download)>);
+
+/// What a prepared title depends on.
+#[derive(Clone, PartialEq)]
+struct OpeningKey {
+    item_id: String,
+    source_id: Option<String>,
+    start: f64,
+    quality: Option<Quality>,
+    carry: Option<(String, Carry)>,
+    local: bool,
+}
+
+/// A title asked for, with all it takes to prepare it in the background.
+struct Opening {
+    client: Client,
+    offline: Offline,
+    item: Item,
+    local: Option<Download>,
+    key: OpeningKey,
+}
+
+impl Opening {
+    /// Full record (file, tracks), then the stream, transcoded if needed. (blocking)
+    fn resolve(self) -> Result<Prepared, String> {
+        let Self { client: c, offline, item, local, key } = self;
+        let (full, source, quality) = match &local {
+            // nothing asked of the server, which may be out of reach
+            Some(d) => (
+                d.watched_item(),
+                local_source(d)
+                    .ok_or(tr("téléchargement illisible : supprime-le", "unreadable download: delete it"))?,
+                None,
+            ),
+            None => {
+                let full = c.item(&item.id)?;
+                let source = full
+                    .source(key.source_id.as_deref())
+                    .ok_or(tr("aucun fichier lisible pour cet élément", "no playable file for this item"))?
+                    .clone();
+                let quality = key.quality.filter(|q| needs_transcode(*q, &source));
+                (full, source, quality)
+            }
+        };
+        let p = crate::prefs::get();
+        let carry = key.carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
+        let pick = tracks::pick(&source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
+        let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
+        let wanted = Wanted { quality, audio: pick.audio, sub };
+        let mut stream = prepare(&c, &full, &source, local.as_ref(), wanted, key.start)?;
+        stream.pick = pick;
+        let local = local.map(|d| {
+            stream.next_episode = offline.next_episode(c.session(), &full);
+            (offline, d)
+        });
+        Ok((full, source, stream, local))
+    }
+}
+
+/// The next episode, prepared while its card shows.
+pub(super) struct NextUp {
+    client: Client,
+    key: OpeningKey,
+    since: Instant,
+    ready: gpui::Task<Result<Prepared, String>>,
+}
+
+impl NextUp {
+    fn is(&self, o: &Opening) -> bool {
+        self.client.is(&o.client) && self.key == o.key && self.since.elapsed() < PREPARED_FOR
     }
 }
 
@@ -164,6 +274,7 @@ pub(super) struct JellyfinPlayback {
     pub(super) last_pos: f64,
     /// Start (ticks) of the segment whose "Passer" button is shown.
     shown_segment: Option<i64>,
+    skipped: Skipped,
     /// Seek bar previews (if the server generated any).
     pub(super) trickplay: Option<Trickplay>,
     /// Intro, credits, recap detected by the server.
@@ -375,14 +486,25 @@ impl TrackMap<'_> {
 }
 
 impl JellyfinPlayback {
-    /// Writes on disk how far a downloaded title was watched. To be called before telling the
-    /// server, and what it returns settled once the server has answered (see `told`).
-    fn record(&self, duration: f64) -> Option<Told> {
+    /// How far a downloaded title was watched, to be written on disk.
+    fn record(&self, duration: f64) -> Option<Record> {
         let (offline, _) = self.local.as_ref()?;
-        let duration = self.item.runtime_secs().filter(|d| *d > 0.).unwrap_or(duration);
-        let session = self.client.session().clone();
-        let progress = offline.record(&session, &self.item.id, self.last_pos, duration)?;
-        Some(Told { offline: offline.clone(), session, item_id: self.item.id.clone(), progress })
+        Some(Record {
+            offline: offline.clone(),
+            session: self.client.session().clone(),
+            item_id: self.item.id.clone(),
+            position: self.last_pos,
+            duration: self.item.runtime_secs().filter(|d| *d > 0.).unwrap_or(duration),
+        })
+    }
+
+    /// Subtitle chosen last (Jellyfin index), even if it is not loaded yet.
+    fn chosen_sub(&self, tracks: &[Track]) -> Option<i32> {
+        match self.post_load.sub {
+            SubChoice::Track(i) => Some(i),
+            SubChoice::Off => None,
+            SubChoice::Auto => self.current_sub(tracks),
+        }
     }
 
     /// Subtitle going with the audio track `audio` (the rule of `tracks::pick`).
@@ -427,11 +549,6 @@ impl JellyfinPlayback {
         self.position_frozen = false;
     }
 
-    /// The current subtitle is part of the picture.
-    pub(super) fn is_burned(&self) -> bool {
-        self.burned.is_some()
-    }
-
     /// Quality and tracks being played, or about to be: the start of any change.
     fn wanted(&self, tracks: &[Track]) -> Wanted {
         if let Some(w) = self.pending {
@@ -459,6 +576,24 @@ impl JellyfinPlayback {
         let w = self.wanted(tracks);
         self.stopped = true;
         Some(Wanted { quality: w.quality.or(Some(FALLBACK_QUALITY)), ..w })
+    }
+}
+
+/// Progress of a downloaded title to be written on disk.
+struct Record {
+    offline: Offline,
+    session: crate::jellyfin::Session,
+    item_id: String,
+    position: f64,
+    duration: f64,
+}
+
+impl Record {
+    /// (blocking) To be settled once the server has it too.
+    fn write(self) -> Option<Told> {
+        let Self { offline, session, item_id, position, duration } = self;
+        let progress = offline.record(&session, &item_id, position, duration)?;
+        Some(Told { offline, session, item_id, progress })
     }
 }
 
@@ -529,15 +664,10 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let browser = self.browser.read(cx);
-        let offline = browser.offline().clone();
-        let local = browser.downloaded(&item.id, source_id.as_deref());
-        let client = match browser.client_for_playback() {
-            Some(c) => c,
-            // signed out: what is on this computer can still be played
-            None if local.is_some() => Client::new(browser.session().clone()),
-            None => return,
-        };
+        let Some(opening) = self.opening(item.clone(), source_id.clone(), start, cx) else { return };
+        let client = opening.client.clone();
+        // (prepared already, or almost, if its card was shown)
+        let early = self.next_up.take().filter(|n| n.is(&opening)).map(|n| n.ready);
         // (asked for by its id alone: the name is not known yet)
         let loading = if item.name.is_empty() {
             tr("Chargement…", "Loading…").into()
@@ -555,48 +685,16 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.prepare_render();
         }
-        let quality = self.jellyfin_quality;
-        let carry = self.carry.clone();
-        let retry = Retry::Jellyfin(Box::new(item.clone()), source_id.clone(), start);
-        let c = client.clone();
+        let retry = Retry::Jellyfin(Box::new(item), source_id, start);
         cx.spawn_in(window, async move |this, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move {
-                    let (full, source, quality) = match &local {
-                        // nothing asked of the server, which may be out of reach
-                        Some(d) => (
-                            d.watched_item(),
-                            local_source(d).ok_or(tr(
-                                "téléchargement illisible : supprime-le",
-                                "unreadable download: delete it",
-                            ))?,
-                            None,
-                        ),
-                        None => {
-                            let full = c.item(&item.id)?;
-                            let source = full.source(source_id.as_deref());
-                            let source = source
-                                .ok_or(tr("aucun fichier lisible pour cet élément", "no playable file for this item"))?
-                                .clone();
-                            let quality = quality.filter(|q| needs_transcode(*q, &source));
-                            (full, source, quality)
-                        }
-                    };
-                    let p = crate::prefs::get();
-                    let carry = carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
-                    let pick = tracks::pick(&source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
-                    let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
-                    let wanted = Wanted { quality, audio: pick.audio, sub };
-                    let mut stream = prepare(&c, &full, &source, local.as_ref(), wanted, start)?;
-                    stream.pick = pick;
-                    if let Some(d) = local {
-                        stream.next_episode = offline.next_episode(c.session(), &full);
-                        return Ok((full, source, stream, Some((offline, d))));
-                    }
-                    Ok::<_, String>((full, source, stream, None))
-                })
-                .await;
+            let early = match early {
+                Some(ready) => ready.await.ok(),
+                None => None,
+            };
+            let r = match early {
+                Some(prepared) => Ok(prepared),
+                None => cx.background_executor().spawn(async move { opening.resolve() }).await,
+            };
             let _ = this.update_in(cx, |this, window, cx| match r {
                 _ if this.play_seq != seq => {} // closed, or another title asked for meanwhile
                 Ok((full, source, stream, local)) => {
@@ -617,6 +715,54 @@ impl Player {
             });
         })
         .detach();
+    }
+
+    /// `None` if nothing can be played (signed out).
+    fn opening(&self, item: Item, source_id: Option<String>, start: f64, cx: &Context<Self>) -> Option<Opening> {
+        let browser = self.browser.read(cx);
+        let local = browser.downloaded(&item.id, source_id.as_deref());
+        let client = match browser.client_for_playback() {
+            Some(c) => c,
+            // signed out: what is on this computer can still be played
+            None if local.is_some() => Client::new(browser.session().clone()),
+            None => return None,
+        };
+        let key = OpeningKey {
+            item_id: item.id.clone(),
+            source_id,
+            start,
+            quality: self.jellyfin_quality,
+            carry: self.carry.clone(),
+            local: local.is_some(),
+        };
+        Some(Opening { client, offline: browser.offline().clone(), item, local, key })
+    }
+
+    /// Prepares the next episode while its card shows: it starts sooner. (not in a group: the
+    /// server says what everyone plays, and from where)
+    fn prepare_next(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) else { return };
+        if self.sync.is_some() {
+            return;
+        }
+        let start = start_of(&next);
+        let Some(opening) = self.opening(next, None, start, cx) else { return };
+        if self.next_up.as_ref().is_some_and(|n| n.is(&opening)) {
+            return; // the card shows again
+        }
+        let (client, key) = (opening.client.clone(), opening.key.clone());
+        let c = client.clone();
+        let ready = cx.background_executor().spawn(async move {
+            let prepared = opening.resolve()?;
+            let (item, source, stream, _) = &prepared;
+            if stream.transcoded.is_none() && !stream.local {
+                // the server reads the start of the file from its disk ahead of time
+                let (item, source) = (item.clone(), source.id.clone());
+                std::thread::spawn(move || c.warm_up(&item, Some(&source), start, &AtomicBool::new(false)));
+            }
+            Ok(prepared)
+        });
+        self.next_up = Some(NextUp { client, key, since: Instant::now(), ready });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,7 +806,8 @@ impl Player {
         self.send_start(&client, &report);
         let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
         if let Some((offline, _)) = &local {
-            offline.set_playing(Some(&item.id));
+            let (offline, id) = (offline.clone(), item.id.clone());
+            self.disk.run(move || offline.set_playing(Some(&id)));
         } else {
             self.find_segments(&client, &item, &source, cx);
             self.find_library(&client, &item, cx);
@@ -699,9 +846,10 @@ impl Player {
             up_next: UpNext::default(),
             up_next_at: Instant::now(),
             shown_segment: None,
+            skipped: Skipped::default(),
             _trickplay_task: trickplay_task,
         });
-        self.menu = Menu::Closed;
+        self.close_menu();
         self.poke(cx);
         cx.notify();
     }
@@ -967,8 +1115,54 @@ impl Player {
             (TrackKind::Audio, None) => {}
         }
         self.tracks = m.tracks();
-        self.menu = Menu::Closed;
+        self.close_menu();
         cx.notify();
+    }
+
+    /// Subtitles that can be shown (Jellyfin index, name), and the one chosen.
+    fn sub_choices(&self) -> (Vec<(i32, String)>, Option<i32>) {
+        let tracks = self.jellyfin_tracks(TrackKind::Sub).into_iter().filter(|t| !t.unavailable);
+        let choices: Vec<_> = tracks.map(|t| (t.index, t.label)).collect();
+        let chosen = self.jellyfin.as_ref().and_then(|j| j.chosen_sub(&self.tracks));
+        let chosen = chosen.filter(|c| choices.iter().any(|(i, _)| i == c));
+        (choices, chosen)
+    }
+
+    /// The same, without the names (subtitles button).
+    pub(super) fn jellyfin_subs(&self) -> (Vec<i32>, Option<i32>) {
+        let (choices, chosen) = self.sub_choices();
+        (choices.into_iter().map(|(i, _)| i).collect(), chosen)
+    }
+
+    /// Next subtitle of the item, then none (C key, subtitles button): chosen as in the menu,
+    /// whether it is burned in by the server or still to be loaded.
+    pub(super) fn cycle_jellyfin_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (choices, chosen) = self.sub_choices();
+        let next = next_sub(&choices.iter().map(|(i, _)| *i).collect::<Vec<_>>(), chosen);
+        if next != chosen {
+            self.select_jellyfin_track(TrackKind::Sub, next, window, cx);
+            if self.jellyfin.as_ref().is_some_and(|j| j.pending.is_some()) {
+                return; // the server prepares another stream: said already
+            }
+        }
+        let label = next.and_then(|n| choices.into_iter().find(|(i, _)| *i == n)).map(|(_, label)| label);
+        let label = label.unwrap_or_else(|| tr("désactivés", "off").into());
+        self.osd(trf!("Sous-titres : {label}", "Subtitles: {label}"), cx);
+    }
+
+    /// A subtitle loaded in the background selects itself when it arrives: the one chosen
+    /// meanwhile takes its place back. To be called when mpv's tracks change.
+    pub(super) fn settle_subtitle(&self, m: &Mpv) {
+        let Some(j) = self.jellyfin.as_ref().filter(|j| j.post_load.done && j.pending.is_none()) else { return };
+        let Some(late) = j.current_sub(&self.tracks).filter(|_| j.burned.is_none()) else { return };
+        if j.post_load.sub == SubChoice::Auto
+            || j.post_load.sub == SubChoice::Track(late)
+            || !j.requested_subs.borrow().contains(&late)
+        {
+            return;
+        }
+        let chosen = j.chosen_sub(&self.tracks).and_then(|i| j.map().mpv_sub_id(i, &self.tracks));
+        m.set_string("sid", &chosen.map_or("no".into(), |id| id.to_string()));
     }
 
     /// Shows the subtitle `i` (Jellyfin index), loading it if it is a separate file.
@@ -1039,7 +1233,7 @@ impl Player {
     pub(super) fn set_jellyfin_quality(&mut self, q: Option<Quality>, window: &mut Window, cx: &mut Context<Self>) {
         self.jellyfin_quality = q;
         crate::jellyfin::save_quality(q);
-        self.menu = Menu::Closed;
+        self.close_menu();
         let Some(j) = &self.jellyfin else { return };
         let now = j.wanted(&self.tracks);
         // (the quality of the fallback stays valid even if the original asks for less)
@@ -1222,6 +1416,7 @@ impl Player {
                 && matches!(seg.kind.as_str(), "Intro" | "Recap")
                 && crate::prefs::get().auto_skip_intro
                 && self.drives_playback()
+                && self.jellyfin.as_mut().is_some_and(|j| j.skipped.first_time(&seg))
             {
                 self.seek_to(seg.end());
                 self.osd(
@@ -1253,7 +1448,9 @@ impl Player {
         j.report.is_muted = muted;
         j.report.volume_level = volume as i32;
         // (stays to be sent until the end of the playback is known to the server)
-        j.record(self.st.duration);
+        if let Some(record) = j.record(self.st.duration) {
+            self.disk.run(move || drop(record.write()));
+        }
         let (c, r) = (j.client.clone(), j.report.clone());
         self.save_pending(&c, &r);
         self.reports.progress(&c, &r);
@@ -1342,8 +1539,30 @@ impl Player {
         if !grouped && let Some(m) = &self.mpv {
             m.set_flag("pause", true);
         }
-        let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
+        let start = start_of(&next);
         self.play_jellyfin(next, None, start, window, cx);
+    }
+
+    /// Episode before this one in its season ("previous" media key), or the start of this one:
+    /// if it is under way, or without anything before it.
+    pub(super) fn play_previous_episode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(j) = &self.jellyfin else { return };
+        let (Some(series), Some(season), true) =
+            (j.item.series_id.clone(), j.item.season_id.clone(), self.st.pos <= PREVIOUS_RESTARTS_AFTER)
+        else {
+            return self.restart(cx);
+        };
+        let (c, id, seq) = (j.client.clone(), j.item.id.clone(), self.play_seq);
+        cx.spawn_in(window, async move |this, cx| {
+            let ask = async move { episode_before(c.episodes(&series, &season).ok()?, &id) };
+            let previous = cx.background_executor().spawn(ask).await;
+            let _ = this.update_in(cx, |this, window, cx| match previous {
+                _ if this.play_seq != seq || this.jellyfin.is_none() => {} // something else meanwhile
+                Some(episode) => this.play_next_episode(episode, false, window, cx),
+                None => this.restart(cx),
+            });
+        })
+        .detach();
     }
 
     /// Advances the "Épisode suivant" card (every `tick`): the next episode starts when
@@ -1363,17 +1582,21 @@ impl Player {
             return;
         }
         let trigger = (crate::prefs::get().autoplay_next && j.next_episode.is_some())
-            .then(|| up_next::trigger_start(st.duration, &j.segments))
+            .then(|| up_next::Trigger::new(st.duration, &j.segments))
             .flatten();
         let was_visible = j.up_next.visible();
         let start = j.up_next.tick(st.pos, trigger, dt, running);
+        let visible = j.up_next.visible();
         // (also while paused: the thumbnail may just have arrived)
-        if was_visible || j.up_next.visible() {
+        if was_visible || visible {
             cx.notify();
+        }
+        if visible && !was_visible {
+            self.prepare_next(cx);
         }
         // (in a group, one player asks for it for all)
         if start
-            && let Some(next) = j.next_episode.clone()
+            && let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone())
             && self.drives_playback()
         {
             self.play_next_episode(next, true, window, cx);
@@ -1397,6 +1620,9 @@ impl Player {
             self.close_media(&CloseMedia, window, cx);
             return;
         }
+        if let Some(j) = &mut self.jellyfin {
+            j.skipped.first_time(&seg);
+        }
         self.seek_to(seg.end());
         let done = match seg.kind.as_str() {
             "Intro" => tr("Intro passée", "Intro skipped"),
@@ -1412,19 +1638,25 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_freeze(false);
         }
+        self.next_up = None;
         let Some(mut j) = self.jellyfin.take() else { return };
         if let Some(t) = j.trickplay.take() {
             self.images_to_drop.extend(t.take_all());
         }
         j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
-        let told = j.record(self.st.duration);
+        let told = self.write_record(&j, None);
         if let Some((offline, _)) = &j.local {
-            offline.set_playing(None);
+            let offline = offline.clone();
+            self.disk.run(move || offline.set_playing(None));
         }
         self.save_pending(&j.client, &j.report);
         let (tx, answered) = futures::channel::oneshot::channel::<()>();
         self.reports.stopped(&j.client, &j.report, j.transcoded.is_some(), move |known| {
-            if let Some(told) = told.filter(|_| known) {
+            // (written by now, or about to be: the page shown next needs it)
+            let told = told.recv();
+            if let Ok(told) = told
+                && known
+            {
                 told.settle();
             }
             let _ = tx.send(());
@@ -1438,16 +1670,32 @@ impl Player {
         .detach();
     }
 
+    /// Writes how far a downloaded title was watched, in the background. Received from there:
+    /// what is to be settled once the server knows, or an error if there is nothing. `busy` is
+    /// held until it is written.
+    fn write_record(&self, j: &JellyfinPlayback, busy: Option<Sender<()>>) -> std::sync::mpsc::Receiver<Told> {
+        let (tx, told) = channel();
+        if let Some(record) = j.record(self.st.duration) {
+            self.disk.run(move || {
+                if let Some(t) = record.write() {
+                    let _ = tx.send(t);
+                }
+                drop(busy);
+            });
+        }
+        told
+    }
+
     /// On app shutdown: the requests are sent at the same time, and `busy` is held until the
     /// server has answered. The final position is on disk first, in case there is no time.
     pub(super) fn stop_jellyfin_at_exit(&mut self, busy: &Sender<()>) {
         let Some(mut j) = self.jellyfin.take() else { return };
         j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
-        let told = j.record(self.st.duration);
+        let told = self.write_record(&j, Some(busy.clone()));
         self.save_pending(&j.client, &j.report);
         let reporting = busy.clone();
         self.reports.stopped(&j.client, &j.report, false, move |known| {
-            if let Some(told) = told.filter(|_| known) {
+            if known && let Ok(told) = told.recv() {
                 told.settle();
             }
             drop(reporting);
@@ -1522,6 +1770,7 @@ mod tests {
             last_report: Instant::now(),
             last_pos: 0.,
             shown_segment: None,
+            skipped: Skipped::default(),
             trickplay: None,
             segments: Vec::new(),
             next_episode: None,
@@ -1575,6 +1824,40 @@ mod tests {
         assert_eq!(cache.get(&episode("x2", Some("s2"))), Some(false));
         cache.learn(&episode("film", None), true);
         assert_eq!(cache.get(&episode("film", None)), None);
+    }
+
+    #[test]
+    fn a_segment_is_skipped_by_itself_once() {
+        let at = |start_ticks| MediaSegment { kind: "Intro".into(), start_ticks, end_ticks: start_ticks + 10 };
+        let mut skipped = Skipped::default();
+        assert!(skipped.first_time(&at(100)));
+        assert!(!skipped.first_time(&at(100))); // gone back into it
+        assert!(skipped.first_time(&at(900)));
+    }
+
+    #[test]
+    fn subtitles_are_cycled_through_then_turned_off() {
+        assert_eq!(next_sub(&[2, 3], None), Some(2));
+        assert_eq!(next_sub(&[2, 3], Some(2)), Some(3));
+        assert_eq!(next_sub(&[2, 3], Some(3)), None);
+        assert_eq!(next_sub(&[2, 3], Some(9)), Some(2)); // no longer there
+        assert_eq!(next_sub(&[], None), None);
+    }
+
+    #[test]
+    fn the_subtitle_chosen_counts_before_it_is_loaded() {
+        let j = playback(None, None, SubChoice::Track(3));
+        assert_eq!(j.chosen_sub(&[]), Some(3));
+        assert_eq!(playback(None, None, SubChoice::Off).chosen_sub(&[sub_track(1, true)]), None);
+        assert_eq!(playback(None, None, SubChoice::Auto).chosen_sub(&[sub_track(1, true)]), Some(2));
+    }
+
+    #[test]
+    fn the_previous_episode_is_the_one_before_in_the_season() {
+        let season = || ["a", "b", "c"].map(|id| Item { id: id.into(), ..Default::default() }).to_vec();
+        assert_eq!(episode_before(season(), "c").map(|e| e.id).as_deref(), Some("b"));
+        assert!(episode_before(season(), "a").is_none());
+        assert!(episode_before(season(), "x").is_none());
     }
 
     #[test]

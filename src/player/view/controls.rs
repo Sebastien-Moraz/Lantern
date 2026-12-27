@@ -151,7 +151,7 @@ impl Player {
     }
 
     pub(super) fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let v = if self.st.muted { 0. } else { (self.st.volume / 100.).clamp(0., 1.) as f32 };
+        let v = if self.st.muted { 0. } else { (self.st.volume / VOLUME_MAX).clamp(0., 1.) as f32 };
         let record = self.vol_bounds.clone();
         let w = self.vol_bounds.get().size.width;
         div()
@@ -175,7 +175,7 @@ impl Player {
                         cx.listener(|this, e: &MouseDownEvent, _, cx| {
                             this.dragging_volume = true;
                             let f = Self::fraction_at(this.vol_bounds.get(), e.position.x);
-                            this.set_volume(f as f64 * 100., cx);
+                            this.set_volume(f as f64 * VOLUME_MAX, cx);
                         }),
                     )
                     .child(canvas(move |b, _, _| record.set(b), |_, _, _, _| {}).absolute().size_full())
@@ -189,6 +189,16 @@ impl Player {
                             .rounded(px(2.))
                             .bg(white().opacity(0.26)),
                     )
+                    // 100 %: amplified beyond
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(17.))
+                            .left(relative((100. / VOLUME_MAX) as f32))
+                            .w(px(1.))
+                            .h(px(10.))
+                            .bg(white().opacity(0.4)),
+                    )
                     .child(div().absolute().left_0().top(px(20.)).h(px(4.)).w(relative(v)).rounded(px(2.)).bg(white()))
                     .child(
                         div().absolute().top(px(16.)).left(w * v - px(6.)).size(px(12.)).rounded(px(6.)).bg(white()),
@@ -198,8 +208,13 @@ impl Player {
 
     pub(super) fn bottom_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = &self.st;
-        let subs_on = self.tracks.iter().any(|t| t.kind == TrackKind::Sub && t.selected);
-        let has_subs = self.tracks.iter().any(|t| t.kind == TrackKind::Sub);
+        let (has_subs, subs_on) = if self.jellyfin.is_some() {
+            let (choices, current) = self.jellyfin_subs();
+            (!choices.is_empty(), current.is_some())
+        } else {
+            let mut subs = self.tracks.iter().filter(|t| t.kind == TrackKind::Sub).peekable();
+            (subs.peek().is_some(), subs.any(|t| t.selected))
+        };
         let time = if self.show_remaining && st.duration > 0. {
             format!("-{} / {}", fmt_time(st.duration - st.pos), fmt_time(st.duration))
         } else {
@@ -282,7 +297,11 @@ impl Player {
                     })
                     .child(icon_button_on("settings", Icon::Settings, true, self.menu != Menu::Closed).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.menu = if this.menu == Menu::Closed { Menu::Main } else { Menu::Closed };
+                            if this.menu == Menu::Closed {
+                                this.menu = Menu::Main;
+                            } else {
+                                this.close_menu();
+                            }
                             this.available_shaders = shaders::available();
                             if let Some(m) = &this.mpv {
                                 this.tracks = m.tracks();

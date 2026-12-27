@@ -1,6 +1,7 @@
 //! App directories: the XDG standard on Linux, the user profile on Windows.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const APP: &str = "lantern";
 /// Name of the directories before the app was called Lantern.
@@ -33,19 +34,24 @@ fn xdg(var: &str, _fallback: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os(base)?).join("Lantern"))
 }
 
+// (looked up once: some are asked for on every frame, by the shaders menu)
+
 /// Cache (catalog images): `~/.cache/lantern`.
 pub fn cache_dir() -> Option<PathBuf> {
-    xdg("XDG_CACHE_HOME", ".cache")
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| xdg("XDG_CACHE_HOME", ".cache")).clone()
 }
 
 /// Persistent state (recents, chosen shaders): `~/.local/state/lantern`.
 pub fn state_dir() -> Option<PathBuf> {
-    xdg("XDG_STATE_HOME", ".local/state")
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| xdg("XDG_STATE_HOME", ".local/state")).clone()
 }
 
 /// Data (extracted shaders): `~/.local/share/lantern`.
 pub fn data_dir() -> Option<PathBuf> {
-    xdg("XDG_DATA_HOME", ".local/share")
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| xdg("XDG_DATA_HOME", ".local/share")).clone()
 }
 
 /// The user's data directory, shared by all apps (`~/.local/share`):

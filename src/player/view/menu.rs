@@ -6,6 +6,15 @@ use crate::i18n::tr;
 use crate::keys::Shortcut;
 
 impl Player {
+    /// Closes the menu, if it is open. It goes away from under the mouse without a word: the
+    /// controls would be believed hovered, and never hide again.
+    pub(in crate::player) fn close_menu(&mut self) {
+        if self.menu != Menu::Closed {
+            self.menu = Menu::Closed;
+            self.hovering_controls = false;
+        }
+    }
+
     pub(super) fn settings_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |id: SharedString| {
             div()
@@ -89,7 +98,7 @@ impl Player {
                 };
                 let stats_row = item("m-stats".into())
                     .on_click(cx.listener(|this, _, w, cx| {
-                        this.menu = Menu::Closed;
+                        this.close_menu();
                         this.toggle_stats(&ToggleStats, w, cx);
                     }))
                     .child(icon(Icon::Stats, 20.))
@@ -300,7 +309,7 @@ impl Player {
                     v.push(
                         item(format!("chapter-{i}").into())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = Menu::Closed;
+                                this.close_menu();
                                 this.seek_to_chapter(i, cx);
                             }))
                             .when(on, |d| d.font_weight(FontWeight::BOLD))
@@ -329,7 +338,7 @@ impl Player {
                         item("m-leave-group".into())
                             .mt(px(6.))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = Menu::Closed;
+                                this.close_menu();
                                 this.leave_group(cx);
                             }))
                             .child(icon(Icon::Close, 20.))
@@ -347,7 +356,7 @@ impl Player {
                         item(format!("speed-{i}").into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_speed(s, cx);
-                                this.menu = Menu::Closed;
+                                this.close_menu();
                                 cx.notify();
                             }))
                             .child(check(on))
@@ -521,7 +530,7 @@ impl Player {
                                     m.set_string("sid", "no");
                                     this.tracks = m.tracks();
                                 }
-                                this.menu = Menu::Closed;
+                                this.close_menu();
                                 cx.notify();
                             }))
                             .child(check(none))
@@ -548,7 +557,7 @@ impl Player {
                                     m.set_string(prop, &id.to_string());
                                     this.tracks = m.tracks();
                                 }
-                                this.menu = Menu::Closed;
+                                this.close_menu();
                                 cx.notify();
                             }))
                             .child(check(t.selected))

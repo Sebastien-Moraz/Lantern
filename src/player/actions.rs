@@ -45,12 +45,29 @@ impl Player {
             // (the group is not dragged along with the bar: only where it is released counts)
             if !fast {
                 self.ask_seek(f as f64 * self.st.duration);
+                self.hold_seek(f as f64 * self.st.duration);
             }
             return;
+        }
+        if !fast {
+            self.hold_seek(f as f64 * self.st.duration);
         }
         if let Some(m) = &self.mpv {
             m.seek_percent(f as f64 * 100., fast);
         }
+    }
+
+    /// The position shown is `secs` until mpv is there (or `SEEK_HOLD`). To be called right
+    /// before asking mpv, or the group, for the seek.
+    pub(super) fn hold_seek(&mut self, secs: f64) {
+        let Some(m) = &self.mpv else { return };
+        let duration = self.st.duration;
+        if self.st.idle || duration <= 0. {
+            return;
+        }
+        let target = secs.clamp(0., duration);
+        self.seek_hold = Some(SeekHold { target, restart_gen: m.state().restart_gen, at: Instant::now() });
+        self.st.pos = target;
     }
 
     pub(super) fn fraction_at(bounds: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -62,7 +79,7 @@ impl Player {
 
     pub(super) fn set_volume(&mut self, v: f64, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
-            let v = v.clamp(0., 130.);
+            let v = v.clamp(0., VOLUME_MAX);
             m.set_f64("volume", v);
             if v > 0. {
                 m.set_flag("mute", false);
@@ -120,12 +137,47 @@ impl Player {
         }
     }
 
+    /// Is there something for the "next" and "previous" media keys?
+    pub(super) fn neighbours(&self) -> (bool, bool) {
+        if self.st.idle {
+            return (false, false);
+        }
+        let chapters = !self.chapters().is_empty();
+        let j = self.jellyfin.as_ref();
+        let next = j.is_some_and(|j| j.next_episode.is_some());
+        (next || chapters, j.is_some_and(|j| j.item.kind == "Episode") || chapters)
+    }
+
+    /// "Next" media key: next episode, otherwise next chapter.
+    pub(super) fn go_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.st.idle {
+            return;
+        }
+        match self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
+            Some(next) => self.play_next_episode(next, false, window, cx),
+            None => self.jump_chapter(next_chapter, cx),
+        }
+    }
+
+    /// "Previous" media key: previous episode (start of this one first, if it is under way),
+    /// otherwise previous chapter.
+    pub(super) fn go_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.st.idle {
+            return;
+        }
+        if self.jellyfin.as_ref().is_some_and(|j| j.item.kind == "Episode") {
+            self.play_previous_episode(window, cx);
+        } else {
+            self.jump_chapter(previous_chapter, cx);
+        }
+    }
+
     /// Goes to a position (seconds), with the group if there is one.
     pub(super) fn seek_to(&mut self, secs: f64) {
-        if !self.ask_seek(secs)
-            && let Some(m) = &self.mpv
-        {
-            let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute"]);
+        let grouped = self.ask_seek(secs);
+        self.hold_seek(secs);
+        if !grouped && let Some(m) = &self.mpv {
+            let _ = m.command_async(&["seek", &format!("{secs:.3}"), "absolute"]);
         }
     }
 
@@ -155,10 +207,13 @@ impl Player {
             return;
         }
         if self.follows_group() {
-            self.ask_seek(self.seek_base() + secs);
+            let target = self.seek_base() + secs;
+            self.ask_seek(target);
+            self.hold_seek(target);
             self.flash(if secs < 0. { Flash::Back } else { Flash::Fwd }, cx);
             self.poke(cx);
-        } else if let Some(m) = &self.mpv {
+        } else if let Some(m) = self.mpv.clone() {
+            self.hold_seek(self.st.pos + secs);
             m.seek_relative(secs);
             self.flash(if secs < 0. { Flash::Back } else { Flash::Fwd }, cx);
             self.poke(cx);
@@ -173,9 +228,8 @@ impl Player {
     pub(super) fn seek_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(start) = self.chapters().get(index).map(Chapter::start_secs) else { return };
         let label = chapter_label(self.chapters(), index);
+        // (the position changes at once: pressing again before mpv is there goes one further)
         self.seek_to(start);
-        // (at once: pressing again before mpv is there goes one chapter further)
-        self.st.pos = start;
         self.osd(label, cx);
         self.poke(cx);
     }
@@ -210,7 +264,7 @@ impl Player {
 
     /// "Recommencer depuis le début" (menu).
     pub(super) fn restart(&mut self, cx: &mut Context<Self>) {
-        self.menu = Menu::Closed;
+        self.close_menu();
         self.seek_to(0.);
         self.osd(tr("Depuis le début", "From the beginning"), cx);
         cx.notify();
@@ -255,7 +309,11 @@ impl Player {
     }
 
     pub(super) fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_help {
+        if self.error.is_some() {
+            self.error = None;
+            self.retry = None;
+            cx.notify();
+        } else if self.show_help {
             self.show_help = false;
             cx.notify();
         } else if self.st.idle && self.browser.update(cx, |b, cx| b.close_filters(cx)) {
@@ -264,7 +322,7 @@ impl Player {
             // catalogue: previous page
             self.browser.update(cx, |b, cx| b.back(cx));
         } else if self.menu != Menu::Closed {
-            self.menu = Menu::Closed;
+            self.close_menu();
             cx.notify();
         } else if window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -272,10 +330,8 @@ impl Player {
     }
 
     pub(super) fn cycle_subs(&mut self, _: &CycleSubs, window: &mut Window, cx: &mut Context<Self>) {
-        if self.jellyfin.as_ref().is_some_and(|j| j.is_burned()) {
-            // drawn into the picture: mpv has nothing to cycle, the next state is "off"
-            self.select_jellyfin_track(TrackKind::Sub, None, window, cx);
-            return;
+        if self.jellyfin.is_some() {
+            return self.cycle_jellyfin_subs(window, cx);
         }
         let Some(m) = &self.mpv else { return };
         let _ = m.command(&["cycle", "sub"]);
@@ -334,8 +390,8 @@ impl Player {
     pub(super) fn toggle_stats(&mut self, _: &ToggleStats, window: &mut Window, cx: &mut Context<Self>) {
         self.show_stats = !self.show_stats;
         if self.show_stats {
-            self.stat_sample = None;
-            self.update_stats(window);
+            self.restart_stats();
+            self.update_stats(window, cx);
         }
         cx.notify();
     }
@@ -343,7 +399,7 @@ impl Player {
     /// Opens or closes the list of keyboard shortcuts.
     pub(super) fn toggle_help(&mut self, _: &ShowHelp, _: &mut Window, cx: &mut Context<Self>) {
         self.show_help = !self.show_help;
-        self.menu = Menu::Closed;
+        self.close_menu();
         cx.notify();
     }
 
@@ -391,7 +447,7 @@ impl Player {
             }
         } else if self.dragging_volume {
             let f = Self::fraction_at(self.vol_bounds.get(), e.position.x);
-            self.set_volume(f as f64 * 100., cx);
+            self.set_volume(f as f64 * VOLUME_MAX, cx);
         }
     }
 
@@ -412,7 +468,6 @@ impl Player {
     pub(super) fn on_global_mouse_up(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some(f) = self.scrubbing.take() {
             self.seek_to_fraction(f, false); // exact position on release
-            self.st.pos = f as f64 * self.st.duration;
             // released outside the bar (dragged past one end): the bar is no longer hovered
             // and will not report it, so the preview must disappear here
             if !self.seek_bounds.get().contains(&e.position) {

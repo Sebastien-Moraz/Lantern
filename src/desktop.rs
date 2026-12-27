@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use zbus::blocking::Connection;
@@ -63,10 +64,32 @@ impl Root {
     }
 }
 
+/// What the desktop asks for, left to the interface.
+pub enum Ask {
+    /// Play a file or an address.
+    Open(String),
+    /// Media keys: another episode or chapter.
+    Next,
+    Previous,
+}
+
+/// Is there something next, or previous? (told by the interface)
+#[derive(Default)]
+struct Neighbours {
+    next: AtomicBool,
+    previous: AtomicBool,
+}
+
+impl Neighbours {
+    fn get(&self) -> (bool, bool) {
+        (self.next.load(Ordering::Relaxed), self.previous.load(Ordering::Relaxed))
+    }
+}
+
 struct Player {
     mpv: Arc<Mpv>,
-    /// Hands a file or an address to the interface, which plays it.
-    open: Box<dyn Fn(String) + Send + Sync>,
+    neighbours: Arc<Neighbours>,
+    ask: Box<dyn Fn(Ask) + Send + Sync>,
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
@@ -83,8 +106,12 @@ impl Player {
     fn stop(&self) {
         self.mpv.set_flag("pause", true);
     }
-    fn next(&self) {}
-    fn previous(&self) {}
+    fn next(&self) {
+        (self.ask)(Ask::Next);
+    }
+    fn previous(&self) {
+        (self.ask)(Ask::Previous);
+    }
     /// `offset` in microseconds.
     fn seek(&self, offset: i64) {
         self.mpv.seek_from_desktop(self.mpv.state().pos + offset as f64 / 1e6);
@@ -95,7 +122,7 @@ impl Player {
         }
     }
     fn open_uri(&self, uri: &str) {
-        (self.open)(uri.to_string());
+        (self.ask)(Ask::Open(uri.to_string()));
     }
 
     #[zbus(signal)]
@@ -174,11 +201,11 @@ impl Player {
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        false
+        self.neighbours.get().0
     }
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        false
+        self.neighbours.get().1
     }
     #[zbus(property)]
     fn can_play(&self) -> bool {
@@ -210,19 +237,30 @@ enum Msg {
 /// Handle to the D-Bus thread.
 pub struct Desktop {
     tx: Sender<Msg>,
+    neighbours: Arc<Neighbours>,
 }
 
 impl Desktop {
     /// Starts the thread. Without a session bus, the integration is simply absent.
-    /// `open` is called from it when the desktop asks for a file or an address to be played.
-    pub fn start(mpv: Arc<Mpv>, open: impl Fn(String) + Send + Sync + 'static) -> Self {
+    /// `ask` is called from another thread with what the desktop asks for.
+    pub fn start(mpv: Arc<Mpv>, ask: impl Fn(Ask) + Send + Sync + 'static) -> Self {
         let (tx, rx) = channel();
+        let neighbours = Arc::new(Neighbours::default());
+        let known = neighbours.clone();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || {
-            if let Err(e) = run(mpv, Box::new(open), rx) {
+            if let Err(e) = run(mpv, Box::new(ask), known, rx) {
                 eprintln!("Desktop integration (D-Bus) unavailable: {e}");
             }
         });
-        Self { tx }
+        Self { tx, neighbours }
+    }
+    /// Is there something for the "next" and "previous" keys? Called often: only a change counts.
+    pub fn can_go(&self, next: bool, previous: bool) {
+        if self.neighbours.get() != (next, previous) {
+            self.neighbours.next.store(next, Ordering::Relaxed);
+            self.neighbours.previous.store(previous, Ordering::Relaxed);
+            self.update();
+        }
     }
     pub fn update(&self) {
         let _ = self.tx.send(Msg::Update);
@@ -232,16 +270,22 @@ impl Desktop {
     }
 }
 
-fn run(mpv: Arc<Mpv>, open: Box<dyn Fn(String) + Send + Sync>, rx: Receiver<Msg>) -> zbus::Result<()> {
+fn run(
+    mpv: Arc<Mpv>,
+    ask: Box<dyn Fn(Ask) + Send + Sync>,
+    neighbours: Arc<Neighbours>,
+    rx: Receiver<Msg>,
+) -> zbus::Result<()> {
     let conn = zbus::blocking::connection::Builder::session()?
         .name(BUS_NAME)?
         .serve_at(PATH, Root)?
-        .serve_at(PATH, Player { mpv: mpv.clone(), open })?
+        .serve_at(PATH, Player { mpv: mpv.clone(), neighbours: neighbours.clone(), ask })?
         .build()?;
     let iface = conn.object_server().interface::<_, Player>(PATH)?;
     let emitter = iface.signal_emitter().clone();
 
     let mut last = mpv.state();
+    let mut last_neighbours = (false, false);
     let mut inhibit: Option<u32> = None;
     while let Ok(msg) = rx.recv() {
         let st = mpv.state();
@@ -251,6 +295,7 @@ fn run(mpv: Arc<Mpv>, open: Box<dyn Fn(String) + Send + Sync>, rx: Receiver<Msg>
             }
             Msg::Update => {
                 let p = iface.get();
+                let around = neighbours.get();
                 zbus::block_on(async {
                     if (st.idle, st.paused) != (last.idle, last.paused) {
                         let _ = p.playback_status_changed(&emitter).await;
@@ -266,7 +311,14 @@ fn run(mpv: Arc<Mpv>, open: Box<dyn Fn(String) + Send + Sync>, rx: Receiver<Msg>
                     if st.speed != last.speed {
                         let _ = p.rate_changed(&emitter).await;
                     }
+                    if around.0 != last_neighbours.0 {
+                        let _ = p.can_go_next_changed(&emitter).await;
+                    }
+                    if around.1 != last_neighbours.1 {
+                        let _ = p.can_go_previous_changed(&emitter).await;
+                    }
                 });
+                last_neighbours = around;
             }
         }
         // inhibit sleep as long as a video is playing

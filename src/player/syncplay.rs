@@ -26,6 +26,22 @@ const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time given to the server to launch a title asked for the group.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Speed that makes up for `drift` (seconds behind the group, negative: ahead), `speed` being
+/// the current one. In steps, held until the drift is well below what started them: each
+/// change costs a call to mpv, which adapts its sound to it. (5 % is not heard)
+fn catch_up_speed(drift: f64, speed: f64) -> f64 {
+    let late = drift.abs();
+    let current = if (speed - 1.) * drift > 0. { (speed - 1.).abs() } else { 0. };
+    let step = if late > 0.4 || current > 0.03 && late > 0.15 {
+        0.05
+    } else if late > 0.12 || current > 0. && late > 0.03 {
+        0.02
+    } else {
+        return 1.;
+    };
+    if drift > 0. { 1. + step } else { 1. - step }
+}
+
 /// Does this player play what the group plays?
 #[derive(Clone, Copy, PartialEq)]
 enum Follow {
@@ -67,6 +83,9 @@ pub(super) struct SyncPlay {
     /// Last position asked for: pressing the key again before the group is there goes further.
     asked_seek: Option<(f64, Instant)>,
     caught_up: Instant,
+    /// Speed mpv was given to catch up with the group. Kept here only: the interface and the
+    /// desktop see 1× (see `Mpv::follow_group`).
+    speed: f64,
     /// Number of the last command: one that waits for its moment is dropped by the next.
     command: u64,
 }
@@ -93,6 +112,7 @@ impl SyncPlay {
             stalled: None,
             asked_seek: None,
             caught_up: Instant::now(),
+            speed: 1.,
             command: 0,
         }
     }
@@ -113,6 +133,7 @@ impl SyncPlay {
         self.timeline = None;
         self.stalled = None;
         self.asked_seek = None;
+        self.speed = 1.;
         self.command += 1;
     }
 }
@@ -227,6 +248,7 @@ impl Player {
         s.waiting = Some(Waiting { restart_gen, since: Instant::now(), opening: true });
         self.st.paused = true;
         // (everyone at the same speed, changed only to catch up)
+        s.speed = 1.;
         m.set_f64("speed", 1.);
         m.follow_group(true);
     }
@@ -264,8 +286,8 @@ impl Player {
     /// mpv is on its own again.
     fn release_from_group(&mut self) {
         if let Some(m) = &self.mpv {
-            m.follow_group(false);
             m.set_f64("speed", 1.);
+            m.follow_group(false);
         }
     }
 
@@ -462,6 +484,9 @@ impl Player {
     fn pause_for_group(&mut self, paused: bool, cx: &mut Context<Self>) {
         if let Some(s) = &mut self.sync {
             s.guard.expect(paused, Instant::now());
+            if paused {
+                s.speed = 1.;
+            }
         }
         if paused && let Some(m) = &self.mpv {
             m.set_f64("speed", 1.);
@@ -470,13 +495,13 @@ impl Player {
     }
 
     fn seek_for_group(&mut self, secs: f64, cx: &mut Context<Self>) {
-        let Some(m) = &self.mpv else { return };
+        let Some(m) = self.mpv.clone() else { return };
+        self.hold_seek(secs);
         // exact: the server sends back a player that is half a second away
-        let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute+exact"]);
+        let _ = m.command_async(&["seek", &format!("{secs:.3}"), "absolute+exact"]);
         if let Some(s) = &mut self.sync {
             s.caught_up = Instant::now();
         }
-        self.st.pos = secs;
         self.poke(cx);
     }
 
@@ -566,9 +591,12 @@ impl Player {
         if clock < t.at + 500 || (state.duration > 0. && target > state.duration - 2.) {
             return;
         }
-        match correction(target - state.pos, state.speed) {
-            Correction::Speed(speed) => {
-                if (speed - state.speed).abs() > 1e-3 {
+        let drift = target - state.pos;
+        match correction(drift, s.speed) {
+            Correction::Speed(_) => {
+                let speed = catch_up_speed(drift, s.speed);
+                if speed != s.speed {
+                    s.speed = speed;
                     m.set_f64("speed", speed);
                 }
             }
@@ -581,6 +609,39 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catching_up_goes_by_steps_that_are_held() {
+        // starts beyond 0.12 s, and faster when far
+        assert_eq!(catch_up_speed(0.1, 1.), 1.);
+        assert_eq!(catch_up_speed(0.2, 1.), 1.02);
+        assert_eq!(catch_up_speed(-0.2, 1.), 0.98);
+        assert_eq!(catch_up_speed(1., 1.), 1.05);
+        assert_eq!(catch_up_speed(-1., 1.), 0.95);
+        // held below what started it
+        assert_eq!(catch_up_speed(0.3, 1.05), 1.05);
+        assert_eq!(catch_up_speed(0.1, 1.05), 1.02);
+        assert_eq!(catch_up_speed(0.05, 1.02), 1.02);
+        assert_eq!(catch_up_speed(0.02, 1.02), 1.);
+        // past the group: not dragged on in the wrong direction
+        assert_eq!(catch_up_speed(-0.05, 1.02), 1.);
+        assert_eq!(catch_up_speed(-0.2, 1.02), 0.98);
+    }
+
+    #[test]
+    fn a_drift_is_made_up_for_with_few_changes_of_speed() {
+        let (mut drift, mut speed, mut changes) = (0.8f64, 1f64, 0);
+        for i in 0..400 {
+            // (the position is measured to a frame or so)
+            let measured = drift + if i % 2 == 0 { 0.02 } else { -0.02 };
+            let next = catch_up_speed(measured, speed);
+            changes += (next != speed) as u32;
+            speed = next;
+            drift -= (speed - 1.) * 0.15;
+        }
+        assert_eq!((speed, changes), (1., 3)); // 1.05, 1.02, 1
+        assert!(drift.abs() < 0.12);
+    }
 
     #[test]
     fn only_the_leader_of_a_group_goes_on_by_itself() {

@@ -132,6 +132,24 @@ struct Renderer {
     last_target: u64,
     /// Size of the video when it was last drawn (see `Shared::video_size`).
     last_size: u64,
+    /// Buffers of the frames the interface had no time to show, used again for the next ones.
+    /// (those it shows belong to GPUI from then on, which does not give them back)
+    spare: Vec<Vec<u8>>,
+}
+
+/// Buffers kept: the frame being drawn and the one waiting for the interface.
+const SPARE_BUFFERS: usize = 2;
+
+/// Buffer of `len` bytes, among `spare` if there is one. Its content is to be overwritten.
+fn take_buffer(spare: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+    spare.retain(|b| b.len() == len); // (the video area was resized)
+    spare.pop().unwrap_or_else(|| vec![0; len])
+}
+
+fn keep_buffer(spare: &mut Vec<Vec<u8>>, buffer: Vec<u8>) {
+    if spare.len() < SPARE_BUFFERS {
+        spare.push(buffer);
+    }
 }
 
 impl Renderer {
@@ -144,6 +162,7 @@ impl Renderer {
                 backend: Backend::Sw { scratch: Vec::new() },
                 last_target: 0,
                 last_size: 0,
+                spare: Vec::new(),
             });
         }
         let (ctx, backend, name) = create_render_context(handle, window)?;
@@ -151,7 +170,7 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         shared.direct.store(matches!(backend, Backend::Direct { .. }), Ordering::Relaxed);
         unsafe { mpv_render_context_set_update_callback(ctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
-        Ok(Self { ctx, backend, last_target: 0, last_size: 0 })
+        Ok(Self { ctx, backend, last_target: 0, last_size: 0, spare: Vec::new() })
     }
 
     /// Draws the current frame if mpv has a new one (or if the video area has changed).
@@ -243,7 +262,7 @@ impl Renderer {
         let h = ((dh * scale).round() as usize).max(2);
 
         let t0 = std::time::Instant::now();
-        let mut bgra = vec![0u8; w * h * 4];
+        let mut bgra = take_buffer(&mut self.spare, w * h * 4);
         let (t1, ok) = match &mut self.backend {
             #[cfg(target_os = "linux")]
             Backend::Direct { .. } => unreachable!(),
@@ -294,6 +313,7 @@ impl Renderer {
             }
         };
         if !ok {
+            keep_buffer(&mut self.spare, bgra);
             return;
         }
         force_opaque(&mut bgra);
@@ -306,7 +326,11 @@ impl Renderer {
             st.render_ms = (t1 - t0).as_secs_f32() * 1000.;
             st.copy_ms = (t2 - t1).as_secs_f32() * 1000.;
         }
-        *shared.latest_frame.lock().unwrap() = Some(VideoFrame { width: w as u32, height: h as u32, bgra });
+        let frame = VideoFrame { width: w as u32, height: h as u32, bgra };
+        let missed = shared.latest_frame.lock().unwrap().replace(frame);
+        if let Some(missed) = missed {
+            keep_buffer(&mut self.spare, missed.bgra);
+        }
         (shared.notify)(Change::Frame);
     }
 }
@@ -378,4 +402,24 @@ pub(super) fn render_loop(handle: Handle, window: Option<ParentWindow>, shared: 
     st.stopped = true;
     drop(st);
     shared.ctx_changed.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_used_again_for_a_frame_of_the_same_size() {
+        let mut spare = Vec::new();
+        let first = take_buffer(&mut spare, 64);
+        let address = first.as_ptr();
+        keep_buffer(&mut spare, first);
+        let again = take_buffer(&mut spare, 64);
+        assert_eq!(again.as_ptr(), address);
+        keep_buffer(&mut spare, again);
+        assert_eq!(take_buffer(&mut spare, 128).len(), 128);
+        assert!(spare.is_empty());
+        (0..5).for_each(|_| keep_buffer(&mut spare, vec![0; 8]));
+        assert_eq!(spare.len(), SPARE_BUFFERS);
+    }
 }

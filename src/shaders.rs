@@ -8,7 +8,8 @@
 //! libmpv does not load mpv's configuration and does not understand `~~/`.
 
 use crate::i18n::{Text, tr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub struct Preset {
     /// Identifies the preset, whatever the language.
@@ -199,21 +200,49 @@ include!(concat!(env!("OUT_DIR"), "/embedded_shaders.rs"));
 
 /// Directory where the embedded shaders are extracted (mpv needs real files):
 /// `$XDG_DATA_HOME/lantern/shaders`, by default `~/.local/share/…`.
-pub fn dir() -> Option<PathBuf> {
-    Some(crate::paths::data_dir()?.join("shaders"))
+pub fn dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| Some(crate::paths::data_dir()?.join("shaders"))).as_deref()
 }
+
+/// File of the shaders directory that tells which program extracted them.
+const STAMP: &str = ".stamp";
 
 /// Extracts the shaders embedded in the binary (only those missing or modified).
 pub fn install() -> Result<(), String> {
     let d = dir().ok_or("home directory not found")?;
-    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    for (name, data) in EMBEDDED {
+    install_into(d, EMBEDDED, &stamp()).map(|_| ())
+}
+
+/// Identifies this program: its version, and its file (which changes with each build).
+fn stamp() -> String {
+    let file = std::env::current_exe().and_then(std::fs::metadata).ok();
+    let built = file.as_ref().and_then(|f| f.modified().ok());
+    let built = built.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
+    format!("{} {} {built}", env!("CARGO_PKG_VERSION"), file.map_or(0, |f| f.len()))
+}
+
+/// Extracts `files` into `d`. If this program (`stamp`) already did, only looks at whether
+/// they are all there: their content is not read again. Returns `true` if it was.
+fn install_into(d: &Path, files: &[(&str, &[u8])], stamp: &str) -> Result<bool, String> {
+    let mark = d.join(STAMP);
+    let there = |(name, data): &(&str, &[u8])| {
+        std::fs::metadata(d.join(name)).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+    };
+    if std::fs::read_to_string(&mark).is_ok_and(|s| s == stamp) && files.iter().all(there) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    // (interrupted from here on: everything is compared again at the next launch)
+    let _ = std::fs::remove_file(&mark);
+    for (name, data) in files {
         let path = d.join(name);
         if std::fs::read(&path).ok().as_deref() != Some(*data) {
             std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    Ok(())
+    let _ = std::fs::write(&mark, stamp);
+    Ok(true)
 }
 
 /// Full path of an embedded shader.
@@ -329,5 +358,32 @@ pub fn save(category: Category, list: &[String]) {
     if let Some(f) = category.file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, list.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaders_are_compared_again_only_for_another_program_or_a_missing_file() {
+        let d = std::env::temp_dir().join(format!("lantern-shaders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let files: &[(&str, &[u8])] = &[("a.glsl", b"aaaa"), ("b.glsl", b"bb")];
+        let read = |name: &str| std::fs::read(d.join(name)).unwrap();
+        assert_eq!(install_into(&d, files, "1"), Ok(true));
+        assert_eq!(read("a.glsl"), b"aaaa");
+        assert_eq!(install_into(&d, files, "1"), Ok(false));
+        // deleted, or cut short
+        std::fs::remove_file(d.join("a.glsl")).unwrap();
+        assert_eq!(install_into(&d, files, "1"), Ok(true));
+        std::fs::write(d.join("b.glsl"), b"b").unwrap();
+        assert_eq!(install_into(&d, files, "1"), Ok(true));
+        assert_eq!((read("a.glsl"), read("b.glsl")), (b"aaaa".to_vec(), b"bb".to_vec()));
+        // another version: same size, other content
+        let newer: &[(&str, &[u8])] = &[("a.glsl", b"AAAA"), ("b.glsl", b"bb")];
+        assert_eq!(install_into(&d, newer, "2"), Ok(true));
+        assert_eq!(read("a.glsl"), b"AAAA");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

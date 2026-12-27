@@ -3,8 +3,11 @@
 use super::*;
 use crate::i18n::{decimal, tr};
 
+/// Lines of the panel: name, value.
+pub(super) type Stats = Vec<(&'static str, String)>;
+
 /// Previous sample, used to compute rates (frames/s, CPU…).
-pub(super) struct StatSample {
+struct StatSample {
     at: Instant,
     mpv_frames: u64,
     redraws: u64,
@@ -80,16 +83,85 @@ fn cache_behind(m: &Mpv) -> f64 {
         .map_or(0., |(start, _)| pos - start)
 }
 
+/// What the interface knows, handed over with each measurement.
+struct StatContext {
+    redraws: u64,
+    fullscreen: bool,
+    /// Prints them to the terminal too.
+    log: bool,
+    /// Quality transcoded by the server, during Jellyfin playback.
+    jellyfin: Option<Option<String>>,
+    untitled: bool,
+    shaders: String,
+    audio_track: Option<String>,
+    sound: Option<(crate::audio::Sound, String)>,
+    spatial: bool,
+}
+
+/// Measures in the background: mpv, the graphics driver and the system all take their time.
+#[derive(Default)]
+pub(super) struct StatSampler {
+    /// GPU usage measurement, opened the first time the statistics are shown.
+    gpu: Option<Option<gpu::Gpu>>,
+    prev: Option<StatSample>,
+}
+
 impl Player {
-    /// Recomputes the statistics (about twice a second while they are displayed).
-    pub(super) fn update_stats(&mut self, window: &Window) {
-        let Some(m) = &self.mpv else { return };
+    /// The panel is opened: what was measured before says nothing about now.
+    pub(super) fn restart_stats(&mut self) {
+        if let Some(s) = &mut self.stat_sampler {
+            s.prev = None;
+        }
+    }
+
+    /// Asks for new statistics (about twice a second while they are displayed). They are
+    /// measured in the background, unless the previous ones still are.
+    pub(super) fn update_stats(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(m) = self.mpv.clone() else { return };
+        let Some(mut sampler) = self.stat_sampler.take() else { return };
+        let context = StatContext {
+            redraws: self.redraws,
+            fullscreen: window.is_fullscreen(),
+            log: self.log_stats,
+            jellyfin: self.jellyfin.as_ref().map(|j| j.transcoded.map(|q| q.label())),
+            untitled: self.st.title.is_empty(),
+            shaders: self.shaders_label(),
+            audio_track: if self.jellyfin.is_some() {
+                self.jellyfin_track_label(TrackKind::Audio)
+            } else {
+                self.tracks.iter().find(|t| t.kind == TrackKind::Audio && t.selected).map(|t| t.label.clone())
+            },
+            sound: self.sound_applied.clone(),
+            spatial: self.spatial_available,
+        };
+        cx.spawn(async move |this, cx| {
+            let measure = async move {
+                let stats = sampler.sample(&m, &context);
+                (sampler, stats)
+            };
+            let (sampler, stats) = cx.background_executor().spawn(measure).await;
+            let _ = this.update(cx, |this, cx| {
+                this.stat_sampler = Some(sampler);
+                if let Some(stats) = stats {
+                    this.stats = stats;
+                    if this.show_stats {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl StatSampler {
+    /// Nothing the first time: rates are between two measurements. (blocking)
+    fn sample(&mut self, m: &Mpv, context: &StatContext) -> Option<Stats> {
         let now = Instant::now();
         let rs = m.render_stats();
         let (rss, cpu_ticks, threads) = proc_self();
-        let prev =
-            self.stat_sample.replace(StatSample { at: now, mpv_frames: rs.frames, redraws: self.redraws, cpu_ticks });
-        let Some(prev) = prev else { return };
+        let redraws = context.redraws;
+        let prev = self.prev.replace(StatSample { at: now, mpv_frames: rs.frames, redraws, cpu_ticks })?;
         let dt = (now - prev.at).as_secs_f64().max(1e-3);
         let per_s = |a: u64, b: u64| a.saturating_sub(b) as f64 / dt;
         let clk = 100.; // sysconf(_SC_CLK_TCK) is 100 on Linux
@@ -130,15 +202,14 @@ impl Player {
                 parts.join(" · ")
             }
         };
-        let _ = window;
 
         // Playback: direct / transcoded / local file (never the URL: it contains the token)
-        let playback = match &self.jellyfin {
-            Some(j) => match j.transcoded {
-                Some(q) => trf!("Transcodée par le serveur · {}", "Transcoded by the server · {}", q.label()),
-                None => tr("Directe, sans transcodage", "Direct, no transcoding").into(),
-            },
-            None if self.st.title.is_empty() => tr("Fichier local", "Local file").into(),
+        let playback = match &context.jellyfin {
+            Some(Some(quality)) => {
+                trf!("Transcodée par le serveur · {quality}", "Transcoded by the server · {quality}")
+            }
+            Some(None) => tr("Directe, sans transcodage", "Direct, no transcoding").into(),
+            None if context.untitled => tr("Fichier local", "Local file").into(),
             None => trf!("Fichier local · {}", "Local file · {}", gs("filename")),
         };
         let fps = |f: f64| decimal(format!("{f:.3}").trim_end_matches('0').trim_end_matches('.').to_string());
@@ -153,15 +224,10 @@ impl Player {
         // (Windows direct mode: mpv draws by itself, the size is the one of its window)
         let (out_w, out_h) =
             if rs.width > 0 { (rs.width as i64, rs.height as i64) } else { (gi("osd-width"), gi("osd-height")) };
-        let output = format!("{out_w}×{out_h} · {}", self.shaders_label());
-        let audio_track = if self.jellyfin.is_some() {
-            self.jellyfin_track_label(TrackKind::Audio)
-        } else {
-            self.tracks.iter().find(|t| t.kind == TrackKind::Audio && t.selected).map(|t| t.label.clone())
-        };
+        let output = format!("{out_w}×{out_h} · {}", context.shaders);
         let audio = format!(
             "{} → {}",
-            audio_track.unwrap_or_else(|| trf!(
+            context.audio_track.clone().unwrap_or_else(|| trf!(
                 "{} {} canaux",
                 "{} {} channels",
                 gs("audio-codec-name"),
@@ -175,9 +241,9 @@ impl Player {
             }
         );
         // what the "Son" setting does to this track ("5.1(side) → casque spatialisé · nuit")
-        let sound = match &self.sound_applied {
+        let sound = match &context.sound {
             Some((sound, layout)) if !layout.is_empty() => {
-                let af = crate::audio::filters(*sound, layout, self.spatial_available);
+                let af = crate::audio::filters(*sound, layout, context.spatial);
                 let mut parts: Vec<&str> = Vec::new();
                 for (filter, what) in [
                     ("sofalizer", tr("casque spatialisé", "spatialized headphones")),
@@ -206,7 +272,7 @@ impl Player {
         };
         let gpu = format!("{gpu_line} · {decoding}");
 
-        let mut v: Vec<(&'static str, String)> = vec![
+        let mut v: Stats = vec![
             (tr("Lecture", "Playback"), playback),
             (tr("Vidéo", "Video"), video),
             (tr("Sortie", "Output"), output),
@@ -238,7 +304,7 @@ impl Player {
                 ),
             ),
         ];
-        if self.log_stats {
+        if context.log {
             // extra technical details, in the terminal only
             v.push((tr("Moteur", "Engine"), m.backend()));
             v.push((
@@ -249,14 +315,14 @@ impl Player {
                     rs.render_ms,
                     rs.copy_ms,
                     per_s(rs.frames, prev.mpv_frames),
-                    per_s(self.redraws, prev.redraws)
+                    per_s(redraws, prev.redraws)
                 ),
             ));
         }
         if cfg!(debug_assertions) {
             v.push(("Build", tr("debug (lent : utilise --release)", "debug (slow: use --release)").into()));
         }
-        if self.log_stats {
+        if context.log {
             let keys = [
                 tr("Lecture", "Playback"),
                 tr("Moteur", "Engine"),
@@ -268,8 +334,8 @@ impl Player {
             ];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
-            eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));
+            eprintln!("[stats] fullscreen={} | {}", context.fullscreen, line.join(" | "));
         }
-        self.stats = v;
+        Some(v)
     }
 }

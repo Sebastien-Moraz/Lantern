@@ -1,6 +1,7 @@
 //! The player: state, synchronisation with mpv, auto-hiding of the controls.
 //!
 //! - `actions`: commands (keyboard, mouse, menus);
+//! - `disk`: small writes, away from the interface's thread;
 //! - `jellyfin`: playback from a Jellyfin server and playback reporting;
 //! - `reports`: playback reports, sent in their order;
 //! - `stats`: statistics panel;
@@ -9,6 +10,7 @@
 //! - `view`: the interface.
 
 mod actions;
+mod disk;
 mod jellyfin;
 mod reports;
 mod stats;
@@ -17,7 +19,7 @@ mod trickplay;
 mod up_next;
 mod view;
 
-use stats::StatSample;
+use stats::{StatSampler, Stats};
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -34,7 +36,7 @@ use gpui::{
 
 use crate::icons::Icon;
 use crate::jellyfin::{Chapter, chapter_label, current_chapter, next_chapter, previous_chapter};
-use crate::mpv::{Change, Mpv, Track, TrackKind};
+use crate::mpv::{Change, Mpv, PlayerState, Track, TrackKind};
 use crate::ui::format::*;
 use crate::ui::theme;
 use crate::ui::widgets::*;
@@ -43,7 +45,7 @@ use crate::{desktop, gpu, shaders};
 
 pub use actions::*;
 
-/// Delay used to tell a single click from a double click on the video
+/// Delay used to tell a single click from a double click on the video, in a SyncPlay group
 /// (same value as GPUI on Linux, otherwise a slow double click would pause).
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Mouse inactivity delay before hiding the controls.
@@ -60,6 +62,11 @@ const RELEASE_RENDER_AFTER_TICKS: u32 = 30;
 const QUIT_DEADLINE: Duration = Duration::from_millis(1500);
 /// Time given to mpv to leave idle after a `loadfile`.
 const LOAD_GRACE: Duration = Duration::from_secs(2);
+
+/// After a seek, the position asked for is shown until mpv is there, for this long at most.
+const SEEK_HOLD: Duration = Duration::from_millis(1500);
+/// Loudest volume, in percent (keys, wheel and slider): mpv amplifies above 100.
+const VOLUME_MAX: f64 = 130.;
 
 const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -88,6 +95,22 @@ impl Status {
     /// Nothing to wait for but the sound.
     fn audio_only(&self) -> bool {
         self.loaded && !self.has_video
+    }
+}
+
+/// Seek in progress: mpv still gives the previous position for a moment.
+struct SeekHold {
+    target: f64,
+    /// mpv's `restart_gen` when it was asked.
+    restart_gen: u64,
+    at: Instant,
+}
+
+impl SeekHold {
+    fn over(&self, ps: &PlayerState, now: Instant) -> bool {
+        !ps.loaded
+            || ps.restart_gen != self.restart_gen && !ps.seeking
+            || now.saturating_duration_since(self.at) > SEEK_HOLD
     }
 }
 
@@ -134,8 +157,9 @@ pub struct Player {
     show_help: bool,
     /// Prints the stats to the terminal (PLAYER_STATS=1 environment variable).
     log_stats: bool,
-    stats: Vec<(&'static str, String)>,
-    stat_sample: Option<StatSample>,
+    stats: Stats,
+    /// `None` while it measures, in the background.
+    stat_sampler: Option<StatSampler>,
     ui_frames: u64,
     redraws: u64,
     mpv: Option<Arc<Mpv>>,
@@ -158,8 +182,13 @@ pub struct Player {
     hovering_controls: bool,
     /// The mouse has left the window: the controls hide immediately.
     mouse_outside: bool,
-    /// Deferred pause from a single click on the video (cancelled by a double click).
+    /// In a group: deferred pause from a single click on the video (cancelled by a double click).
     pending_click: Option<gpui::Task<()>>,
+    /// What a single click on the video has just changed (paused before it): undone if it
+    /// turns out to be a double click.
+    click_undo: Option<bool>,
+    /// Scrolling over the video, not enough yet for a step of volume.
+    volume_scroll: view::Notches,
 
     // --- seek bar / volume
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -167,6 +196,7 @@ pub struct Player {
     seek_hover_x: Option<Pixels>,
     /// Position (0..1) while the seek bar is being dragged.
     scrubbing: Option<f32>,
+    seek_hold: Option<SeekHold>,
     dragging_volume: bool,
 
     // --- visual feedback
@@ -176,8 +206,6 @@ pub struct Player {
 
     /// Button pressed on the top bar: the next move drags the window.
     should_move: bool,
-    /// GPU usage measurement, opened the first time the statistics are shown.
-    gpu: Option<Option<gpu::Gpu>>,
     /// MPRIS + sleep inhibition.
     desktop: Option<desktop::Desktop>,
     /// Jellyfin catalogue, shown when nothing is playing.
@@ -195,8 +223,12 @@ pub struct Player {
     play_seq: u64,
     /// `play_seq` of the playback whose stream is being asked of the server.
     opening: Option<u64>,
+    /// Next episode being prepared, or ready, while its card shows.
+    next_up: Option<jellyfin::NextUp>,
     /// Playback reports on their way to the server.
     reports: reports::Reports,
+    /// Progress of the downloaded titles, on its way to the disk.
+    disk: disk::Disk,
     /// Series known to be in an anime library, or not.
     anime: jellyfin::AnimeCache,
     /// `shutdown` has run: nothing is left to do but close.
@@ -253,16 +285,21 @@ impl Player {
             Err(e) => (None, Some(trf!("Impossible de démarrer mpv : {e}", "Could not start mpv: {e}").into())),
         };
 
-        let (open, mut to_open) = futures::channel::mpsc::unbounded::<String>();
+        let (ask, mut asked) = futures::channel::mpsc::unbounded::<desktop::Ask>();
         let desktop = mpv.clone().map(|m| {
-            desktop::Desktop::start(m, move |uri| {
-                let _ = open.unbounded_send(uri);
+            desktop::Desktop::start(m, move |a| {
+                let _ = ask.unbounded_send(a);
             })
         });
-        // a file or an address the desktop asks to play (MPRIS)
-        let opener = cx.spawn_in(window, async move |this, cx| {
-            while let Some(uri) = to_open.next().await {
-                if this.update_in(cx, |this, window, cx| this.load(&uri, window, cx)).is_err() {
+        // what the desktop asks for and mpv cannot do by itself (MPRIS)
+        let asker = cx.spawn_in(window, async move |this, cx| {
+            while let Some(a) = asked.next().await {
+                let r = this.update_in(cx, |this, window, cx| match a {
+                    desktop::Ask::Open(uri) => this.load(&uri, window, cx),
+                    desktop::Ask::Next => this.go_next(window, cx),
+                    desktop::Ask::Previous => this.go_previous(window, cx),
+                });
+                if r.is_err() {
                     break;
                 }
             }
@@ -375,7 +412,7 @@ impl Player {
             show_help: false,
             log_stats: std::env::var_os("PLAYER_STATS").is_some(),
             stats: Vec::new(),
-            stat_sample: None,
+            stat_sampler: Some(StatSampler::default()),
             ui_frames: 0,
             redraws: 0,
             mpv,
@@ -393,16 +430,18 @@ impl Player {
             hovering_controls: false,
             mouse_outside: false,
             pending_click: None,
+            click_undo: None,
+            volume_scroll: Default::default(),
             seek_bounds: Rc::default(),
             vol_bounds: Rc::default(),
             seek_hover_x: None,
             scrubbing: None,
+            seek_hold: None,
             dragging_volume: false,
             flash: None,
             flash_seq: 0,
             osd: None,
             should_move: false,
-            gpu: None,
             desktop,
             browser,
             jellyfin: None,
@@ -411,7 +450,9 @@ impl Player {
             preparing: false,
             play_seq: 0,
             opening: None,
+            next_up: None,
             reports: reports::Reports::new(),
+            disk: disk::Disk::new(),
             anime: Default::default(),
             closed: false,
             chained: false,
@@ -430,7 +471,7 @@ impl Player {
             idle_ticks: 0,
             images_to_drop: Vec::new(),
             ticks: 0,
-            _tasks: vec![frames, ticker, opener],
+            _tasks: vec![frames, ticker, asker],
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|a| a == "--fullscreen" || a == "-f") {
@@ -574,8 +615,11 @@ impl Player {
         }
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
-            self.update_stats(window);
-            changed |= self.show_stats;
+            self.update_stats(window, cx);
+        }
+        if let Some(d) = &self.desktop {
+            let (next, previous) = self.neighbours();
+            d.can_go(next, previous);
         }
 
         let visible = self.wants_controls();
@@ -609,9 +653,13 @@ impl Player {
         if !ps.idle || self.loading_since.is_some_and(|t| t.elapsed() > LOAD_GRACE) {
             self.loading_since = None;
         }
+        // the bar stays where the seek leads, rather than going back until mpv is there
+        if self.seek_hold.as_ref().is_some_and(|h| h.over(&ps, Instant::now())) {
+            self.seek_hold = None;
+        }
         let mut st = Status {
             idle: ps.idle && self.loading_since.is_none() && !self.preparing,
-            pos: ps.pos,
+            pos: self.seek_hold.as_ref().map_or(ps.pos, |h| h.target),
             duration: ps.duration,
             paused: ps.paused,
             volume: ps.volume,
@@ -668,6 +716,7 @@ impl Player {
             self.tracks_gen = ps.tracks_gen;
             self.tracks = m.tracks();
             st.has_video = m.has_video();
+            self.settle_subtitle(&m);
         }
         // sound processing: follows the setting and the channels of the track being played
         let sound = (crate::prefs::sound(), ps.audio_layout);
@@ -687,7 +736,8 @@ impl Player {
         // back cache: recomputed for each file, then every ~5 s (estimated bitrate)
         if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
             self.file_gen = ps.file_gen;
-            m.limit_back_cache();
+            let m = m.clone();
+            cx.background_executor().spawn(async move { m.limit_back_cache() }).detach();
         }
         if st == self.st {
             return false;
@@ -745,7 +795,7 @@ impl Player {
                 self.retry = Some(Retry::Local(source.to_string()));
             }
         }
-        self.menu = Menu::Closed;
+        self.close_menu();
         self.poke(cx);
         cx.notify();
     }
@@ -800,6 +850,7 @@ impl Player {
     pub(super) fn mark_loading(&mut self) {
         self.st.idle = false;
         self.idle_ticks = 0;
+        self.seek_hold = None;
         self.loading_since = Some(Instant::now());
     }
 
@@ -840,7 +891,7 @@ impl Player {
                 j.last_pos = end;
             }
         }
-        let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
+        let start = jellyfin::start_of(&next);
         self.play_jellyfin(next, None, start, window, cx);
         // (the group's next title comes from the server: the catalogue shows meanwhile)
         !grouped
@@ -901,6 +952,19 @@ mod tests {
         assert_eq!(idle_ticks(29, true, false), RELEASE_RENDER_AFTER_TICKS);
         assert_eq!(idle_ticks(29, true, true), 0);
         assert_eq!(idle_ticks(29, false, false), 0);
+    }
+
+    #[test]
+    fn a_seek_is_shown_until_mpv_is_there() {
+        let t = Instant::now();
+        let h = SeekHold { target: 60., restart_gen: 4, at: t };
+        let ps = PlayerState { loaded: true, restart_gen: 4, seeking: true, ..Default::default() };
+        assert!(!h.over(&ps, t));
+        assert!(!h.over(&PlayerState { seeking: false, ..ps.clone() }, t)); // not started yet
+        assert!(!h.over(&PlayerState { restart_gen: 5, ..ps.clone() }, t)); // an earlier one ended
+        assert!(h.over(&PlayerState { restart_gen: 5, seeking: false, ..ps.clone() }, t));
+        assert!(h.over(&PlayerState { loaded: false, ..ps.clone() }, t));
+        assert!(h.over(&ps, t + SEEK_HOLD + Duration::from_millis(1)));
     }
 
     #[test]

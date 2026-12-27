@@ -22,6 +22,8 @@ pub(super) const MPV_FORMAT_STRING: c_int = 1;
 pub(super) const MPV_FORMAT_FLAG: c_int = 3;
 pub(super) const MPV_FORMAT_INT64: c_int = 4;
 pub(super) const MPV_FORMAT_DOUBLE: c_int = 5;
+pub(super) const MPV_FORMAT_NODE: c_int = 6;
+pub(super) const MPV_FORMAT_NODE_ARRAY: c_int = 7;
 
 pub(super) const PARAM_INVALID: c_int = 0;
 pub(super) const PARAM_API_TYPE: c_int = 1;
@@ -33,6 +35,26 @@ pub(super) const PARAM_SW_FORMAT: c_int = 18;
 pub(super) const PARAM_SW_STRIDE: c_int = 19;
 pub(super) const PARAM_SW_POINTER: c_int = 20;
 pub(super) const UPDATE_FRAME: u64 = 1;
+
+/// `union` of `mpv_node`: only what a list of strings needs.
+#[repr(C)]
+pub(super) union MpvNodeValue {
+    pub(super) string: *const c_char,
+    pub(super) list: *mut MpvNodeList,
+    /// (the size of the union, on every platform)
+    pub(super) int64: i64,
+}
+#[repr(C)]
+pub(super) struct MpvNode {
+    pub(super) u: MpvNodeValue,
+    pub(super) format: c_int,
+}
+#[repr(C)]
+pub(super) struct MpvNodeList {
+    pub(super) num: c_int,
+    pub(super) values: *mut MpvNode,
+    pub(super) keys: *mut *mut c_char,
+}
 
 #[repr(C)]
 pub(super) struct MpvEvent {
@@ -56,6 +78,7 @@ pub(super) struct MpvEventEndFile {
 pub(super) const END_FILE_EOF: c_int = 0;
 pub(super) const END_FILE_ERROR: c_int = 4;
 pub(super) const EVENT_SHUTDOWN: c_int = 1;
+pub(super) const EVENT_COMMAND_REPLY: c_int = 5;
 pub(super) const EVENT_END_FILE: c_int = 7;
 pub(super) const EVENT_FILE_LOADED: c_int = 8;
 pub(super) const EVENT_PLAYBACK_RESTART: c_int = 21;

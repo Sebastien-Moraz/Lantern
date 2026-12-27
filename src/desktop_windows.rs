@@ -22,14 +22,22 @@ enum Msg {
     Update,
 }
 
+/// What the desktop asks for, left to the interface. (nothing on Windows: mpv handles the
+/// media keys by itself)
+#[allow(dead_code)]
+pub enum Ask {
+    Open(String),
+    Next,
+    Previous,
+}
+
 /// Handle to the desktop thread.
 pub struct Desktop {
     tx: Sender<Msg>,
 }
 
 impl Desktop {
-    /// (`open`: nothing asks for a file to be played on Windows)
-    pub fn start(mpv: Arc<Mpv>, _open: impl Fn(String) + Send + Sync + 'static) -> Self {
+    pub fn start(mpv: Arc<Mpv>, _ask: impl Fn(Ask) + Send + Sync + 'static) -> Self {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || run(mpv, rx));
         Self { tx }
@@ -38,6 +46,7 @@ impl Desktop {
         let _ = self.tx.send(Msg::Update);
     }
     pub fn seeked(&self) {}
+    pub fn can_go(&self, _next: bool, _previous: bool) {}
 }
 
 fn run(mpv: Arc<Mpv>, rx: Receiver<Msg>) {

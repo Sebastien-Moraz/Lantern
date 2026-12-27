@@ -74,6 +74,9 @@ pub struct Gpu {
     src: Source,
 }
 
+// NVML can be called from any thread, and its device handles belong to none.
+unsafe impl Send for Gpu {}
+
 impl Gpu {
     pub fn open() -> Option<Self> {
         Self::open_nvml().or_else(Self::open_sysfs)

@@ -7,6 +7,29 @@ mod titlebar;
 
 use super::*;
 
+/// Scrolling needed for a step: one notch of a wheel (3 lines of 20 px).
+const NOTCH: f32 = 60.;
+
+/// Turns scrolling into steps: a wheel gives a whole notch at a time, a touchpad many small
+/// moves that add up.
+#[derive(Default)]
+pub(super) struct Notches {
+    rest: f32,
+}
+
+impl Notches {
+    /// Steps to make after scrolling by `dy` pixels (positive: up).
+    fn add(&mut self, dy: f32) -> i32 {
+        if dy * self.rest < 0. {
+            self.rest = 0.; // the other way: what was left does not hold it back
+        }
+        let total = self.rest + dy;
+        let steps = (total / NOTCH).trunc();
+        self.rest = total - steps * NOTCH;
+        steps as i32
+    }
+}
+
 impl Player {
     /// `corners`: radius of the window's rounded bottom corners, and which corners.
     fn video_layer(&self, corners: (f32, bool, bool), cx: &mut Context<Self>) -> impl IntoElement {
@@ -42,20 +65,32 @@ impl Player {
             .justify_center()
             .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
                 if this.menu != Menu::Closed {
-                    this.menu = Menu::Closed;
+                    this.close_menu();
+                    this.click_undo = None;
                     cx.notify();
                     return;
                 }
                 if this.st.idle || e.is_right_click() {
                     return;
                 }
-                // single click: play/pause, but only after the double-click delay;
-                // double click: fullscreen, without touching playback.
+                // single click: play/pause at once; double click: fullscreen, and playback
+                // goes back to what it was before the first click
                 if e.click_count() >= 2 {
-                    this.pending_click = None; // cancels the pause from the 1st click
+                    this.pending_click = None;
+                    if let Some(paused) = this.click_undo.take() {
+                        this.set_paused(paused, cx);
+                        this.flash = None;
+                    }
                     window.toggle_fullscreen();
                     return;
                 }
+                if !this.follows_group() && !this.opens_for_group() {
+                    this.click_undo = Some(this.st.paused);
+                    this.play_pause(&PlayPause, window, cx);
+                    return;
+                }
+                // in a group, everyone would be paused by a double click: waits for its delay
+                this.click_undo = None;
                 this.pending_click = Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(DOUBLE_CLICK).await;
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -149,9 +184,12 @@ impl Render for Player {
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
                 // scroll wheel = volume
-                let dy = e.delta.pixel_delta(px(20.)).y / px(1.);
-                if dy.abs() > 0.5 && !this.st.idle {
-                    this.set_volume(this.st.volume + if dy > 0. { 5. } else { -5. }, cx);
+                if this.st.idle {
+                    return;
+                }
+                let steps = this.volume_scroll.add(e.delta.pixel_delta(px(20.)).y / px(1.));
+                if steps != 0 {
+                    this.set_volume(this.st.volume + steps as f64 * 5., cx);
                     this.osd(trf!("Volume {:.0} %", "Volume {:.0}%", this.st.volume), cx);
                 }
             }))
@@ -198,5 +236,24 @@ impl Render for Player {
             .into_any_element();
 
         window_frame(window, content, see_through)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wheel_makes_a_step_per_notch_and_a_touchpad_adds_up() {
+        let mut n = Notches::default();
+        assert_eq!([60., 60., -60., 120.].map(|dy| n.add(dy)), [1, 1, -1, 2]);
+        // small moves: a step every 60 px
+        let steps: Vec<i32> = (0..24).map(|_| n.add(5.)).collect();
+        assert_eq!(steps.iter().sum::<i32>(), 2);
+        assert_eq!(steps[..11], [0; 11]);
+        // turning back starts from zero
+        assert_eq!(n.add(55.), 0);
+        assert_eq!(n.add(-55.), 0);
+        assert_eq!(n.add(-5.), -1);
     }
 }

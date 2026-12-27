@@ -1,6 +1,8 @@
 //! `mpv-events` thread: receives mpv's notifications (observed properties,
 //! file loaded, seek finished) and keeps `PlayerState` up to date.
 
+use std::time::Instant;
+
 use super::*;
 
 /// Player state, kept up to date by mpv's notifications (`mpv-events` thread):
@@ -113,6 +115,12 @@ fn get_i64(handle: Handle, name: &CStr) -> i64 {
     if r >= 0 { v } else { 0 }
 }
 
+/// Speed as the interface and the desktop know it. In a SyncPlay group everyone plays at 1×:
+/// what differs only catches up with the group, for a moment.
+fn shown_speed(speed: f64, grouped: bool) -> f64 {
+    if grouped { 1. } else { speed }
+}
+
 /// Waits for mpv's notifications and keeps `PlayerState` up to date.
 pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
     // display size of the video, 0 without one
@@ -121,7 +129,11 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
         let ev = unsafe { &*mpv_wait_event(handle.0, -1.) };
         match ev.event_id {
             EVENT_SHUTDOWN => break,
+            EVENT_COMMAND_REPLY if ev.reply_userdata == SCRUB_SEEK && ev.error < 0 => {
+                *shared.scrub.lock().unwrap() = Scrub::default(); // (it will not finish)
+            }
             EVENT_FILE_LOADED => {
+                *shared.scrub.lock().unwrap() = Scrub::default();
                 let mut st = shared.player.lock().unwrap();
                 st.file_gen += 1;
                 st.loaded = true;
@@ -149,6 +161,11 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                 (dw, dh) = (get_i64(handle, c"dwidth"), get_i64(handle, c"dheight"));
                 shared.set_video_size(dw, dh);
                 shared.player.lock().unwrap().restart_gen += 1;
+                let mut scrub = shared.scrub.lock().unwrap();
+                if let Some(pct) = scrub.finished(Instant::now()) {
+                    let _ = scrub_seek(handle, pct, true);
+                }
+                drop(scrub);
                 (shared.notify)(Change::Seeked)
             }
             EVENT_PROPERTY_CHANGE => {
@@ -183,7 +200,7 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                     "pause" => set(&mut st.paused, flag()),
                     "volume" => set(&mut st.volume, num(100.)),
                     "mute" => set(&mut st.muted, flag()),
-                    "speed" => set(&mut st.speed, num(1.)),
+                    "speed" => set(&mut st.speed, shown_speed(num(1.), shared.grouped.load(Ordering::Relaxed))),
                     "media-title" => set(&mut st.title, text()),
                     "audio-params/channels" => set(&mut st.audio_layout, text()),
                     "paused-for-cache" => set(&mut st.paused_for_cache, flag()),
@@ -206,5 +223,16 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catching_up_with_a_group_is_not_shown_as_a_speed() {
+        assert_eq!(shown_speed(1.05, true), 1.);
+        assert_eq!(shown_speed(1.05, false), 1.05);
     }
 }

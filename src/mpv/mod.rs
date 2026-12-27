@@ -24,6 +24,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 mod events;
 mod ffi;
@@ -71,6 +72,64 @@ const CACHE_BACK_SECS: f64 = 20.;
 /// Upper limits of both caches, whatever the bitrate of the file.
 const CACHE_AHEAD_MAX: &str = "384MiB";
 const CACHE_BACK_MAX_MIB: f64 = 128.;
+
+/// Identifier of the seeks made while the seek bar is dragged.
+const SCRUB_SEEK: u64 = 1 << 32;
+/// A seek not seen to finish after this long no longer holds the next one.
+const SCRUB_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Seeks made while the seek bar is dragged: one at a time, then the last position asked for
+/// meanwhile. (in percent)
+#[derive(Default)]
+struct Scrub {
+    /// Seek mpv has not finished yet.
+    running: Option<Instant>,
+    next: Option<f64>,
+}
+
+impl Scrub {
+    /// The bar is at `pct`: returned if mpv must go there now.
+    fn ask(&mut self, pct: f64, now: Instant) -> Option<f64> {
+        if self.running.is_some_and(|at| now.saturating_duration_since(at) < SCRUB_TIMEOUT) {
+            self.next = Some(pct);
+            return None;
+        }
+        *self = Self { running: Some(now), next: None };
+        Some(pct)
+    }
+
+    /// A seek is finished: where to go next, if the bar has moved since.
+    fn finished(&mut self, now: Instant) -> Option<f64> {
+        let next = self.next.take();
+        self.running = next.map(|_| now);
+        next
+    }
+}
+
+/// Seeks in the background. `fast`: to the nearest keyframe.
+fn scrub_seek(handle: Handle, pct: f64, fast: bool) -> Result<(), String> {
+    let mode = if fast { "absolute-percent+keyframes" } else { "absolute-percent+exact" };
+    command_async(handle, SCRUB_SEEK, &["seek", &format!("{:.3}", pct.clamp(0., 100.)), mode])
+}
+
+fn command_async(handle: Handle, id: u64, args: &[&str]) -> Result<(), String> {
+    let owned = args.iter().map(|a| c_string(a)).collect::<Result<Vec<_>, _>>()?;
+    let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    check(unsafe { mpv_command_async(handle.0, id, ptrs.as_mut_ptr()) }, args[0])
+}
+
+/// Sets a list of strings at once, whatever characters they hold.
+fn set_string_list(handle: Handle, name: &str, values: &[String]) -> Result<(), String> {
+    let c_name = c_string(name)?;
+    let owned = values.iter().map(|v| c_string(v)).collect::<Result<Vec<_>, _>>()?;
+    let mut nodes: Vec<MpvNode> =
+        owned.iter().map(|v| MpvNode { u: MpvNodeValue { string: v.as_ptr() }, format: MPV_FORMAT_STRING }).collect();
+    let mut list = MpvNodeList { num: nodes.len() as c_int, values: nodes.as_mut_ptr(), keys: std::ptr::null_mut() };
+    let mut node = MpvNode { u: MpvNodeValue { list: &mut list }, format: MPV_FORMAT_NODE_ARRAY };
+    let r = unsafe { mpv_set_property(handle.0, c_name.as_ptr(), MPV_FORMAT_NODE, &mut node as *mut _ as _) };
+    check(r, name)
+}
 
 /// Render thread measurements (for the statistics panel).
 #[derive(Default, Clone, Copy)]
@@ -137,6 +196,13 @@ struct Shared {
     /// kept here, for the interface to ask the group.
     grouped: AtomicBool,
     asked_seek: Mutex<Option<f64>>,
+    /// Seeks of the seek bar being dragged. Held while they are given to mpv, which must get
+    /// the one of the release last.
+    scrub: Mutex<Scrub>,
+    /// Shader chain mpv has: loading it again would compile it again for nothing.
+    shaders: Mutex<Vec<String>>,
+    /// `limit_back_cache` is running.
+    limiting_cache: AtomicBool,
     /// Stops the event thread.
     events_stop: AtomicBool,
     /// Notifies the UI (from the render / event threads).
@@ -321,6 +387,9 @@ impl Mpv {
             player: Mutex::new(PlayerState::default()),
             grouped: AtomicBool::new(false),
             asked_seek: Mutex::new(None),
+            scrub: Default::default(),
+            shaders: Default::default(),
+            limiting_cache: AtomicBool::new(false),
             events_stop: AtomicBool::new(false),
             notify: Box::new(notify),
         });
@@ -395,10 +464,7 @@ impl Mpv {
     /// Command run in the background by mpv: the function returns immediately.
     /// For commands that can take a long time (`sub-add` of a remote file…).
     pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
-        let owned = args.iter().map(|a| c_string(a)).collect::<Result<Vec<_>, _>>()?;
-        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
-        check(unsafe { mpv_command_async(self.handle.0, 0, ptrs.as_mut_ptr()) }, args[0])
+        command_async(self.handle, 0, args)
     }
 
     pub fn load(&self, path_or_url: &str) -> Result<(), String> {
@@ -420,12 +486,24 @@ impl Mpv {
         r
     }
     pub fn seek_relative(&self, secs: f64) {
-        let _ = self.command(&["seek", &secs.to_string(), "relative"]);
+        let _ = self.command_async(&["seek", &secs.to_string(), "relative"]);
     }
-    /// `fast`: jumps to the nearest keyframe (for dragging on the seek bar).
+    /// `fast`: jumps to the nearest keyframe (for dragging on the seek bar), one seek at a
+    /// time. Otherwise goes to the exact place, and forgets the seeks of the drag.
     pub fn seek_percent(&self, pct: f64, fast: bool) {
-        let mode = if fast { "absolute-percent+keyframes" } else { "absolute-percent+exact" };
-        let _ = self.command(&["seek", &format!("{:.3}", pct.clamp(0., 100.)), mode]);
+        let mut scrub = self.shared.scrub.lock().unwrap();
+        let now = Instant::now();
+        let target = if fast {
+            scrub.ask(pct, now)
+        } else {
+            *scrub = Scrub { running: Some(now), next: None };
+            Some(pct)
+        };
+        if let Some(pct) = target
+            && scrub_seek(self.handle, pct, fast).is_err()
+        {
+            *scrub = Scrub::default();
+        }
     }
     pub fn set_string(&self, name: &str, v: &str) {
         if let Err(e) = self.try_set_string(name, v) {
@@ -504,7 +582,16 @@ impl Mpv {
     }
     /// Adjusts the back cache to `CACHE_BACK_SECS` of video, based on the file's bitrate
     /// (mpv only limits it in bytes). To be called regularly: the bitrate is an estimate.
+    /// Waits for mpv several times: call it in the background.
     pub fn limit_back_cache(&self) {
+        if self.shared.limiting_cache.swap(true, Ordering::Relaxed) {
+            return; // mpv is slow to answer: the previous call is still waiting
+        }
+        self.update_back_cache();
+        self.shared.limiting_cache.store(false, Ordering::Relaxed);
+    }
+
+    fn update_back_cache(&self) {
         // average bitrate of the file if known, otherwise the measured bitrate
         // (an HLS stream has no useful size: that of its playlist, a few kB)
         let size = self.get_i64("file-size").unwrap_or(0) as f64;
@@ -623,11 +710,15 @@ impl Mpv {
         let backend = self.shared.backend.lock().unwrap();
         (backend.is_empty() || backend.starts_with("GPU")) && crate::system::degraded().is_none()
     }
-    /// Replaces the GLSL shader chain (paths, `~~/` = mpv config directory).
+    /// Replaces the GLSL shader chain (full paths). Does nothing if mpv already has it.
     pub fn set_shaders(&self, paths: &[String]) {
-        let _ = self.command(&["change-list", "glsl-shaders", "clr", ""]);
-        for p in paths {
-            let _ = self.command(&["change-list", "glsl-shaders", "append", p]);
+        let mut current = self.shared.shaders.lock().unwrap();
+        if *current == paths {
+            return;
+        }
+        match set_string_list(self.handle, "glsl-shaders", paths) {
+            Ok(()) => *current = paths.to_vec(),
+            Err(e) => eprintln!("mpv: {e}"),
         }
     }
 
@@ -704,9 +795,9 @@ impl Mpv {
         let mut st = self.shared.state.lock().unwrap();
         st.stop = true;
         self.shared.wake.notify_one();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let end = Instant::now() + Duration::from_secs(3);
         while !st.stopped {
-            let left = end.saturating_duration_since(std::time::Instant::now());
+            let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -748,6 +839,44 @@ mod tests {
         assert_eq!(c.iter().map(Chapter::start_secs).collect::<Vec<_>>(), [0., 90.5]);
         assert_eq!((c[0].name.as_deref(), c[1].name.as_deref()), (Some("Intro"), None));
         assert!(parse_chapters("").is_empty());
+    }
+
+    #[test]
+    fn dragging_the_bar_seeks_once_at_a_time_to_the_last_place() {
+        let t = Instant::now();
+        let mut s = Scrub::default();
+        assert_eq!(s.ask(10., t), Some(10.));
+        assert_eq!(s.ask(20., t), None);
+        assert_eq!(s.ask(30., t), None);
+        assert_eq!(s.finished(t), Some(30.)); // 20 is skipped
+        assert_eq!(s.ask(40., t), None); // 30 is on its way
+        assert_eq!(s.finished(t), Some(40.));
+        assert_eq!(s.finished(t), None);
+        assert_eq!(s.ask(50., t), Some(50.));
+        // never seen to finish: no longer waited for
+        assert_eq!(s.ask(60., t + SCRUB_TIMEOUT), Some(60.));
+    }
+
+    #[test]
+    fn a_list_of_strings_is_set_at_once() {
+        unsafe {
+            let handle = Handle(mpv_create());
+            assert!(!handle.0.is_null());
+            let get = || {
+                let p = mpv_get_property_string(handle.0, c"glsl-shaders".as_ptr());
+                let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+                mpv_free(p as _);
+                s
+            };
+            assert!(mpv_set_option_string(handle.0, c"vo".as_ptr(), c"null".as_ptr()) >= 0);
+            assert!(mpv_initialize(handle.0) >= 0);
+            set_string_list(handle, "glsl-shaders", &["/a/x.glsl".into(), "/b c/y,z.glsl".into()]).unwrap();
+            let both = get();
+            assert!(both.contains("/a/x.glsl") && both.contains("/b c/y,z.glsl"), "{both}");
+            set_string_list(handle, "glsl-shaders", &[]).unwrap();
+            assert_eq!(get(), "");
+            mpv_terminate_destroy(handle.0);
+        }
     }
 
     #[test]
