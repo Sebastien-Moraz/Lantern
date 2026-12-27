@@ -148,7 +148,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 42] = [
+    pub const ALL: [Icon; 44] = [
         Icon::Home,
         Icon::Logo,
         Icon::Search,

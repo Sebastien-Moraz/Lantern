@@ -4,14 +4,11 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 
 ## 1. Fonctionnalités Jellyfin (ordinateur & Android TV)
 
-- **Choix de version (`MediaSources` multiples)** : permettre de sélectionner une version lorsqu'un film possède plusieurs fichiers (ex. 4K / 1080p, Director's Cut / Theatrical) au lieu de prendre systématiquement `media_sources.first()`.
-- **Sagas / Collections liées et Playlists** : affichage de la collection sur la fiche d'un film, accès et gestion des playlists (actuellement masquées de la navigation).
 - **Filtres avancés** : par année, note et HDR.
 - **SyncPlay** : lecture synchronisée à plusieurs.
 - **File d'attente à distance** : « Lire ensuite » et « Ajouter à la file » depuis un autre client Jellyfin (la lecture immédiate et les commandes de lecture sont déjà prises en charge).
 - **Téléchargement / mode hors-ligne** : mise en cache locale de films ou d'épisodes.
 - **Autres types de bibliothèques Jellyfin** : musique, TV en direct / DVR, photos, livres / livres audio.
-- **Avatars utilisateurs** : afficher les images de profil Jellyfin à la place des simples initiales.
 
 ## 2. Fonctionnalités du lecteur vidéo
 

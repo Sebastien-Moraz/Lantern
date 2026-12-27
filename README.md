@@ -10,18 +10,18 @@ L'interface est en français. L'application pour ordinateur lit aussi les fichie
 ## Ce que Lantern sait faire
 
 **Catalogue**
-- Accueil avec « Reprendre » et « À suivre », bibliothèques, recherche (titres, acteurs, réalisateurs).
-- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, filtrées par genres, non vus et 4K.
-- Fiches des films et des séries : distribution, titres similaires, bande-annonce, informations techniques.
+- Accueil avec « Reprendre », « À suivre » et « Favoris », bibliothèques, playlists, collections et recherche (titres, acteurs, réalisateurs).
+- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, filtrées par genres, non vus, favoris et 4K.
+- Fiches des films et des séries : choix de version, actions par épisode, favoris, sagas/collections, distribution, titres similaires, bande-annonce, informations techniques.
 - Page d'un acteur, avec tous ses titres présents sur le serveur.
 - Catalogue tenu à jour en direct : un ajout ou une lecture sur un autre appareil apparaît sans recharger.
-- Plusieurs comptes, sur un ou plusieurs serveurs, sans se déconnecter.
+- Plusieurs comptes (avec avatars), sur un ou plusieurs serveurs, sans se déconnecter.
 - Connexion par Quick Connect ou par mot de passe, serveur trouvé tout seul sur le réseau local.
 
 **Lecture**
 - Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
-- Choix de la langue et des sous-titres, réglages du son (dialogues, mode nuit, volume).
-- Aperçus sur la barre de progression, saut des génériques, épisode suivant.
+- Choix de la langue et des sous-titres (y compris incrustation serveur des sous-titres image en transcodage), réglages du son (dialogues, mode nuit, normalisation, vitesse, volume).
+- Aperçus et chapitres sur la barre de progression, saut des génériques, épisode suivant.
 - Pilotage à distance depuis Jellyfin Web ou l'application mobile : lancer un titre, pause, avance, arrêt, épisode suivant.
 - Sur ordinateur : agrandissement de l'image par shaders (Anime4K, FSRCNNX), réglable par catégorie.
 
