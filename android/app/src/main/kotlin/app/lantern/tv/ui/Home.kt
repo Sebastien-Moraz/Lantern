@@ -34,18 +34,21 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lantern.tv.App
@@ -58,33 +61,76 @@ import app.lantern.tv.PlayerScreen
 import app.lantern.tv.StartPage
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.seasonCount
 import app.lantern.tv.tr
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
-/** Loads the rows of the home page (all requests at the same time). */
-private suspend fun loadHome(): HomeData = coroutineScope {
-    val client = App.client
-    val views = async { client.views() }
-    val resume = async { client.resume(12) }
-    val nextUp = async { client.nextUp(12) }
-    val favorites = async { client.favorites(16) }
-    val libraries = views.await().filter { it.collectionType in setOf("movies", "tvshows") }
-    val latest = libraries.map { lib -> lib to async { client.latest(lib.id, 16) } }
-    val rows = buildList {
-        add(HomeRow("resume", resume.await(), landscape = true))
-        add(HomeRow("nextup", nextUp.await(), landscape = true))
-        add(HomeRow("favorites", favorites.await(), landscape = false))
-        for ((lib, items) in latest) {
-            add(HomeRow("latest-${lib.id}", items.await(), landscape = false, library = lib.name))
-        }
-    }.filter { it.items.isNotEmpty() }
+/** `complete`: every request was answered. */
+internal class HomeLoad(val data: HomeData, val complete: Boolean)
+
+/**
+ * Loads the rows of the home page (all requests at the same time). `before`: the page as it is
+ * known, whose libraries tell what to ask for without waiting for the list of them, and whose
+ * rows stand in for those that cannot be loaded. Throws when nothing could be, or when the
+ * session is no longer valid.
+ */
+internal suspend fun loadHome(client: Client, before: HomeData?): HomeLoad = coroutineScope {
+    var failure: JellyfinException? = null
+    var answers = 0
+    /** The answer, `null` if there is none: one row less, not a whole page less. */
+    suspend fun <T : Any> tried(block: suspend () -> T): T? = try {
+        block().also { answers++ }
+    } catch (e: JellyfinException) {
+        if (e.unauthorized) throw e
+        failure = e
+        null
+    }
+    fun withLatest(views: List<Item>) = views.filter { it.collectionType in setOf("movies", "tvshows") }
+
+    val views = async { tried { client.views() } }
+    val resume = async { tried { client.resume(12) } }
+    val nextUp = async { tried { client.nextUp(12) } }
+    val favorites = async { tried { client.favorites(16) } }
+    val latest = HashMap<String, Deferred<List<Item>?>>()
+    fun askLatest(lib: Item) = latest.getOrPut(lib.id) { async { tried { client.latest(lib.id, 16) } } }
+    withLatest(before?.views.orEmpty()).forEach { askLatest(it) }
+
+    val libraries = views.await() ?: before?.views ?: throw failure!!
+    val shown = withLatest(libraries)
+    shown.forEach { askLatest(it) }
+    // (a library that is gone)
+    for ((id, request) in latest) if (shown.none { it.id == id }) request.cancel()
+
+    fun row(key: String, items: List<Item>?, landscape: Boolean, library: String? = null) =
+        items?.let { HomeRow(key, it, landscape, library) } ?: before?.rows?.firstOrNull { it.key == key }
+    val rows = listOfNotNull(
+        row("resume", resume.await(), landscape = true),
+        row("nextup", nextUp.await(), landscape = true),
+        row("favorites", favorites.await(), landscape = false),
+        *shown.map { row("latest-${it.id}", askLatest(it).await(), landscape = false, library = it.name) }.toTypedArray(),
+    ).filter { it.items.isNotEmpty() }
+    failure?.let { if (answers == 0) throw it }
     // (the navigation lists what plays video: no music, books or photos)
-    HomeData(views.await().filter { it.collectionType !in setOf("music", "books", "photos", "livetv") }, rows)
+    HomeLoad(HomeData(libraries.filter { it.collectionType !in setOf("music", "books", "photos", "livetv") }, rows), failure == null)
+}
+
+/** The page could not be loaded: why, and a button (it takes the focus) to try again. */
+@Composable
+internal fun LoadError(error: String, onRetry: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
+        Txt(tr("Chargement impossible : $error", "Could not load: $error"), Modifier.padding(horizontal = RAIL_W + EDGE), size = 16.sp, color = ERR, align = TextAlign.Center)
+        Spacer(Modifier.height(20.dp))
+        PillButton(tr("Réessayer", "Retry"), onRetry, Modifier.focusRequester(focus), primary = true, icon = Icon.Restart)
+    }
 }
 
 /** Items that hold other items. */
@@ -114,37 +160,79 @@ fun Home(screen: HomeScreen) {
         if (described != null) delay(220)
         if (focused != null) described = focused
     }
-    LaunchedEffect(catalogueVersion) {
-        attempt({ screen.error = it }) {
-            App.flushPendingStop()
-            val data = loadHome()
+    val nav = remember { FocusRequester() }
+    var navFocused by remember { mutableStateOf(false) }
+    // changes when the cards may take the focus again (see `screenFocus`): not while it is in
+    // the navigation, a page refreshed behind it must not take it away
+    var focusTurn by remember { mutableIntStateOf(0) }
+
+    fun show(data: HomeData) {
+        if (data != screen.data) {
             // the focused card may be gone (item finished): the first card takes over
             val keys = data.rows.flatMap { r -> r.items.map { "${r.key}|${it.id}" } } + data.views.map { "lib|${it.id}" }
             if (screen.focusKey !in keys) screen.focusKey = null
-            screen.error = null
             screen.data = data
-            App.views = data.views
-            if (!screen.startPageApplied) {
-                screen.startPageApplied = true
-                if (App.prefs.startPage == StartPage.LastLibrary && App.stack.size == 1) {
-                    data.views.firstOrNull { it.id == App.prefs.lastLibraryId }?.let { App.navigate(LibraryScreen(it)) }
-                }
+            if (!navFocused) focusTurn++
+        }
+        screen.error = null
+        App.views = data.views
+        if (!screen.startPageApplied) {
+            screen.startPageApplied = true
+            if (App.prefs.startPage == StartPage.LastLibrary && App.stack.size == 1) {
+                data.views.firstOrNull { it.id == App.prefs.lastLibraryId }?.let { App.navigate(LibraryScreen(it)) }
             }
-            fun row(key: String) = data.rows.firstOrNull { it.key == key }?.items.orEmpty()
-            App.showOnTv(row("resume"), row("nextup"))
-            // (nothing described yet: the first card)
-            if (described == null) described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
+        }
+        // (the described card follows the news: progress, watched mark)
+        described = described?.let { (item, row) ->
+            data.rows.firstOrNull { it.key == row.key }?.let { r -> r.items.firstOrNull { it.id == item.id }?.let { it to r } }
+        } ?: described
+        // (nothing described yet: the first card)
+        if (described == null) described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
+    }
+
+    var tries by remember { mutableIntStateOf(0) }
+    LaunchedEffect(catalogueVersion, tries) {
+        val version = catalogueVersion
+        // (back from another page, and nothing has changed since)
+        if (screen.data != null && screen.loadedVersion == version) return@LaunchedEffect
+        attempt({ screen.error = it }) {
+            val client = App.client
+            coroutineScope {
+                val flushed = async { App.flushPendingStop() }
+                // the page of the last time, until the server answers
+                if (screen.data == null) App.homeCache.read(client.session)?.let { show(it) }
+                var load = loadHome(client, screen.data)
+                show(load.data)
+                // (the positions sent only now change what is in progress)
+                if (flushed.await()) {
+                    load = loadHome(client, load.data)
+                    show(load.data)
+                }
+                if (load.complete) screen.loadedVersion = version
+                fun row(key: String) = load.data.rows.firstOrNull { it.key == key }?.items.orEmpty()
+                App.showOnTv(row("resume"), row("nextup"))
+                App.homeCache.write(client.session, load.data)
+            }
         }
     }
 
-    val nav = remember { FocusRequester() }
     // back on the home page: first to the navigation, then the app closes
-    var navFocused by remember { mutableStateOf(false) }
-    BackHandler(enabled = !navFocused && screen.data != null) { runCatching { nav.requestFocus() } }
+    BackHandler(enabled = !navFocused && (screen.data != null || screen.error != null)) { runCatching { nav.requestFocus() } }
 
     val data = screen.data
     if (data == null) {
-        screen.error?.let { Notice(tr("Chargement impossible : $it", "Could not load: $it"), error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+        val error = screen.error
+        if (error == null) {
+            Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+        } else {
+            Box(Modifier.fillMaxSize()) {
+                LoadError(error) {
+                    screen.error = null
+                    tries++
+                }
+                Box(Modifier.onFocusChanged { navFocused = it.hasFocus }) { SideNav(NavPlace.Home, nav) }
+            }
+        }
         return
     }
 
@@ -173,7 +261,7 @@ fun Home(screen: HomeScreen) {
                     itemsIndexed(data.rows, key = { _, r -> r.key }) { index, row ->
                         // across: the row moves only once the card reaches an edge
                         MinimalScroll(top = PAGE_X, bottom = EDGE) {
-                            CardRow(screen, data, row, default = index == 0) { item -> focused = item to row }
+                            CardRow(screen, focusTurn, row, default = index == 0) { item -> focused = item to row }
                         }
                     }
                 }
@@ -224,6 +312,8 @@ private fun Backdrop(item: Item?) {
                     alignment = Alignment.TopCenter,
                     alpha = if (image == incoming) fade.value else 1f,
                     onSuccess = { loaded = image },
+                    // (the previous one stays)
+                    onError = { if (incoming == image) incoming = null },
                 )
             }
         }
@@ -286,7 +376,7 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
 }
 
 @Composable
-private fun CardRow(screen: HomeScreen, data: HomeData, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
+private fun CardRow(screen: HomeScreen, focusTurn: Int, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
     Column(Modifier.padding(bottom = 20.dp)) {
         SectionTitle(rowTitle(row), Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
         LazyRow(
@@ -295,7 +385,7 @@ private fun CardRow(screen: HomeScreen, data: HomeData, row: HomeRow, default: B
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             itemsIndexed(row.items, key = { _, it -> it.id }) { index, item ->
-                val focus = Modifier.screenFocus(screen, "${row.key}|${item.id}", default = default && index == 0, version = data)
+                val focus = Modifier.screenFocus(screen, "${row.key}|${item.id}", default = default && index == 0, version = focusTurn)
                 if (row.landscape) {
                     // started: "38 % · reste 24 min", otherwise "S01E06 · Titre" or the year
                     val title = if (item.kind == "Episode") item.seriesName ?: item.name else item.name

@@ -31,9 +31,6 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
-/** Messages that change what the catalogue shows. */
-private val CHANGES = setOf("LibraryChanged", "UserDataChanged")
-
 /** What another Jellyfin client asks this one to do. */
 sealed interface RemoteCommand {
     data object PlayPause : RemoteCommand
@@ -89,9 +86,15 @@ internal fun remoteCommand(message: JsonObject): RemoteCommand? {
 
 /** `onCommand`: called on the main thread with the commands of other clients. */
 class Live(private val client: Client, private val onCommand: (RemoteCommand) -> Unit) {
-    /** Counts the news of the server (read by the interface). */
-    var changes by mutableIntStateOf(0)
+    /** Counts the news about the titles: added, removed, modified (read by the interface). */
+    var libraryChanges by mutableIntStateOf(0)
         private set
+
+    /** The same for the user's data (watched marks, resume points), except what was just changed from here. */
+    var userDataChanges by mutableIntStateOf(0)
+        private set
+
+    val changes: Int get() = libraryChanges + userDataChanges
 
     /** Connected: the news arrive (otherwise the catalogue is polled). */
     var connected by mutableStateOf(false)
@@ -99,7 +102,11 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
-    private val socketHttp = http.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
+    private val socketHttp = http.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        // (a connection lost without a word, the Wi-Fi gone or the box asleep, is noticed)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
     private var socket: WebSocket? = null
     private var running = false
     // (a connection held before: what changed since it was cut is unknown)
@@ -133,6 +140,11 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
         connected = false
     }
 
+    private fun libraryChanged() {
+        client.memory.forgetCatalogue()
+        libraryChanges++
+    }
+
     private fun connect() {
         if (!running) return
         val request = runCatching {
@@ -148,7 +160,7 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
                     // the server now offers this session as a playback target (at each
                     // connection: it may have restarted)
                     scope.launch { runCatching { client.reportCapabilities() } }
-                    if (heldBefore) changes++
+                    if (heldBefore) libraryChanged()
                     heldBefore = true
                     onCommand(RemoteCommand.Connected)
                     main.removeCallbacks(sendKeepAlive)
@@ -165,7 +177,8 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
                     if (socket !== webSocket) return@post
                     command?.let(onCommand)
                     when (kind) {
-                        in CHANGES -> changes++
+                        "LibraryChanged" -> libraryChanged()
+                        "UserDataChanged" -> if (!client.memory.isEcho()) userDataChanges++
                         // the server drops the connection after `Data` seconds of silence
                         "ForceKeepAlive" -> {
                             val secs = runCatching { message["Data"]?.jsonPrimitive?.longOrNull }.getOrNull() ?: 60

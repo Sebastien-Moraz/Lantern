@@ -36,6 +36,14 @@ class SoundTest {
     }
 
     @Test
+    fun `a track goes out as it is only to an output that plays it`() {
+        assertTrue(Sound(passthrough = true).sentAsIs(listOf("ac3")))
+        assertFalse(Sound(passthrough = true).sentAsIs(emptyList()))
+        assertFalse(Sound(passthrough = true, night = true).sentAsIs(listOf("ac3")))
+        assertFalse(Sound().sentAsIs(listOf("ac3")))
+    }
+
+    @Test
     fun `the description only names what this build can do`() {
         assertEquals("décodé", Sound().describe(custom = true))
         assertEquals("flux d'origine", Sound(passthrough = true).describe(custom = true))

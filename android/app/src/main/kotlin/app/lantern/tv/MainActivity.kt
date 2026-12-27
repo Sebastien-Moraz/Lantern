@@ -3,6 +3,8 @@ package app.lantern.tv
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -38,12 +40,34 @@ import app.lantern.tv.ui.SyncPlayPage
 import app.lantern.tv.ui.Toast
 import kotlinx.coroutines.delay
 import app.lantern.tv.jellyfin.Live
+import app.lantern.tv.player.forgetFormats
 
 /** Changes each time the catalogue may have changed (playback ended, "watched" toggled). */
 var catalogueVersion by mutableIntStateOf(0)
 
+/** The catalogue may have changed while the player was over it: loaded again once it is left. */
+var catalogueStale = false
+
+/**
+ * The catalogue may have changed: the page shown loads again. Not under the player, where
+ * nobody sees it and the video needs the network: it waits for the end of the playback.
+ */
+fun catalogueChanged() {
+    if (App.stack.lastOrNull() is PlayerScreen) {
+        catalogueStale = true
+    } else {
+        catalogueStale = false
+        catalogueVersion++
+    }
+}
+
 /** Changes each time the app leaves the screen: the player pauses. */
 var leftScreen by mutableIntStateOf(0)
+
+/** What the player on screen does as the app is about to leave the screen, then if it stays after all. */
+class ScreenHold(val release: () -> Unit, val regain: () -> Unit)
+
+var screenHold: ScreenHold? = null
 
 /** Runs a server request; a revoked session sends back to the sign-in page. */
 suspend fun <T> attempt(onError: (String) -> Unit = {}, block: suspend () -> T): T? {
@@ -77,17 +101,43 @@ class MainActivity : ComponentActivity() {
         playLinkId(intent.dataString)?.let { App.playFromTv(it) }
     }
 
+    /**
+     * Home button: the player gives its surface back from now on. The system takes it before
+     * `onStop`, and waiting for mpv at that moment froze the way out.
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        screenHold?.release?.invoke()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // (standby: no `onUserLeaveHint`. Something shown over the app, the video still visible
+        // behind it, also pauses the activity: the surface is kept then)
+        if (!getSystemService(PowerManager::class.java).isInteractive) screenHold?.release?.invoke()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        screenHold?.regain?.invoke()
+    }
+
     override fun onStop() {
         super.onStop()
         leftScreen++
         App.refreshOnTv()
-        stoppedAt = System.currentTimeMillis()
+        stoppedAt = SystemClock.elapsedRealtime()
     }
 
     /** Back to the front after a while: the catalogue catches up with the server. */
     override fun onStart() {
         super.onStart()
-        if (stoppedAt > 0 && System.currentTimeMillis() - stoppedAt > 10_000) catalogueVersion++
+        // (the user may come back from the sound settings of the system)
+        forgetFormats()
+        if (stoppedAt > 0 && SystemClock.elapsedRealtime() - stoppedAt > 10_000) {
+            App.client.memory.forgetCatalogue()
+            catalogueChanged()
+        }
     }
 
     private var stoppedAt = 0L
@@ -116,7 +166,7 @@ private fun Root() {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val client = App.client
     val live = remember(client) { Live(client, App::onRemote) }
-    LaunchedEffect(client.session.userId, client.session.server, catalogueVersion) { App.refreshAvatar() }
+    LaunchedEffect(client.session.userId, client.session.server) { App.refreshAvatar() }
     DisposableEffect(live, lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
@@ -135,22 +185,23 @@ private fun Root() {
             live.stop()
         }
     }
-    // (news during a playback, its own progress among them: the end of the playback
-    // reloads the catalogue anyway). A burst of news (a library scan) gives one reload.
+    // A burst of news (a library scan) gives one reload.
     var caughtUp by remember(live) { mutableIntStateOf(0) }
-    LaunchedEffect(live.changes, screen is PlayerScreen) {
-        if (screen is PlayerScreen) caughtUp = live.changes
+    LaunchedEffect(live, live.changes) {
         if (live.changes == caughtUp) return@LaunchedEffect
         delay(1500)
         caughtUp = live.changes
-        if (BuildConfig.DEBUG) android.util.Log.d("LanternLive", "catalogue reloaded")
-        catalogueVersion++
+        if (BuildConfig.DEBUG) android.util.Log.d("LanternLive", "catalogue changed")
+        catalogueChanged()
     }
     LaunchedEffect(screen is PlayerScreen, live.connected) {
         if (screen is PlayerScreen || live.connected) return@LaunchedEffect
         while (true) {
             delay(60_000)
-            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) catalogueVersion++
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                App.client.memory.forgetCatalogue()
+                catalogueChanged()
+            }
         }
     }
     // (the player draws nothing behind the video: no background)

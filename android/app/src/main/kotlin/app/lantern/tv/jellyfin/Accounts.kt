@@ -20,6 +20,30 @@ fun List<Session>.withoutAccount(session: Session): List<Session> = filterNot { 
  */
 fun Session.forNewAccount(server: String): Session = Session(server = server, deviceId = randomId())
 
-/** End of a playback the server did not receive, with the account it belongs to. */
+/**
+ * End of a playback the server did not receive, with the account it belongs to. `at`: when it
+ * ended, in ms since 1970 (0: kept by a version that did not note it).
+ */
 @kotlinx.serialization.Serializable
-data class PendingStop(val server: String, val userId: String, val report: PlaybackReport)
+data class PendingStop(val server: String, val userId: String, val report: PlaybackReport, val at: Long = 0) {
+    fun sameTitle(other: PendingStop) = server == other.server && userId == other.userId && report.itemId == other.report.itemId
+}
+
+/** Reports kept at most: the oldest ones go first. */
+private const val MAX_PENDING = 30
+
+/** The clocks of the device and of the server may disagree by this much, in ms. */
+private const val CLOCK_MARGIN = 60_000L
+
+/** The list with `stop` in it, in place of an earlier one about the same title. */
+fun List<PendingStop>.withPending(stop: PendingStop): List<PendingStop> =
+    (filterNot { it.sameTitle(stop) } + stop).takeLast(MAX_PENDING)
+
+/**
+ * The title was watched again since, here or on another device: sending this report would take
+ * its position back. `lastPlayed`: `UserData.lastPlayedDate` on the server.
+ */
+fun PendingStop.outdated(lastPlayed: String?): Boolean {
+    val last = lastPlayed?.let(::parseUtc) ?: return false
+    return at > 0 && last > at + CLOCK_MARGIN
+}

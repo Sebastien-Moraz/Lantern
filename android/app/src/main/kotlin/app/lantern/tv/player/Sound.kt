@@ -7,11 +7,14 @@ package app.lantern.tv.player
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import app.lantern.tv.BuildConfig
 import app.lantern.tv.tr
 
@@ -30,6 +33,9 @@ data class Sound(
 ) {
     /** The treatments work on the decoded sound. */
     val decoded get() = dialogue || night || normalize
+
+    /** Do the compressed tracks go out as they are, to an output that plays `formats`? */
+    fun sentAsIs(formats: List<String>) = passthrough && !decoded && formats.isNotEmpty()
 
     val label get() = describe(PASSTHROUGH_IN_MPV)
 
@@ -110,8 +116,33 @@ private val FORMATS = listOf(
  * names): what the device behind the HDMI output announces, and the user's "surround
  * sound" setting of the system.
  */
-fun passthroughFormats(context: Context): List<String> = runCatching {
+fun passthroughFormats(context: Context): List<String> {
     if (!PASSTHROUGH_IN_MPV) return emptyList()
+    knownFormats?.let { return it }
+    if (!watchingOutputs) {
+        watchingOutputs = true
+        runCatching {
+            context.applicationContext.getSystemService(AudioManager::class.java)
+                .registerAudioDeviceCallback(object : AudioDeviceCallback() {
+                    override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = forgetFormats()
+                    override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = forgetFormats()
+                }, Handler(Looper.getMainLooper()))
+        }
+    }
+    return askFormats(context).also { knownFormats = it }
+}
+
+/** The answer of `passthroughFormats` (each format takes a while to ask about), until the output changes. */
+@Volatile
+private var knownFormats: List<String>? = null
+private var watchingOutputs = false
+
+/** The audio output, or the system's "surround sound" setting, may have changed. */
+fun forgetFormats() {
+    knownFormats = null
+}
+
+private fun askFormats(context: Context): List<String> = runCatching {
     if (Build.VERSION.SDK_INT >= 29) {
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)

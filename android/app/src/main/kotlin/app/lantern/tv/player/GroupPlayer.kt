@@ -36,6 +36,9 @@ private const val SEEK_EVERY = 8_000L
 /** A seek not seen to finish (end of the file…) no longer holds the group. */
 private const val SEEK_TIMEOUT = 10_000L
 
+/** The drift is looked at (and the speed changed) no more often than this. */
+private const val CORRECT_EVERY = 500L
+
 /** `entry`: the title of the group's queue this player was opened for. Main thread only. */
 class GroupPlayer(private val sync: SyncPlay, private val entry: String, private val mpv: Mpv) {
     /**
@@ -57,6 +60,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
     private var stalledAt: Long? = null
     private var stallTold = false
     private var caughtUpAt = 0L
+    private var correctedAt = 0L
 
     /** Number of the last command: one that waits for its moment is dropped by the next. */
     private var command = 0
@@ -215,13 +219,14 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
 
         // playing: stays with the group
         val t = timeline ?: return
-        if (mpv.paused || sync.now < t.at + 500) return
+        if (mpv.paused || sync.now < t.at + 500 || now - correctedAt < CORRECT_EVERY) return
+        correctedAt = now
         val pos = mpv.exactPos()
         if (timeline !== t || waiting != null || mpv.paused || !following) return
         val target = t.positionAt(sync.now)
         when (val c = correction(target - pos, mpv.speed)) {
             // (a compressed track sent to the amplifier cannot be sped up)
-            is Correction.Speed -> if (!App.sound.passthrough) mpv.setSpeed(c.value)
+            is Correction.Speed -> if (!mpv.sentAsIs) mpv.setSpeed(c.value)
             Correction.Seek -> if (now - caughtUpAt > SEEK_EVERY) seek(target)
         }
     }

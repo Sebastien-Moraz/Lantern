@@ -3,6 +3,7 @@
 // with `GroupPlayer`.
 package app.lantern.tv
 
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -24,6 +25,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -63,10 +65,19 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
     private var ignored = false
 
     private val requests = Channel<SyncPlayRequest>(Channel.UNLIMITED)
-    private var clockOffset = 0L
+
+    /**
+     * From the time since the device started, which never jumps (the wall clock does, when the
+     * TV gets the time from the network) to the server's clock. Until it is measured, the
+     * device's own clock has to do.
+     */
+    private var clockOffset = System.currentTimeMillis() - SystemClock.elapsedRealtime()
 
     /** The server's clock, in ms since 1970. */
-    val now: Long get() = System.currentTimeMillis() + clockOffset
+    val now: Long get() = SystemClock.elapsedRealtime() + clockOffset
+
+    /** The title asked for from here is on its way to the group. */
+    val launching: Boolean get() = launch != null
 
     init {
         scope.launch {
@@ -84,8 +95,9 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
         // several measures in a row at first, then now and then
         val samples = ArrayDeque<ClockSample>()
         while (true) {
-            val sent = System.currentTimeMillis()
-            val sample = runCatching { client.utcTime() }.getOrNull()?.let { clockSample(sent, System.currentTimeMillis(), it) }
+            val sent = SystemClock.elapsedRealtime()
+            val sample = runCatching { withTimeout(CLOCK_TIMEOUT) { client.utcTime() } }.getOrNull()
+                ?.let { clockSample(sent, SystemClock.elapsedRealtime(), it) }
             if (sample == null) {
                 delay(5_000)
                 continue
@@ -96,7 +108,8 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
             clockOffset = best.offset
             if (samples.size == SAMPLES) {
                 // (how far ahead the server gives its commands depends on it)
-                ask(SyncPlayRequest.Ping(best.delay / 2))
+                // Not in the queue of the commands: a slow answer would hold them back.
+                runCatching { withTimeout(CLOCK_TIMEOUT) { client.syncPlay(SyncPlayRequest.Ping(best.delay / 2)) } }
                 delay(60_000)
             } else {
                 delay(50)
@@ -123,7 +136,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
         launch = asked
         App.say(tr("Lancement pour le groupe…", "Starting for the group…"))
         scope.launch {
-            val from = start ?: if (!App.prefs.resume) 0.0 else runCatching { client.item(itemId).resumeSecs }.getOrDefault(0.0)
+            val from = start ?: if (!App.prefs.resume) 0.0 else runCatching { client.playerItem(itemId).resumeSecs }.getOrDefault(0.0)
             if (launch !== asked || App.sync !== this@SyncPlay) return@launch
             ask(SyncPlayRequest.SetNewQueue(itemId, toTicks(from)))
             delay(10_000)
@@ -195,5 +208,8 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
 
     private companion object {
         const val SAMPLES = 4
+
+        /** For the measures of the clock, in ms. */
+        const val CLOCK_TIMEOUT = 5_000L
     }
 }

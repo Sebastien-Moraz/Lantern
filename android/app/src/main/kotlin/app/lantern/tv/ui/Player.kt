@@ -92,7 +92,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import app.lantern.tv.App
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
-import app.lantern.tv.catalogueVersion
+import app.lantern.tv.ScreenHold
+import app.lantern.tv.catalogueChanged
+import app.lantern.tv.catalogueStale
 import app.lantern.tv.jellyfin.Carry
 import app.lantern.tv.jellyfin.Chapter
 import app.lantern.tv.jellyfin.Client
@@ -111,7 +113,9 @@ import app.lantern.tv.jellyfin.label
 import app.lantern.tv.jellyfin.nextAfter
 import app.lantern.tv.jellyfin.previousBefore
 import app.lantern.tv.jellyfin.randomId
+import app.lantern.tv.jellyfin.sameId
 import app.lantern.tv.leftScreen
+import app.lantern.tv.screenHold
 import app.lantern.tv.player.GroupPlayer
 import app.lantern.tv.player.Mpv
 import app.lantern.tv.player.PASSTHROUGH_IN_MPV
@@ -121,9 +125,8 @@ import app.lantern.tv.player.triggerStart
 import app.lantern.tv.player.passthroughFormats
 import app.lantern.tv.player.Track
 import app.lantern.tv.tr
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
 /** A stream of the item: the original file, or a version transcoded by the server. */
@@ -150,6 +153,9 @@ private val FALLBACK_QUALITY = Quality(1920, 1080, 20_000_000)
 private class Playback(val client: Client, val item: Item, val source: MediaSource) {
     var stream by mutableStateOf<Stream?>(null)
     var wish: Wish? = null
+
+    /** Where the stream being prepared starts, in seconds. */
+    var opensAt = 0.0
     var segments by mutableStateOf<List<MediaSegment>>(emptyList())
     var next by mutableStateOf<Item?>(null)
     /** Card announcing the next episode. */
@@ -284,6 +290,22 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
+/** The title asked of the player last, to try it again. */
+private class Asked(val itemId: String, val start: Double?, val sourceId: String?)
+
+/** What the player is busy with, in the app's scope: it can outlive the page, or be given up. */
+private class Work {
+    /** A title or another quality is being opened: one at a time, the last one asked for. */
+    var opening: Job? = null
+
+    /** Segments and next episode of the title. */
+    var extras: Job? = null
+
+    /** The server is being told that a stream is over. */
+    var closing: Job? = null
+    var asked: Asked? = null
+}
+
 private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters, Group }
 
 /** Menus opened from "Réglages": back returns to it. */
@@ -316,6 +338,7 @@ fun Player(screen: PlayerScreen) {
     fun followed(): GroupPlayer? = group?.takeIf { it.following }
     var playback by remember { mutableStateOf<Playback?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val work = remember { Work() }
 
     var controls by remember { mutableStateOf(true) }
     var menu by remember { mutableStateOf<Menu?>(null) }
@@ -333,6 +356,9 @@ fun Player(screen: PlayerScreen) {
         seeking = false
     }
     var rootFocused by remember { mutableStateOf(false) }
+    // the video, or a control over it, has the focus
+    var focusInside by remember { mutableStateOf(false) }
+    val retryFocus = remember { FocusRequester() }
     // statistics panel: `null` when hidden
     var stats by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var showStats by remember { mutableStateOf(App.prefs.statsAtLaunch) }
@@ -349,17 +375,41 @@ fun Player(screen: PlayerScreen) {
     // segments already skipped automatically: seeking back into one does not skip it again
     val autoSkipped = remember { mutableSetOf<Pair<String, Double>>() }
 
+    var leaving by remember { mutableStateOf(false) }
+
     /** Ends a stream on the server: final position, and the transcoding if there is one. */
     suspend fun close(p: Playback, report: PlaybackReport) {
         if (runCatching { p.client.reportStopped(report) }.isFailure) App.keepPendingStop(p.client.session, report)
         if (report.playMethod == "Transcode") p.client.stopTranscoding(report.playSessionId)
     }
 
+    /**
+     * The current stream of `p` is over: the server is told, whatever becomes of the player.
+     * From then on `p` has no stream, so its end is told only once.
+     */
+    fun closeStream(p: Playback, report: PlaybackReport): Job {
+        p.stream = null
+        val before = work.closing
+        return App.scope.launch {
+            before?.join()
+            close(p, report)
+            catalogueStale = true
+        }.also { work.closing = it }
+    }
+
     /** Opens a stream of `p` at `pos` seconds, in place of the current one. */
     suspend fun open(p: Playback, quality: Quality?, pos: Double, audio: MediaStream?, burn: MediaStream?, wish: Wish, force: Boolean = false) {
+        p.opensAt = pos
         val old = p.stream?.let { p.report(mpv) }
         val stream = p.prepare(quality, pos, audio, burn, force)
-        if (old != null) close(p, old)
+        // (the page was left meanwhile: the server must not hear of a playback that never ends)
+        if (!mpv.alive || leaving) return
+        if (old != null) {
+            val closing = closeStream(p, old)
+            // (the server's encoder is freed before another one is asked for)
+            if (old.playMethod == "Transcode") closing.join()
+            if (!mpv.alive || leaving) return
+        }
         p.stream = stream
         p.wish = wish
         // the output chosen before the file opens: switching it after starts the decoder again
@@ -369,21 +419,29 @@ fun Player(screen: PlayerScreen) {
         val shared = followed()
         shared?.opening(again = old != null)
         mpv.load(stream.url, pos, p.startTracks(stream, wish), startPaused = shared != null)
+        // (the end of the stream before must not reach the server after this start)
+        work.closing?.join()
         runCatching { p.client.reportStart(p.report(mpv)) }
     }
 
-    /** Opens an item (its version `sourceId`): its record, the stream, then the extras (segments, next episode). */
-    fun play(itemId: String, start: Double?, sourceId: String? = null, finished: Boolean = mpv.ended) {
+    /**
+     * Opens an item (its version `sourceId`): its record (`known` if it is already there), the
+     * stream, and meanwhile the extras (segments, next episode).
+     */
+    fun play(itemId: String, start: Double?, sourceId: String? = null, finished: Boolean = mpv.ended, known: Item? = null) {
+        work.opening?.cancel()
+        work.extras?.cancel()
+        work.asked = Asked(itemId, start, sourceId)
+        error = null
         val previous = playback
         val ending = previous?.stream?.let { previous.report(mpv, finished) }
-        App.scope.launch {
-            if (previous != null && ending != null) {
-                close(previous, ending)
-                catalogueVersion++
-            }
+        val closing = if (previous != null && ending != null) closeStream(previous, ending) else null
+        work.opening = App.scope.launch {
+            // (the server's encoder is freed first)
+            if (ending?.playMethod == "Transcode") closing?.join()
             val client = App.client
             attempt({ error = it }) {
-                val item = client.item(itemId)
+                val item = known?.takeIf { sameId(it.id, itemId) && it.mediaSources.isNotEmpty() } ?: client.playerItem(itemId)
                 val source = item.source(sourceId)
                 if (source == null) {
                     error = tr("aucun fichier lisible pour cet élément", "no playable file for this item")
@@ -391,14 +449,24 @@ fun Player(screen: PlayerScreen) {
                 }
                 val p = Playback(client, item, source)
                 playback = p
-                val wish = p.defaults()
-                open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, wish.audio, null, wish)
                 // (a version is an item of its own for the server: its cut has its own timings)
                 val timed = if (item.mediaSources.size > 1) source.id else item.id
-                launch { runCatching { p.segments = client.mediaSegments(timed) } }
-                if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
+                work.extras = App.scope.launch {
+                    launch { runCatching { p.segments = client.mediaSegments(timed) } }
+                    if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
+                }
+                val wish = p.defaults()
+                open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, wish.audio, null, wish)
             }
         }
+    }
+
+    /** After an error: from where the video stopped, or what could not be opened again. */
+    fun retry() {
+        val p = playback
+        val asked = work.asked ?: return
+        if (p?.stream != null) play(p.item.id, mpv.pos, p.source.id, finished = false, known = p.item)
+        else play(asked.itemId, asked.start, asked.sourceId, finished = false)
     }
 
     /**
@@ -409,12 +477,18 @@ fun Player(screen: PlayerScreen) {
     fun playNext(finished: Boolean = false) {
         val p = playback ?: return
         val next = p.next ?: return
-        p.upNext = p.upNext.start()
         val sync = App.sync
         if (sync != null) {
-            sync.launch(next.id, null, null)
+            // (the group may refuse it: it can be asked for again then)
+            if (!sync.launching) {
+                p.upNext = p.upNext.start()
+                sync.launch(next.id, null, null)
+            }
             return
         }
+        // (asked for twice, by the countdown and a key for instance)
+        if (p.upNext.started) return
+        p.upNext = p.upNext.start()
         mpv.pause(true)
         play(next.id, null, finished = finished)
     }
@@ -434,19 +508,23 @@ fun Player(screen: PlayerScreen) {
     /** Reopens the current item at the current position with another quality or track. */
     fun reload(quality: Quality?, audio: MediaStream?, burn: MediaStream?, subtitle: MediaStream?, message: String, force: Boolean = false) {
         val p = playback ?: return
+        // (the next episode is on its way)
+        if (p.upNext.started && App.sync == null) return
         notice = message
-        App.scope.launch {
+        val pos = if (p.stream != null) mpv.pos else p.opensAt
+        work.opening?.cancel()
+        work.opening = App.scope.launch {
             attempt({ notice = tr("Changement impossible : $it", "Could not change: $it") }) {
-                open(p, quality, mpv.pos, audio, burn, Wish(audio, subtitle), force)
+                open(p, quality, pos, audio, burn, Wish(audio, subtitle), force)
             }
         }
     }
 
     // the surface is given back first (a moment), then the page closes
-    var leaving by remember { mutableStateOf(false) }
     fun leave() {
         if (leaving) return
         leaving = true
+        work.opening?.cancel()
         followed()?.stop()
         App.scope.launch {
             mpv.letGo()
@@ -465,7 +543,7 @@ fun Player(screen: PlayerScreen) {
         // (once: the next episodes keep the speed chosen in the menu)
         // (a group plays at the normal speed)
         if (group == null) mpv.setSpeed(App.prefs.speed)
-        play(screen.itemId, screen.start, screen.sourceId)
+        play(screen.itemId, screen.start, screen.sourceId, known = screen.item)
     }
 
     if (group != null) {
@@ -478,16 +556,34 @@ fun Player(screen: PlayerScreen) {
     DisposableEffect(Unit) {
         val window = (context as? Activity)?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val hold = ScreenHold(
+            release = {
+                // (a group would take the pause for its own: it is left in a moment)
+                if (followed() == null) mpv.pause(true)
+                mpv.releaseSurface()
+            },
+            regain = { mpv.regainSurface() },
+        )
+        screenHold = hold
         onDispose {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (screenHold === hold) screenHold = null
+            work.opening?.cancel()
+            work.extras?.cancel()
             val last = playback
             val report = last?.stream?.let { last.report(mpv, finished = mpv.ended) }
             mpv.destroy()
             if (last != null && report != null) {
-                App.scope.launch {
-                    close(last, report)
-                    catalogueVersion++
-                }
+                last.client.played(last.source.id, mpv.pos)
+                // (until the server knows, the pages do not trust the position they have)
+                catalogueStale = true
+                closeStream(last, report)
+            }
+            // the catalogue underneath catches up, once the server has the final position
+            val closing = work.closing
+            if (closing != null || catalogueStale) App.scope.launch {
+                closing?.join()
+                catalogueChanged()
             }
         }
     }
@@ -607,7 +703,7 @@ fun Player(screen: PlayerScreen) {
                 null -> tr("Directe, sans transcodage", "Direct, without transcoding")
                 else -> tr("Transcodée par le serveur · ${q.label}", "Transcoded by the server · ${q.label}")
             }
-            stats = listOf(tr("Lecture", "Playback") to method) + withContext(Dispatchers.Default) { mpv.stats() }
+            stats = listOf(tr("Lecture", "Playback") to method) + mpv.stats()
             delay(1000)
         }
     }
@@ -637,7 +733,7 @@ fun Player(screen: PlayerScreen) {
         controls = false
     }
     LaunchedEffect(controls, menu) {
-        if (!controls && menu == null) runCatching { (if (upNextShown) upNextFocus else root).requestFocus() }
+        if (!controls && menu == null && error == null) runCatching { (if (upNextShown) upNextFocus else root).requestFocus() }
     }
     LaunchedEffect(wantButtons, controls) {
         if (wantButtons && controls) {
@@ -653,8 +749,34 @@ fun Player(screen: PlayerScreen) {
     val segmentEndsFile = segment != null && segment.kind == "Outro" && mpv.duration > 0 && segment.end >= mpv.duration - 3
 
     LaunchedEffect(upNextShown) {
-        // (a menu keeps its own focus)
-        if (menu == null) runCatching { (if (upNextShown) upNextFocus else root).requestFocus() }
+        // (a menu keeps its own focus, and so do the controls: the user is choosing something
+        // there. The card gets it once they hide, or with the up key)
+        if (menu != null || error != null) return@LaunchedEffect
+        if (upNextShown) {
+            if (!controls && seekTarget == null) runCatching { upNextFocus.requestFocus() }
+        } else {
+            // (the card may have gone with the focus)
+            delay(50)
+            if (!controls || !focusInside) runCatching { root.requestFocus() }
+        }
+    }
+
+    /** The card is dismissed: the focus it had goes back to the video. */
+    fun cancelUpNext() {
+        current?.let { it.upNext = it.upNext.cancel() }
+        runCatching { root.requestFocus() }
+    }
+
+    // an error takes the place of the controls: the focus goes to its button, then back
+    var failedOnce by remember { mutableStateOf(false) }
+    LaunchedEffect(error != null) {
+        if (error != null) {
+            failedOnce = true
+            menu = null
+            runCatching { retryFocus.requestFocus() }
+        } else if (failedOnce) {
+            runCatching { root.requestFocus() }
+        }
     }
 
     fun seekBy(delta: Double) {
@@ -735,7 +857,7 @@ fun Player(screen: PlayerScreen) {
 
     /** Keys while the video itself has the focus (no button, no menu). */
     fun videoKey(event: KeyEvent): Boolean {
-        if (event.type != KeyEventType.KeyDown) return false
+        if (event.type != KeyEventType.KeyDown || error != null) return false
         activity++
         // held key: larger and larger steps
         val step = 10.0 * (1 + event.nativeKeyEvent.repeatCount / 6).coerceAtMost(6)
@@ -767,6 +889,7 @@ fun Player(screen: PlayerScreen) {
 
     /** Keys of the remote dedicated to playback, whatever has the focus. */
     fun mediaKey(event: KeyEvent): Boolean {
+        if (error != null) return false
         val code = event.nativeKeyEvent.keyCode
         val handled = when (code) {
             AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (event.type == KeyEventType.KeyDown) pause(!mpv.paused); true }
@@ -801,7 +924,7 @@ fun Player(screen: PlayerScreen) {
                 menu = null
                 wantButtons = true
             }
-            upNextShown -> current?.let { it.upNext = it.upNext.cancel() }
+            upNextShown -> cancelUpNext()
             controls && !mpv.paused && error == null -> controls = false
             else -> leave()
         }
@@ -812,7 +935,10 @@ fun Player(screen: PlayerScreen) {
             .fillMaxSize()
             .onPreviewKeyEvent { mediaKey(it) }
             .focusRequester(root)
-            .onFocusChanged { rootFocused = it.isFocused }
+            .onFocusChanged {
+                rootFocused = it.isFocused
+                focusInside = it.hasFocus
+            }
             .focusable()
             .onKeyEvent { if (rootFocused) videoKey(it) else { if (it.type == KeyEventType.KeyDown) activity++; false } },
     ) {
@@ -856,7 +982,9 @@ fun Player(screen: PlayerScreen) {
                     Txt(tr("Lecture impossible", "Playback failed"), size = 22.sp, weight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
                     Txt(message, size = 14.sp, color = T2)
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(20.dp))
+                    PillButton(tr("Réessayer", "Retry"), { retry() }, Modifier.focusRequester(retryFocus), primary = true, icon = Icon.Restart)
+                    Spacer(Modifier.height(16.dp))
                     Txt(tr("Retour pour revenir au catalogue.", "Press back to return to the catalogue."), size = 13.sp, color = T3)
                 }
             }
@@ -910,7 +1038,7 @@ fun Player(screen: PlayerScreen) {
                     current.upNext,
                     playFocus = upNextFocus,
                     onPlay = { playNext(finished = true) },
-                    onCancel = { current.upNext = current.upNext.cancel() },
+                    onCancel = { cancelUpNext() },
                     onDown = { runCatching { root.requestFocus() } },
                 )
             }

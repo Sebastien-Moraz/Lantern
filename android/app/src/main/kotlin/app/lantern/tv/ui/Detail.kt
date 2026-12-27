@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -59,6 +60,8 @@ import app.lantern.tv.DetailScreen
 import app.lantern.tv.PersonScreen
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
+import app.lantern.tv.catalogueChanged
+import app.lantern.tv.catalogueStale
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.episodeCount
 import app.lantern.tv.jellyfin.Item
@@ -70,20 +73,36 @@ import app.lantern.tv.seasonCount
 import app.lantern.tv.tr
 import app.lantern.tv.unwatchedCount
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val DETAIL_POSTER_W = 168.dp
 
 @Composable
 fun Detail(screen: DetailScreen) {
-    LaunchedEffect(catalogueVersion) {
+    var tries by remember { mutableIntStateOf(0) }
+    LaunchedEffect(catalogueVersion, tries) {
+        val version = catalogueVersion
+        // (back from another page, and nothing has changed since)
+        if (screen.item != null && screen.loadedVersion == version) return@LaunchedEffect
         attempt({ screen.error = it }) {
-            val item = App.client.item(screen.itemId)
-            screen.item = item
-            if (item.kind == "Series") {
+            val client = App.client
+            val item = client.item(screen.itemId)
+            if (item.kind != "Series") {
+                screen.item = item
+            } else {
                 val previousNext = screen.nextUp?.seasonId
-                screen.nextUp = App.client.seriesNextUp(item.id)
-                screen.seasons = App.client.seasons(item.id)
+                // before the page shows: the play button, made from them, is the one to get
+                // the focus (otherwise the favorite button, there first, had it)
+                coroutineScope {
+                    val nextUp = async { client.seriesNextUp(item.id) }
+                    val seasons = async { client.seasons(item.id) }
+                    val next = nextUp.await()
+                    screen.seasons = seasons.await()
+                    screen.nextUp = next
+                }
                 // opens on the season of the next episode to watch, and follows it when it
                 // moves on to the next season (unless a season was picked by hand)
                 val followsNext = screen.season == null ||
@@ -91,8 +110,13 @@ fun Detail(screen: DetailScreen) {
                 screen.holdSeason = false
                 val season = (if (followsNext) screen.nextUp?.seasonId else null) ?: screen.season ?: screen.seasons.firstOrNull()?.id
                 screen.season = season
-                if (season != null) screen.episodes = App.client.episodes(item.id, season)
+                // (without a next episode, the play button starts one of the season)
+                if (screen.nextUp != null) screen.item = item
+                if (season != null) screen.episodes = client.episodes(item.id, season)
+                screen.item = item
             }
+            screen.error = null
+            screen.loadedVersion = version
         }
     }
 
@@ -110,7 +134,12 @@ fun Detail(screen: DetailScreen) {
 
     val item = screen.item
     if (item == null) {
-        screen.error?.let { Notice(tr("Chargement impossible : $it", "Could not load: $it"), error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+        screen.error?.let {
+            LoadError(it) {
+                screen.error = null
+                tries++
+            }
+        } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
         return
     }
 
@@ -186,7 +215,7 @@ fun Detail(screen: DetailScreen) {
                     scope.launch {
                         attempt {
                             App.client.setPlayed(ep.id, !ep.played)
-                            catalogueVersion++
+                            catalogueChanged()
                         }
                     }
                 },
@@ -212,7 +241,8 @@ private fun EpisodeMenu(ep: Item, onPlayed: () -> Unit, onClose: () -> Unit) {
 
 /**
  * Warms up the file the play button would start (see `Client.warmUp`), while the page is on
- * display: leaving it, or playing, cancels the reads.
+ * display: leaving it, or playing, cancels the reads. Not at once: a page only passed through
+ * reads nothing, and its images come first.
  */
 @Composable
 private fun WarmUp(screen: DetailScreen) {
@@ -221,12 +251,25 @@ private fun WarmUp(screen: DetailScreen) {
     val target = if (item.kind == "Series") nextEpisodeOf(screen)?.id else item.id.takeIf { item.isPlayable }
     LaunchedEffect(target, screen.sourceId, onTop) {
         if (target == null || !onTop) return@LaunchedEffect
+        delay(900)
         attempt {
             // (an episode of the series page comes without its files)
-            val full = if (item.id == target) item else App.client.item(target)
+            val full = if (item.id == target) item else App.client.playerItem(target).also { screen.nextFiles = it }
             App.client.warmUp(full, if (App.prefs.resume) full.resumeSecs else 0.0, screen.sourceId)
         }
     }
+}
+
+/**
+ * The title `id` with its files if the page has them, for the player not to ask again. Not
+ * while the page is out of date: its resume position would be too.
+ */
+private fun known(screen: DetailScreen, id: String): Item? {
+    if (catalogueStale || screen.loadedVersion != catalogueVersion) return null
+    screen.item?.let { if (it.id == id) return it }
+    // (the files do not change, the position does: the one of the page is the latest)
+    return screen.nextFiles?.takeIf { it.id == id }
+        ?.let { files -> nextEpisodeOf(screen)?.takeIf { it.id == id }?.let { files.copy(userData = it.userData) } }
 }
 
 /** Episode the play button of a series starts. */
@@ -358,7 +401,7 @@ private fun toggleFavorite(screen: DetailScreen, item: Item) {
         try {
             attempt({ screen.item = screen.item?.withFavorite(!favorite) }) {
                 App.client.setFavorite(item.id, favorite)
-                catalogueVersion++
+                catalogueChanged()
             }
         } finally {
             screen.favoriting = false
@@ -374,7 +417,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
         scope.launch {
             attempt {
                 App.client.setPlayed(id, played)
-                catalogueVersion++
+                catalogueChanged()
             }
         }
     }
@@ -391,7 +434,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
                 }
                 PillButton(
                     label,
-                    { App.open(PlayerScreen(next.id, null)) },
+                    { App.open(PlayerScreen(next.id, null, item = known(screen, next.id))) },
                     Modifier.screenFocus(screen, "play", default = true, version = next.id),
                     primary = true,
                     icon = Icon.Play,
@@ -410,7 +453,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
             val resume = item.resumeSecs
             PillButton(
                 if (resume > 1) tr("Reprendre à ${fmtTime(resume)}", "Resume at ${fmtTime(resume)}") else tr("Lire", "Play"),
-                { App.open(PlayerScreen(item.id, null, item.source(screen.sourceId)?.id)) },
+                { App.open(PlayerScreen(item.id, null, item.source(screen.sourceId)?.id, item = known(screen, item.id))) },
                 Modifier.screenFocus(screen, "play", default = true),
                 primary = true,
                 icon = Icon.Play,
@@ -418,7 +461,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
             if (resume > 1) {
                 PillButton(
                     tr("Depuis le début", "From the beginning"),
-                    { App.open(PlayerScreen(item.id, 0.0, item.source(screen.sourceId)?.id)) },
+                    { App.open(PlayerScreen(item.id, 0.0, item.source(screen.sourceId)?.id, item = known(screen, item.id))) },
                     Modifier.screenFocus(screen, "restart"),
                     icon = Icon.Restart,
                 )

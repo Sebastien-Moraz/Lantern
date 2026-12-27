@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.JSON
+import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.jellyfin.PendingStop
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
@@ -22,10 +23,12 @@ import app.lantern.tv.jellyfin.SyncPlayGroup
 import app.lantern.tv.jellyfin.SyncPlayGroupUpdate
 import app.lantern.tv.jellyfin.SyncPlayRequest
 import app.lantern.tv.jellyfin.SyncPlayUpdateType
+import app.lantern.tv.jellyfin.outdated
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.jellyfin.sameId
 import app.lantern.tv.jellyfin.sameAccount
 import app.lantern.tv.jellyfin.withAccount
+import app.lantern.tv.jellyfin.withPending
 import app.lantern.tv.jellyfin.withoutAccount
 import app.lantern.tv.player.Sound
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +38,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
 
 class LanternApp : Application() {
     override fun onCreate() {
@@ -50,6 +58,9 @@ sealed class Screen {
 
     /** The screen is shown again and `focusKey` has not got the focus back yet. */
     var restoring = false
+
+    /** `catalogueVersion` its content dates from: shown again, it only loads what changed since. */
+    var loadedVersion = -1
 
     /** Times the screen came back from under the player, kept alive meanwhile (see `Root`). */
     var returns by mutableIntStateOf(0)
@@ -103,6 +114,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var holdSeason = false
     var episodes by mutableStateOf<List<Item>>(emptyList())
     var nextUp by mutableStateOf<Item?>(null)
+    /** The episode the play button starts, with its files (read for the warm-up). */
+    var nextFiles: Item? = null
     /** Titles close to this one (loaded once: the server does not always give the same). */
     var similar by mutableStateOf<List<Item>>(emptyList())
     /** Collections (sagas) holding the film. */
@@ -212,12 +225,49 @@ data class Prefs(
  * `start`: position in seconds; `null` resumes where the user stopped (if the settings say so).
  * `sourceId`: version to play (see `Item.source`).
  * `entry`: opened by the SyncPlay group, for this entry of its queue.
+ * `item`: the title with its files, when the page that opens the player has just loaded it.
  */
-class PlayerScreen(val itemId: String, val start: Double?, val sourceId: String? = null, val entry: String? = null) : Screen()
+class PlayerScreen(
+    val itemId: String,
+    val start: Double?,
+    val sourceId: String? = null,
+    val entry: String? = null,
+    val item: Item? = null,
+) : Screen()
 
 /** Rows of the home page. `library`: name of the library whose latest additions they are. */
-class HomeRow(val key: String, val items: List<Item>, val landscape: Boolean, val library: String? = null)
-class HomeData(val views: List<Item>, val rows: List<HomeRow>)
+@kotlinx.serialization.Serializable
+data class HomeRow(val key: String, val items: List<Item>, val landscape: Boolean, val library: String? = null)
+
+@kotlinx.serialization.Serializable
+data class HomeData(val views: List<Item>, val rows: List<HomeRow>)
+
+/** The last home page of each account, on disk: shown at once when the app opens. */
+class HomeCache(private val dir: File) {
+    // (the name of the file tells nothing of the account)
+    private fun file(session: Session): File {
+        val account = "${session.server}|${session.userId}".toByteArray()
+        return File(dir, "home-${UUID.nameUUIDFromBytes(account)}.json")
+    }
+
+    suspend fun read(session: Session): HomeData? = withContext(Dispatchers.IO) {
+        runCatching { JSON.decodeFromString(HomeData.serializer(), file(session).readText()) }.getOrNull()
+    }
+
+    suspend fun write(session: Session, data: HomeData): Unit = withContext(Dispatchers.IO) {
+        runCatching {
+            // (never half written: the app may be closed at any moment)
+            val target = file(session)
+            val draft = File.createTempFile("home", ".tmp", dir)
+            draft.writeText(JSON.encodeToString(HomeData.serializer(), data))
+            if (!draft.renameTo(target)) draft.delete()
+        }
+    }
+
+    fun forget(session: Session) {
+        file(session).delete()
+    }
+}
 
 object App {
     private lateinit var context: Context
@@ -275,24 +325,59 @@ object App {
     /**
      * End of a playback the server did not receive (network down at that moment): kept
      * and sent again with the next catalogue load, so that the watched mark and the
-     * resume point are not lost.
+     * resume point are not lost. One per title and account. (main thread)
      */
     fun keepPendingStop(owner: Session, r: app.lantern.tv.jellyfin.PlaybackReport) {
-        val pending = PendingStop(owner.server, owner.userId, r)
-        context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
-            .putString("pendingStop", JSON.encodeToString(PendingStop.serializer(), pending)).apply()
+        pendingStops = pendingStops.withPending(PendingStop(owner.server, owner.userId, r, System.currentTimeMillis()))
     }
 
-    suspend fun flushPendingStop() {
-        val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
-        val text = prefs.getString("pendingStop", null) ?: return
-        val pending = runCatching { JSON.decodeFromString(PendingStop.serializer(), text) }.getOrNull()
-        // sent as the account that was watching, which may not be the one in use now
-        val owner = pending?.let { p -> accounts.firstOrNull { it.server == p.server && it.userId == p.userId } }
-        if (owner == null || runCatching { Client(owner).reportStopped(pending.report) }.isSuccess) {
-            prefs.edit().remove("pendingStop").apply()
+    private val PENDING = kotlinx.serialization.builtins.ListSerializer(PendingStop.serializer())
+
+    private var pendingStops: List<PendingStop>
+        get() {
+            val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
+            val list = prefs.getString("pendingStops", null)
+                ?.let { runCatching { JSON.decodeFromString(PENDING, it) }.getOrNull() }.orEmpty()
+            // (the only one an earlier version kept)
+            val single = prefs.getString("pendingStop", null)
+                ?.let { runCatching { JSON.decodeFromString(PendingStop.serializer(), it) }.getOrNull() }
+            return if (single == null || list.any { it.sameTitle(single) }) list else listOf(single) + list
         }
+        set(value) {
+            context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
+                .putString("pendingStops", JSON.encodeToString(PENDING, value)).remove("pendingStop").apply()
+        }
+
+    private val flushing = Mutex()
+
+    /** Sends the ends of playback kept; `true` if the server's resume points have changed with it. */
+    suspend fun flushPendingStop(): Boolean = flushing.withLock {
+        var sent = false
+        val unreachable = HashSet<String>()
+        for (pending in pendingStops) {
+            if (pending.server in unreachable) continue
+            // sent as the account that was watching, which may not be the one in use now
+            val owner = accounts.firstOrNull { it.server == pending.server && it.userId == pending.userId }
+            val done = owner == null || try {
+                val c = if (owner.sameAccount(client.session)) client else Client(owner)
+                if (!pending.outdated(c.playerItem(pending.report.itemId).userData?.lastPlayedDate)) {
+                    c.reportStopped(pending.report)
+                    sent = true
+                }
+                true
+            } catch (e: JellyfinException) {
+                if (e.code == null) unreachable += pending.server
+                // (the title is gone from the server: nothing to tell about it)
+                e.code == 404
+            }
+            // (one kept meanwhile about the same title stays)
+            if (done) pendingStops = pendingStops - pending
+        }
+        sent
     }
+
+    /** Only once `init` has run. */
+    val homeCache by lazy { HomeCache(context.cacheDir) }
 
     /** Accounts signed in on this device, the one in use among them. */
     var accounts by mutableStateOf<List<Session>>(emptyList())
@@ -371,7 +456,7 @@ object App {
         if (!c.session.loggedIn) return
         val user = runCatching { c.currentUser() }.getOrNull() ?: return
         if (client !== c || user.primaryImageTag == c.session.primaryImageTag) return
-        client = Client(c.session.copy(primaryImageTag = user.primaryImageTag))
+        client = Client(c.session.copy(primaryImageTag = user.primaryImageTag), c.memory)
         save(client.session)
     }
 
@@ -499,6 +584,7 @@ object App {
 
     /** The session is no longer valid, or the user signs out: back to the sign-in page. */
     fun signOut() {
+        homeCache.forget(client.session)
         accounts = accounts.withoutAccount(client.session)
         useClient(Client(client.session.copy(token = "", userId = "", userName = "", primaryImageTag = null)))
     }

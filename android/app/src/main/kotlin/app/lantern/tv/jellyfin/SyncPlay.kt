@@ -16,6 +16,7 @@ import kotlinx.serialization.json.putJsonArray
 import java.time.Instant
 import java.time.OffsetDateTime
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /** A group of clients watching together. */
@@ -198,8 +199,12 @@ sealed interface Correction {
  */
 fun correction(drift: Double, speed: Double): Correction = when {
     abs(drift) > 2 -> Correction.Seek
-    // (5 % is not heard: the pitch is kept)
-    abs(drift) > (if (speed != 1.0) 0.03 else 0.12) -> Correction.Speed(1 + (drift / 4).coerceIn(-0.05, 0.05))
+    abs(drift) > (if (speed != 1.0) 0.03 else 0.12) -> {
+        // (5 % is not heard: the pitch is kept). In whole hundredths, and a correction under way
+        // stays as it is for one hundredth more or less: each change of speed disturbs the sound.
+        val wanted = (100 + (drift * 25).coerceIn(-5.0, 5.0).roundToInt()) / 100.0
+        Correction.Speed(if (speed != 1.0 && abs(wanted - speed) < 0.015) speed else wanted)
+    }
     else -> Correction.Speed(1.0)
 }
 

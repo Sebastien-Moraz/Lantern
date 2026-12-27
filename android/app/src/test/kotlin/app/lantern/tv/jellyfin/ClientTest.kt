@@ -19,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 /** The requests sent, and what is made of the answers, against a pretend server. */
 class ClientTest {
@@ -180,6 +181,33 @@ class ClientTest {
         }
         assertEquals(listOf("yes"), client.collectionsOf("film").map { it.id })
         assertEquals(3, server.requestCount)
+        // the other films are known from the same requests
+        assertEquals(listOf("no", "yes"), client.collectionsOf("other").map { it.id })
+        assertTrue(client.collectionsOf("none").isEmpty())
+        assertEquals(3, server.requestCount)
+        val contents = List(3) { server.takeRequest().url }.filter { it.queryParameter("parentId") != null }
+        for (name in listOf("enableUserData", "enableImages", "enableTotalRecordCount")) {
+            assertTrue(contents.all { it.queryParameter(name) == "false" })
+        }
+        // until the library changes
+        client.memory.forgetCatalogue()
+        client.collectionsOf("film")
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun `collections that could not all be read are looked up again`() = runBlocking {
+        var broken = true
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = when (request.url.queryParameter("parentId")) {
+                "a" -> MockResponse(body = """{"Items":[{"Id":"film"}]}""")
+                "b" -> if (broken) MockResponse(code = 500) else MockResponse(body = """{"Items":[{"Id":"film"}]}""")
+                else -> MockResponse(body = """{"Items":[{"Id":"a"},{"Id":"b"}]}""")
+            }
+        }
+        assertEquals(listOf("a"), client.collectionsOf("film").map { it.id })
+        broken = false
+        assertEquals(listOf("a", "b"), client.collectionsOf("film").map { it.id })
     }
 
     @Test
@@ -236,18 +264,32 @@ class ClientTest {
             answer("""{"TotalRecordCount":4,"Items":[${film("a", "HDR10")},${film("b", "SDR")},{"Id":"c"}]}""")
             answer("""{"TotalRecordCount":4,"Items":[${film("d", "DOVI")}]}""")
         }
+        fun titles() = answer("""{"Items":[{"Id":"d"},{"Id":"c"},{"Id":"b"},{"Id":"a"}]}""")
         batches()
-        val page = client.library(library("movies"), 0, 120, LibraryQuery(onlyHdr = true))
-        assertEquals(listOf(Item("a"), Item("d")), page.items)
+        titles()
+        // in the order of the server, for the sort asked
+        val page = client.library(library("movies"), 0, 120, LibraryQuery(Sort.Rating, unplayed = true, onlyHdr = true))
+        assertEquals(listOf(Item("d"), Item("a")), page.items)
         assertEquals(2, page.totalRecordCount)
         val urls = List(2) { server.takeRequest().url }
         assertEquals(listOf("0", "3"), urls.map { it.queryParameter("startIndex") })
-        assertTrue(urls.all { "MediaSources" in it.queryParameter("fields")!! })
-        // random order: never shuffled by the server between two batches
-        batches()
+        assertTrue(urls.all { it.queryParameter("fields") == "MediaSources" && it.queryParameter("limit") == "100" })
+        // (what is kept must not depend on the filters of the moment)
+        assertTrue(urls.all { it.queryParameter("isPlayed") == null })
+        val list = server.takeRequest().url
+        assertEquals("CommunityRating,SortName" to "false", list.queryParameter("sortBy") to list.queryParameter("isPlayed"))
+        assertFalse("MediaSources" in list.queryParameter("fields")!!)
+        // random order: never shuffled by the server; the files are not looked at again
+        titles()
         val shuffled = client.library(library("movies"), 0, 120, LibraryQuery(Sort.Random, onlyHdr = true))
         assertEquals(setOf("a", "d"), shuffled.items.map { it.id }.toSet())
-        repeat(2) { assertEquals("SortName", server.takeRequest().url.queryParameter("sortBy")) }
+        assertEquals("SortName", server.takeRequest().url.queryParameter("sortBy"))
+        assertEquals(4, server.requestCount)
+        // until the library changes
+        client.memory.forgetCatalogue()
+        answer("""{"Items":[]}""")
+        assertTrue(client.library(library("movies"), 0, 120, LibraryQuery(onlyHdr = true)).items.isEmpty())
+        assertEquals(5, server.requestCount)
     }
 
     @Test
@@ -274,34 +316,47 @@ class ClientTest {
 
     @Test
     fun `warm-up reads the header, the end and around the resume point`() {
-        // 7200 MiB over 7200 s: 1 MiB a second, 40 s of margin
+        // 7200 MiB over 7200 s: 1 MiB a second, 5 s of margin
         val size = 7200 * mib
         assertEquals(
-            listOf(0L..4 * mib, size - 16 * mib..size - 1, 3560 * mib..3640 * mib),
+            listOf(0L..mib - 1, size - 4 * mib..size - 1, 3595 * mib..3605 * mib - 1),
             warmUpRanges(size, 7200.0, 3600.0),
         )
     }
 
     @Test
-    fun `warm-up ranges stay in the file, with a bounded margin`() {
-        assertEquals(listOf(0L..999L, 0L..999L, 0L..999L), warmUpRanges(1000, 100.0, 50.0))
+    fun `warm-up ranges stay in the file, never twice at the same place`() {
+        assertEquals(listOf(0L..999L), warmUpRanges(1000, 100.0, 50.0))
         val size = 1000 * mib
-        // low and high bitrate: margin of 8 to 48 MiB; unknown duration: from the start
-        assertEquals(0L..8 * mib, warmUpRanges(size, 100_000.0, 0.0)[2])
-        assertEquals(size - 48 * mib..size - 1, warmUpRanges(size, 100.0, 500.0)[2])
-        assertEquals(0L..40 * mib, warmUpRanges(size, 0.0, 50.0)[2])
+        val tail = size - 2 * mib..size - 1
+        // from the start: the header is part of it; low bitrate, then unknown duration
+        assertEquals(listOf(0L..4 * mib - 1, tail), warmUpRanges(size, 100_000.0, 0.0))
+        assertEquals(listOf(0L..5 * mib - 1, tail), warmUpRanges(size, 0.0, 50.0))
+        // near the end, high bitrate
+        assertEquals(listOf(0L..mib - 1, size - 8 * mib..size - 1), warmUpRanges(size, 100.0, 500.0))
+    }
+
+    @Test
+    fun `warm-up stays small whatever the film`() {
+        for (gib in listOf(1L, 8L, 30L, 90L)) for (at in listOf(0.0, 60.0, 3600.0, 7100.0)) {
+            val read = warmUpRanges(gib * 1024 * mib, 7200.0, at).sumOf { it.last - it.first + 1 }
+            assertTrue("$gib GiB at $at: $read", read <= 21 * mib)
+        }
     }
 
     private fun film(size: Long?) = Item(id = "f", runTimeTicks = 1_000_000_000, mediaSources = listOf(MediaSource(id = "s", size = size)))
 
     @Test
-    fun `warm-up asks for the three ranges and ignores errors`() = runBlocking {
+    fun `warm-up asks for its ranges and ignores errors`() = runBlocking {
+        val size = 1000 * mib
         repeat(3) { answer("gone", 404) }
-        client.warmUp(film(1000), 0.0)
-        val requests = List(3) { server.takeRequest() }
-        for (request in requests) {
+        client.warmUp(film(size), 50.0)
+        val ranges = warmUpRanges(size, 100.0, 50.0)
+        assertEquals(3, ranges.size)
+        for (range in ranges) {
+            val request = server.takeRequest()
             assertEquals("/Videos/f/stream?static=true&mediaSourceId=s", request.target)
-            assertEquals("bytes=0-999", request.headers["Range"])
+            assertEquals("bytes=${range.first}-${range.last}", request.headers["Range"])
             assertTrue(request.headers["Authorization"]!!.contains("Token=\"secret\""))
         }
         // nothing to read without a size
@@ -310,23 +365,107 @@ class ClientTest {
     }
 
     @Test
+    fun `warm-up reads one range at a time`() = runBlocking {
+        val running = AtomicInteger()
+        val most = AtomicInteger()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                most.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+                Thread.sleep(30)
+                running.decrementAndGet()
+                return MockResponse(code = 206, body = "x")
+            }
+        }
+        client.warmUp(film(1000 * mib), 50.0)
+        assertEquals(3 to 1, server.requestCount to most.get())
+    }
+
+    @Test
+    fun `warm-up is not done again at the same place`() = runBlocking {
+        answer("x", 206)
+        client.warmUp(film(1000), 10.0)
+        client.warmUp(film(1000), 20.0)
+        assertEquals(1, server.requestCount)
+        // elsewhere in the file
+        answer("x", 206)
+        client.warmUp(film(1000), 80.0)
+        assertEquals(2, server.requestCount)
+        // where the player has just stopped
+        client.played("s", 5.0)
+        client.warmUp(film(1000), 5.0)
+        assertEquals(2, server.requestCount)
+        // failed: tried again
+        answer("gone", 404)
+        client.warmUp(film(1000), 50.0)
+        answer("gone", 404)
+        client.warmUp(film(1000), 50.0)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun `a file does not stay warm, nor a change recent`() {
+        val memory = ClientMemory()
+        memory.setWarm("s", 100.0, now = 0)
+        assertTrue(memory.isWarm("s", 130.0, now = 299_000))
+        assertFalse(memory.isWarm("s", 131.0, now = 0))
+        assertFalse(memory.isWarm("s", 100.0, now = 300_000))
+        assertFalse(memory.isWarm("other", 100.0, now = 0))
+        assertFalse(memory.isEcho(now = 0))
+        memory.changedHere(now = 1_000)
+        assertTrue(memory.isEcho(now = 3_999))
+        assertFalse(memory.isEcho(now = 4_000))
+    }
+
+    @Test
+    fun `changes made from here are told apart from the others`() = runBlocking {
+        answer("""{"Items":[]}""")
+        client.views()
+        assertFalse(client.memory.isEcho())
+        answer("{}")
+        client.setPlayed("i", true)
+        assertTrue(client.memory.isEcho())
+    }
+
+    @Test
+    fun `cancelling a request drops it at once`() = runBlocking {
+        server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build())
+        val job = launch(Dispatchers.Default) { client.views() }
+        server.takeRequest()
+        withTimeout(2_000) { job.cancelAndJoin() }
+        withTimeout(2_000) { while (http.dispatcher.runningCallsCount() > 0) delay(10) }
+    }
+
+    @Test
+    fun `the player asks for the files only`() = runBlocking {
+        answer("""{"Items":[{"Id":"f","MediaSources":[{"Id":"s"}]}]}""")
+        assertEquals("s", client.playerItem("f").mediaSources.single().id)
+        val url = server.takeRequest().url
+        assertEquals("/Items" to "f", url.encodedPath to url.queryParameter("ids"))
+        assertEquals("MediaSources,Trickplay,Chapters", url.queryParameter("fields"))
+        // not listed: its full record
+        answer("""{"Items":[]}""")
+        answer("""{"Id":"f"}""")
+        assertEquals("f", client.playerItem("f").id)
+        assertEquals("/Items", server.takeRequest().url.encodedPath)
+        assertEquals("/Items/f", server.takeRequest().url.encodedPath)
+    }
+
+    @Test
     fun `warm-up reads the version picked`() = runBlocking {
-        repeat(3) { answer("gone", 404) }
+        answer("gone", 404)
         val item = Item(id = "f", mediaSources = listOf(MediaSource(id = "a", size = 1000), MediaSource(id = "b", size = 500)))
         client.warmUp(item, 0.0, "b")
-        repeat(3) {
-            val request = server.takeRequest()
-            assertEquals("/Videos/f/stream?static=true&mediaSourceId=b", request.target)
-            assertEquals("bytes=0-499", request.headers["Range"])
-        }
+        val request = server.takeRequest()
+        assertEquals("/Videos/f/stream?static=true&mediaSourceId=b", request.target)
+        assertEquals("bytes=0-499", request.headers["Range"])
     }
 
     @Test
     fun `cancelling the warm-up stops the reads at once`() = runBlocking {
-        // answers that never come
-        repeat(3) { server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build()) }
+        // an answer that never comes
+        server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build())
         val job = launch(Dispatchers.Default) { client.warmUp(film(1000), 0.0) }
-        repeat(3) { server.takeRequest() }
+        server.takeRequest()
         withTimeout(2_000) { job.cancelAndJoin() }
         // the connections are closed, not left to time out
         withTimeout(2_000) { while (http.dispatcher.runningCallsCount() > 0) delay(10) }

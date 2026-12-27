@@ -10,20 +10,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -35,6 +42,8 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 
 private const val CLIENT_NAME = "Lantern"
 private val CLIENT_VERSION get() = app.lantern.tv.BuildConfig.VERSION_NAME
@@ -42,11 +51,27 @@ private val CLIENT_VERSION get() = app.lantern.tv.BuildConfig.VERSION_NAME
 /** Fields requested for lists (posters, progress): without the overviews. */
 private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 
-/** For the HDR filter: the files too, far heavier. */
-private const val HDR_FIELDS = "$LIST_FIELDS,MediaSources"
+/** Titles asked for at once, with their files (heavy), to find the HDR ones. */
+private const val HDR_BATCH = 100
 
-/** Titles asked for at once with `HDR_FIELDS`. */
-private const val HDR_BATCH = 200
+/** What the player needs of an item, on top of its basic fields. */
+private const val PLAYER_FIELDS = "MediaSources,Trickplay,Chapters"
+
+/** Time an ordinary request may take in all, and one the server has to work for, in seconds. */
+private const val CALL_TIMEOUT = 15L
+private const val LONG_CALL_TIMEOUT = 90L
+
+/** Requests sent at the same time to the server (5 by default: the home page alone sends more). */
+private const val MAX_REQUESTS = 12
+
+/** The server pushes the news of a change made from here within this time, in ms. */
+private const val ECHO_MS = 3_000L
+
+/** A file read ahead stays in the server's memory about this long, in ms. */
+private const val WARM_MS = 5 * 60_000L
+
+/** Places of a file this close are covered by the same reads, in seconds. */
+private const val WARM_SECS = 30.0
 
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
@@ -54,6 +79,9 @@ private const val DETAIL_FIELDS =
     "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers,Chapters"
 
 private const val MIB = 1L shl 20
+
+/** For the lists that show neither their length nor more than one image of a kind. */
+private val LIGHT_LIST = arrayOf("enableTotalRecordCount" to "false", "imageTypeLimit" to "1")
 
 /** Collections queried at the same time when looking for those of a film. */
 private const val COLLECTION_BATCH = 6
@@ -68,20 +96,34 @@ private fun playlistPage(all: List<Item>, start: Int, limit: Int): ItemsResult {
 }
 
 /**
- * Byte ranges of a file of `size` bytes that mpv reads to start at `at` seconds: the header,
- * the end (MKV index) and around the resume position (as `warm_up` on the desktop).
+ * Byte ranges of a file of `size` bytes that mpv reads to start at `at` seconds, in the order
+ * to read them: the header, the end (MKV index), then around the resume position. Those that
+ * touch are read as one. Small on purpose (about 20 MiB at most): they all go through the
+ * Wi-Fi of the TV box, for a video that may never be played.
  */
 internal fun warmUpRanges(size: Long, duration: Double, at: Double): List<LongRange> {
+    val last = size - 1
     val pos = if (duration > 0) (size * (at / duration).coerceIn(0.0, 1.0)).toLong() else 0L
-    // the position is estimated at the average bitrate, which varies along the film:
-    // margin of about ±40 s of video
+    // the position is estimated at the average bitrate, which varies along the film
     val perSecond = if (duration > 0) (size / duration).toLong() else MIB
-    val margin = (perSecond * 40).coerceIn(8 * MIB, 48 * MIB)
-    return listOf(
-        0L..minOf(4 * MIB, size - 1),
-        maxOf(size - 16 * MIB, 0L)..size - 1,
-        maxOf(pos - margin, 0L)..minOf(pos + margin, size - 1),
-    )
+    val margin = (perSecond * 5).coerceIn(4 * MIB, 8 * MIB)
+    // (the index grows with the length of the film, and its size with it)
+    val tail = (size / 1000).coerceIn(2 * MIB, 4 * MIB)
+    val merged = mutableListOf<LongRange>()
+    for (range in listOf(
+        0L..minOf(MIB - 1, last),
+        maxOf(pos - margin, 0L)..minOf(pos + margin - 1, last),
+        maxOf(size - tail, 0L)..last,
+    )) {
+        val before = merged.lastOrNull()
+        if (before != null && range.first <= before.last + 1) {
+            merged[merged.lastIndex] = before.first..maxOf(before.last, range.last)
+        } else {
+            merged += range
+        }
+    }
+    // (at most three, by position: the middle one comes last)
+    return if (merged.size == 3) listOf(merged[0], merged[2], merged[1]) else merged
 }
 
 /** Accents, once a text is decomposed (NFD): removed to sort while ignoring them. */
@@ -97,7 +139,8 @@ val JSON = Json {
     namingStrategy = JsonNamingStrategy { _, _, name -> name.replaceFirstChar { it.uppercase() } }
 }
 
-class JellyfinException(message: String, val unauthorized: Boolean = false) : Exception(message)
+/** `code`: HTTP status, when the server did answer. */
+class JellyfinException(message: String, val unauthorized: Boolean = false, val code: Int? = null) : Exception(message)
 
 /** Entered address → base URL: adds `http://` if missing, removes the trailing `/`. */
 fun normalizeServer(input: String): String {
@@ -120,12 +163,98 @@ fun randomId(): String = UUID.randomUUID().toString().replace("-", "")
 internal val http: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
+    .dispatcher(Dispatcher().apply { maxRequestsPerHost = MAX_REQUESTS })
     .build()
 
 private val JSON_TYPE = "application/json".toMediaType()
 
-/** All requests are suspending and run on the I/O threads. */
-class Client(val session: Session) {
+/** This device's clock for durations, in ms. */
+private fun uptime() = System.nanoTime() / 1_000_000
+
+/**
+ * A result worth keeping until the library changes. One caller at a time builds it, the
+ * others wait for it.
+ */
+internal class Kept<K, V : Any> {
+    private val lock = Mutex()
+    private val values = HashMap<K, V>()
+
+    @Volatile
+    private var age = 0
+
+    /** `build`: the value, and whether it is complete enough to be kept. */
+    suspend fun get(key: K, build: suspend () -> Pair<V, Boolean>): V = lock.withLock {
+        val now = age
+        synchronized(values) { values[key] }?.let { return@withLock it }
+        val (value, keep) = build()
+        // (the library changed while it was being read: only good for this caller)
+        synchronized(values) { if (keep && age == now) values[key] = value }
+        value
+    }
+
+    fun clear() = synchronized(values) {
+        age++
+        values.clear()
+    }
+}
+
+/** What a client has learnt about the account's catalogue. Handed to the client that replaces it. */
+class ClientMemory {
+    /** Collections holding each film, by its id. */
+    internal val collections = Kept<Unit, Map<String, List<Item>>>()
+
+    /** Ids of the HDR titles of each library. */
+    internal val hdr = Kept<String, Set<String>>()
+
+    /** Files read ahead (or played) lately: the place, and when. */
+    private val warm = HashMap<String, Pair<Double, Long>>()
+
+    /** When this device last changed the user's data (see `isEcho`). */
+    @Volatile
+    private var changedAt: Long? = null
+
+    internal fun changedHere(now: Long = uptime()) {
+        changedAt = now
+    }
+
+    /** News of the user's data arriving now: only what was just changed from here? */
+    internal fun isEcho(now: Long = uptime()): Boolean = changedAt?.let { now - it < ECHO_MS } == true
+
+    internal fun isWarm(sourceId: String, at: Double, now: Long = uptime()): Boolean = synchronized(warm) {
+        warm[sourceId]?.let { (pos, time) -> now - time < WARM_MS && abs(pos - at) <= WARM_SECS } == true
+    }
+
+    internal fun setWarm(sourceId: String, at: Double, now: Long = uptime()) {
+        synchronized(warm) {
+            warm.values.removeAll { now - it.second >= WARM_MS }
+            warm[sourceId] = at to now
+        }
+    }
+
+    /** The library changed: what was learnt about it is looked up again. */
+    fun forgetCatalogue() {
+        collections.clear()
+        hdr.clear()
+    }
+}
+
+// The HDR scan reads the files of a whole library: only what tells an HDR title is kept.
+@Serializable
+private class HdrStream(@SerialName("Type") val kind: String = "", val videoRangeType: String? = null)
+
+@Serializable
+private class HdrSource(val mediaStreams: List<HdrStream> = emptyList())
+
+@Serializable
+private class HdrItem(val id: String = "", val mediaSources: List<HdrSource> = emptyList()) {
+    val isHdr get() = mediaSources.any { s -> s.mediaStreams.any { it.kind == "Video" && isHdrRange(it.videoRangeType) } }
+}
+
+@Serializable
+private class HdrPage(val items: List<HdrItem> = emptyList(), val totalRecordCount: Int = 0)
+
+/** All requests are suspending; cancelling the coroutine drops the request at once. */
+class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
     private fun url(path: String) = session.server + path
 
     /** Jellyfin identification header (client, device, token). */
@@ -143,33 +272,55 @@ class Client(val session: Session) {
         path: String,
         query: List<Pair<String, String>> = emptyList(),
         body: String? = null,
-    ): String = withContext(Dispatchers.IO) {
-        val target = try {
-            url(path).toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
-        } catch (e: IllegalArgumentException) {
-            throw JellyfinException(tr("adresse du serveur invalide", "invalid server address"))
-        }
+        timeout: Long = CALL_TIMEOUT,
+    ): String {
         val payload = when {
             body != null -> body.toRequestBody(JSON_TYPE)
             method == "POST" -> ByteArray(0).toRequestBody(null)
             else -> null
         }
-        val request = Request.Builder().url(target).header("Authorization", authHeader()).method(method, payload).build()
-        try {
-            http.newCall(request).execute().use { resp ->
-                val text = resp.body.string()
-                when {
-                    resp.isSuccessful -> text
-                    resp.code == 401 -> throw JellyfinException(tr("session expirée ou révoquée", "session expired or revoked"), unauthorized = true)
-                    else -> {
-                        val detail = text.take(200).trim()
-                        throw JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}") + if (detail.isEmpty()) "" else " — $detail")
-                    }
-                }
-            }
-        } catch (e: java.io.IOException) {
-            throw JellyfinException(tr("serveur injoignable (${e.message ?: e.javaClass.simpleName})", "server unreachable (${e.message ?: e.javaClass.simpleName})"))
+        return send(Request.Builder().url(target(path, query)).header("Authorization", authHeader()).method(method, payload).build(), timeout) {
+            it.body.string()
         }
+    }
+
+    private fun target(path: String, query: List<Pair<String, String>>): HttpUrl = try {
+        url(path).toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
+    } catch (e: IllegalArgumentException) {
+        throw JellyfinException(tr("adresse du serveur invalide", "invalid server address"))
+    }
+
+    /**
+     * Sends the request and reads its answer with `read`, on one of OkHttp's threads.
+     * `timeout`: for the whole exchange, in seconds. Cancelling the coroutine cancels it.
+     */
+    private suspend fun <T> send(request: Request, timeout: Long, read: (Response) -> T): T = suspendCancellableCoroutine { done ->
+        val call = http.newCall(request)
+        call.timeout().timeout(timeout, TimeUnit.SECONDS)
+        done.invokeOnCancellation { call.cancel() }
+        fun unreachable(e: IOException) = done.resumeWithException(
+            JellyfinException(tr("serveur injoignable (${e.message ?: e.javaClass.simpleName})", "server unreachable (${e.message ?: e.javaClass.simpleName})")),
+        )
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = unreachable(e)
+
+            override fun onResponse(call: Call, response: Response) {
+                val answer = try {
+                    response.use { if (it.isSuccessful) read(it) else throw refusal(it) }
+                } catch (e: IOException) {
+                    return unreachable(e)
+                } catch (e: Throwable) {
+                    return done.resumeWithException(e)
+                }
+                done.resume(answer)
+            }
+        })
+    }
+
+    private fun refusal(resp: Response): JellyfinException {
+        if (resp.code == 401) return JellyfinException(tr("session expirée ou révoquée", "session expired or revoked"), unauthorized = true, code = 401)
+        val detail = resp.body.string().take(200).trim()
+        return JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}") + if (detail.isEmpty()) "" else " — $detail", code = resp.code)
     }
 
     private suspend inline fun <reified T> get(path: String, vararg query: Pair<String, String>): T =
@@ -185,19 +336,12 @@ class Client(val session: Session) {
     }
 
     /** A sheet of previews (JPEG), see `TrickplayInfo`. */
-    suspend fun trickplaySheet(itemId: String, sourceId: String, width: Int, index: Int): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun trickplaySheet(itemId: String, sourceId: String, width: Int, index: Int): ByteArray {
         val request = Request.Builder()
             .url(url("/Videos/$itemId/Trickplay/$width/$index.jpg?mediaSourceId=$sourceId"))
             .header("Authorization", authHeader())
             .build()
-        try {
-            http.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) throw JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}"))
-                resp.body.bytes()
-            }
-        } catch (e: java.io.IOException) {
-            throw JellyfinException(tr("serveur injoignable (${e.message ?: e.javaClass.simpleName})", "server unreachable (${e.message ?: e.javaClass.simpleName})"))
-        }
+        return send(request, CALL_TIMEOUT) { it.body.bytes() }
     }
 
     /** The same client, signed in with this authentication result. */
@@ -252,26 +396,26 @@ class Client(val session: Session) {
     /** Currently being watched ("Reprendre"). */
     suspend fun resume(limit: Int): List<Item> = get<ItemsResult>(
         "/UserItems/Resume",
-        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "mediaTypes" to "Video",
+        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "mediaTypes" to "Video", *LIGHT_LIST,
     ).items
 
     /** Next episodes of the series in progress ("À suivre"). */
     suspend fun nextUp(limit: Int): List<Item> = get<ItemsResult>(
         "/Shows/NextUp",
-        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "enableResumable" to "false",
+        "userId" to user, "limit" to "$limit", "fields" to HOME_FIELDS, "enableResumable" to "false", *LIGHT_LIST,
     ).items
 
     /** Latest additions to a library. */
     suspend fun latest(libraryId: String, limit: Int): List<Item> = get(
         "/Items/Latest",
-        "userId" to user, "parentId" to libraryId, "limit" to "$limit", "fields" to HOME_FIELDS,
+        "userId" to user, "parentId" to libraryId, "limit" to "$limit", "fields" to HOME_FIELDS, "imageTypeLimit" to "1",
     )
 
     /** The user's favorite films and series, by name. */
     suspend fun favorites(limit: Int): List<Item> = get<ItemsResult>(
         "/Items",
         "userId" to user, "isFavorite" to "true", "includeItemTypes" to "Movie,Series", "recursive" to "true",
-        "sortBy" to "SortName", "sortOrder" to "Ascending", "limit" to "$limit", "fields" to HOME_FIELDS,
+        "sortBy" to "SortName", "sortOrder" to "Ascending", "limit" to "$limit", "fields" to HOME_FIELDS, *LIGHT_LIST,
     ).items
 
     /** Item types listed in a library. */
@@ -313,7 +457,6 @@ class Client(val session: Session) {
             "userId" to user, "parentId" to library.id, "includeItemTypes" to types,
             // a collection links to its titles: they are its children, not its descendants
             "recursive" to "${library.kind != "BoxSet"}", "sortBy" to sortBy, "sortOrder" to if (ascending) "Ascending" else "Descending",
-            "enableTotalRecordCount" to "true",
         )
         if (query.unplayed) params += "isPlayed" to "false"
         if (query.favorites) params += "isFavorite" to "true"
@@ -326,35 +469,60 @@ class Client(val session: Session) {
         if (genres.isNotEmpty()) params += "genres" to genres.joinToString("|")
         if (fromTags.isNotEmpty()) params += "tags" to fromTags.flatMap { TAG_GENRES.getValue(it) }.joinToString("|")
         if (query.onlyHdr) {
-            val found = hdrTitles(params).let { if (query.sort == Sort.Random) it.shuffled() else it }
+            val hdr = hdrIds(library, types)
+            if (hdr.isEmpty()) return ItemsResult()
+            // (the server sorts and filters the whole library, the HDR titles are picked here)
+            params += listOf("fields" to LIST_FIELDS, *LIGHT_LIST)
+            val all: ItemsResult = decode(call("GET", "/Items", params, timeout = LONG_CALL_TIMEOUT))
+            val found = all.items.filter { it.id in hdr }.let { if (query.sort == Sort.Random) it.shuffled() else it }
             return ItemsResult(items = found.drop(start).take(limit), totalRecordCount = found.size)
         }
-        params += listOf("fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit")
-        return get("/Items", *params.toTypedArray())
+        params += listOf(
+            "enableTotalRecordCount" to "true", "fields" to LIST_FIELDS, "imageTypeLimit" to "1",
+            "startIndex" to "$start", "limit" to "$limit",
+        )
+        return decode(call("GET", "/Items", params, timeout = if (query.inOneGo) LONG_CALL_TIMEOUT else CALL_TIMEOUT))
     }
 
     /**
-     * The HDR titles among all those of the `/Items` request `query`. That request has no HDR
-     * filter (checked in Jellyfin 10.10: `isHd` and `is4K` only, an unknown parameter is
-     * ignored): the files of every title are looked at here, batch by batch.
+     * Ids of the HDR titles of a library, kept until it changes. `/Items` has no HDR filter
+     * (checked in Jellyfin 10.10: `isHd` and `is4K` only, an unknown parameter is ignored):
+     * the files of every title are looked at here, batch by batch.
      */
-    private suspend fun hdrTitles(query: List<Pair<String, String>>): List<Item> {
-        val found = mutableListOf<Item>()
+    private suspend fun hdrIds(library: Item, types: String): Set<String> = memory.hdr.get(library.id) {
+        val found = HashSet<String>()
         var seen = 0
         while (true) {
-            val batch = query + listOf("fields" to HDR_FIELDS, "startIndex" to "$seen", "limit" to "$HDR_BATCH")
-            val page = get<ItemsResult>("/Items", *batch.toTypedArray())
+            val batch = listOf(
+                "userId" to user, "parentId" to library.id, "includeItemTypes" to types, "recursive" to "${library.kind != "BoxSet"}",
+                "sortBy" to "SortName", "fields" to "MediaSources", "enableUserData" to "false", "enableImages" to "false",
+                "startIndex" to "$seen", "limit" to "$HDR_BATCH",
+            )
+            val page = hdrPage(batch)
             seen += page.items.size
-            // (as light as in any list once sorted out)
-            page.items.filter { it.isHdr }.mapTo(found) { it.copy(mediaSources = emptyList()) }
-            if (page.items.isEmpty() || seen >= page.totalRecordCount) return found
+            page.items.filter { it.isHdr }.mapTo(found) { it.id }
+            if (page.items.isEmpty() || seen >= page.totalRecordCount) break
+        }
+        found to true
+    }
+
+    /** (read as it arrives: the text of a batch takes megabytes) */
+    @OptIn(ExperimentalSerializationApi::class)
+    private suspend fun hdrPage(query: List<Pair<String, String>>): HdrPage {
+        val request = Request.Builder().url(target("/Items", query)).header("Authorization", authHeader()).build()
+        return send(request, LONG_CALL_TIMEOUT) {
+            try {
+                JSON.decodeFromStream<HdrPage>(it.body.byteStream())
+            } catch (e: SerializationException) {
+                throw JellyfinException(tr("réponse illisible du serveur", "unreadable answer from the server"))
+            }
         }
     }
 
     /** The titles `ids`, as a library lists them. */
     suspend fun items(ids: List<String>): List<Item> = get<ItemsResult>(
         "/Items",
-        "userId" to user, "ids" to ids.joinToString(","), "fields" to LIST_FIELDS,
+        "userId" to user, "ids" to ids.joinToString(","), "fields" to LIST_FIELDS, *LIGHT_LIST,
     ).items
 
     /** Genres and years of a library, with the genres the series only have as tags (Romance, Isekai…). */
@@ -377,27 +545,42 @@ class Client(val session: Session) {
     /**
      * Collections (sagas) the film `itemId` belongs to. Jellyfin has no request for that,
      * and a collection is not an ancestor of its films (it only links to them): the
-     * contents of each collection are looked through.
+     * contents of every collection are read once, and kept until the library changes.
      */
-    suspend fun collectionsOf(itemId: String): List<Item> = coroutineScope {
+    suspend fun collectionsOf(itemId: String): List<Item> =
+        memory.collections.get(Unit) { collectionsByFilm() }[itemId].orEmpty()
+
+    /** Film → collections holding it; `false`: some collections could not be read. */
+    private suspend fun collectionsByFilm(): Pair<Map<String, List<Item>>, Boolean> = coroutineScope {
         val all = get<ItemsResult>(
             "/Items",
             "userId" to user, "includeItemTypes" to "BoxSet", "recursive" to "true",
-            "sortBy" to "SortName", "fields" to LIST_FIELDS,
+            "sortBy" to "SortName", "fields" to LIST_FIELDS, *LIGHT_LIST,
         ).items
-        all.chunked(COLLECTION_BATCH).flatMap { batch ->
-            batch.map { collection ->
+        var complete = true
+        val holding = HashMap<String, MutableList<Item>>()
+        for (batch in all.chunked(COLLECTION_BATCH)) {
+            val contents = batch.map { collection ->
                 async {
                     // (one that cannot be read does not hide the others)
-                    val titles = try {
-                        get<ItemsResult>("/Items", "userId" to user, "parentId" to collection.id).items
+                    try {
+                        get<ItemsResult>(
+                            "/Items",
+                            "userId" to user, "parentId" to collection.id,
+                            "enableUserData" to "false", "enableImages" to "false", "enableTotalRecordCount" to "false",
+                        ).items
                     } catch (e: JellyfinException) {
-                        emptyList()
+                        if (e.unauthorized) throw e
+                        null
                     }
-                    collection.takeIf { titles.any { it.id == itemId } }
                 }
-            }.awaitAll().filterNotNull()
+            }.awaitAll()
+            for ((collection, titles) in batch.zip(contents)) {
+                if (titles == null) complete = false
+                titles?.map { it.id }?.distinct()?.forEach { holding.getOrPut(it) { mutableListOf() } += collection }
+            }
         }
+        holding to complete
     }
 
     /** Episode that follows `episode` in the series (next season included). */
@@ -414,7 +597,7 @@ class Client(val session: Session) {
     /** Next episode to watch in a series ("Reprendre S01E06"). */
     suspend fun seriesNextUp(seriesId: String): Item? = get<ItemsResult>(
         "/Shows/NextUp",
-        "userId" to user, "seriesId" to seriesId, "limit" to "1", "fields" to LIST_FIELDS,
+        "userId" to user, "seriesId" to seriesId, "limit" to "1", "fields" to LIST_FIELDS, *LIGHT_LIST,
     ).items.firstOrNull()
 
     /** Intro, credits, recap… detected by the server, sorted by start. */
@@ -426,19 +609,28 @@ class Client(val session: Session) {
     /** Full record of an item (with its files and tracks). */
     suspend fun item(id: String): Item = get("/Items/$id", "userId" to user, "fields" to DETAIL_FIELDS)
 
+    /**
+     * What the player needs of an item: its files, previews and chapters. (`/Items/{id}` always
+     * answers with the full record, cast included, whatever the fields asked for.)
+     */
+    suspend fun playerItem(id: String): Item = get<ItemsResult>(
+        "/Items",
+        "userId" to user, "ids" to id, "fields" to PLAYER_FIELDS, *LIGHT_LIST,
+    ).items.firstOrNull { sameId(it.id, id) } ?: item(id)
+
     suspend fun seasons(seriesId: String): List<Item> =
         get<ItemsResult>("/Shows/$seriesId/Seasons", "userId" to user, "fields" to LIST_FIELDS).items
 
     suspend fun episodes(seriesId: String, seasonId: String): List<Item> = get<ItemsResult>(
         "/Shows/$seriesId/Episodes",
-        "userId" to user, "seasonId" to seasonId, "fields" to "PrimaryImageAspectRatio,ChildCount,Overview",
+        "userId" to user, "seasonId" to seasonId, "fields" to "PrimaryImageAspectRatio,ChildCount,Overview", "imageTypeLimit" to "1",
     ).items
 
     /** Search for films, series and episodes. */
     suspend fun search(term: String, limit: Int): List<Item> = get<ItemsResult>(
         "/Items",
         "userId" to user, "searchTerm" to term, "includeItemTypes" to "Movie,Series,Episode",
-        "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS,
+        "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS, *LIGHT_LIST,
     ).items
 
     /** Search for actors, directors… by name. */
@@ -458,16 +650,23 @@ class Client(val session: Session) {
         "/Items",
         "userId" to user, "personIds" to personId, "includeItemTypes" to "Movie,Series",
         "recursive" to "true", "sortBy" to "ProductionYear,SortName", "sortOrder" to "Descending",
-        "fields" to LIST_FIELDS,
+        "fields" to LIST_FIELDS, *LIGHT_LIST,
     ).items
 
     suspend fun setPlayed(itemId: String, played: Boolean) {
-        call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user))
+        change { call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user)) }
     }
 
     /** Adds an item to the user's favorites, or removes it. */
     suspend fun setFavorite(itemId: String, favorite: Boolean) {
-        call(if (favorite) "POST" else "DELETE", "/UserFavoriteItems/$itemId", listOf("userId" to user))
+        change { call(if (favorite) "POST" else "DELETE", "/UserFavoriteItems/$itemId", listOf("userId" to user)) }
+    }
+
+    /** Changes the user's data: the server will push the news of it, already known here. */
+    private suspend fun change(block: suspend () -> Unit) {
+        memory.changedHere()
+        block()
+        memory.changedHere()
     }
 
     // ------------------------------------------------------------ images
@@ -524,33 +723,39 @@ class Client(val session: Session) {
 
     /**
      * Makes the server read, ahead of time, the parts of the file mpv needs to start: the
-     * first read of a file on the server's disk takes seconds. The three ranges are read at
-     * the same time and thrown away. Cancelling the coroutine stops the reads at once;
-     * errors are ignored. `sourceId`: version to read (see `Item.source`).
+     * first read of a file on the server's disk takes seconds. The ranges are read one after
+     * the other (together, they would take all of the Wi-Fi) and thrown away; not again when
+     * they were a few minutes ago. Cancelling the coroutine stops the reads at once; errors
+     * are ignored. `sourceId`: version to read (see `Item.source`).
      */
     suspend fun warmUp(item: Item, at: Double, sourceId: String? = null) {
         val source = item.source(sourceId) ?: return
         val size = source.size?.takeIf { it > 0 } ?: return
         val target = url("/Videos/${item.id}/stream?static=true&mediaSourceId=${source.id}").toHttpUrlOrNull() ?: return
-        coroutineScope {
-            for (range in warmUpRanges(size, item.runtimeSecs ?: 0.0, at)) {
-                val request = Request.Builder().url(target)
-                    .header("Authorization", authHeader())
-                    .header("Range", "bytes=${range.first}-${range.last}")
-                    .build()
-                launch { drain(request) }
-            }
+        if (memory.isWarm(source.id, at)) return
+        var complete = true
+        for (range in warmUpRanges(size, item.runtimeSecs ?: 0.0, at)) {
+            val request = Request.Builder().url(target)
+                .header("Authorization", authHeader())
+                .header("Range", "bytes=${range.first}-${range.last}")
+                .build()
+            if (!drain(request)) complete = false
         }
+        if (complete) memory.setWarm(source.id, at)
     }
 
-    /** Reads an answer to a range request to its end, keeping nothing. */
-    private suspend fun drain(request: Request) = suspendCancellableCoroutine { done ->
+    /** The file has just been played up to `at`: the server still has that part in memory. */
+    fun played(sourceId: String, at: Double) = memory.setWarm(sourceId, at)
+
+    /** Reads an answer to a range request to its end, keeping nothing; `false` if it failed. */
+    private suspend fun drain(request: Request): Boolean = suspendCancellableCoroutine { done ->
         val call = http.newCall(request)
         done.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) = done.resume(Unit)
+            override fun onFailure(call: Call, e: IOException) = done.resume(false)
 
             override fun onResponse(call: Call, response: Response) {
+                var read = false
                 try {
                     response.use {
                         // (a server ignoring the range would send the whole film)
@@ -558,11 +763,12 @@ class Client(val session: Session) {
                         val stream = it.body.byteStream()
                         val buffer = ByteArray(256 shl 10)
                         while (!call.isCanceled() && stream.read(buffer) >= 0) {}
+                        read = true
                     }
                 } catch (e: IOException) {
                     // only a warm-up: playback does without it
                 } finally {
-                    done.resume(Unit)
+                    done.resume(read)
                 }
             }
         })
@@ -655,7 +861,7 @@ class Client(val session: Session) {
                 }
             }
         }
-        val info: PlaybackInfo = decode(call("POST", "/Items/$itemId/PlaybackInfo", listOf("userId" to user), body.toString()))
+        val info: PlaybackInfo = decode(call("POST", "/Items/$itemId/PlaybackInfo", listOf("userId" to user), body.toString(), LONG_CALL_TIMEOUT))
         val source = info.mediaSources.firstOrNull() ?: throw JellyfinException(tr("aucune source", "no source"))
         if (source.transcodingUrl == null) throw JellyfinException(tr("le serveur refuse de transcoder ce fichier", "the server refuses to transcode this file"))
         return source to info.playSessionId.orEmpty()
@@ -670,7 +876,7 @@ class Client(val session: Session) {
 
     suspend fun reportStart(r: PlaybackReport) = report("/Sessions/Playing", r)
     suspend fun reportProgress(r: PlaybackReport) = report("/Sessions/Playing/Progress", r)
-    suspend fun reportStopped(r: PlaybackReport) = report("/Sessions/Playing/Stopped", r)
+    suspend fun reportStopped(r: PlaybackReport) = change { report("/Sessions/Playing/Stopped", r) }
 
     /** Tells the server this session can be driven from another client ("Lire sur…"). */
     suspend fun reportCapabilities() {

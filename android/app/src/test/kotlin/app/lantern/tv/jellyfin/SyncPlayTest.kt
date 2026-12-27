@@ -57,12 +57,26 @@ class SyncPlayTest {
     @Test
     fun `a small drift changes the speed and a large one seeks`() {
         assertEquals(Correction.Speed(1.0), correction(0.1, 1.0))
-        assertEquals(Correction.Speed(1.025), correction(0.1, 1.05)) // goes on once started
+        assertEquals(Correction.Speed(1.03), correction(0.1, 1.05)) // goes on once started
         assertEquals(Correction.Speed(1.0), correction(0.02, 1.05))
         assertEquals(Correction.Speed(1.05), correction(1.0, 1.0))
         assertEquals(Correction.Speed(0.95), correction(-1.0, 1.0))
         assertEquals(Correction.Seek, correction(3.0, 1.0))
         assertEquals(Correction.Seek, correction(-3.0, 1.0))
+    }
+
+    @Test
+    fun `the speed changes by whole hundredths, and not for one of them`() {
+        for (i in -200..200) {
+            val c = correction(i / 100.0, 1.0) as Correction.Speed
+            assertEquals(Math.round(c.value * 100) / 100.0, c.value, 0.0)
+        }
+        // under way: one hundredth more or less changes nothing
+        assertEquals(Correction.Speed(1.03), correction(0.08, 1.03))
+        assertEquals(Correction.Speed(1.03), correction(0.16, 1.03))
+        assertEquals(Correction.Speed(1.01), correction(0.04, 1.03))
+        // past the group: the other way
+        assertEquals(Correction.Speed(0.99), correction(-0.04, 1.01))
     }
 
     @Test

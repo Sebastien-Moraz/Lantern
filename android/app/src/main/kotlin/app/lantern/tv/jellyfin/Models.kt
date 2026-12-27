@@ -35,6 +35,8 @@ data class UserData(
     val played: Boolean = false,
     val unplayedItemCount: Int? = null,
     val isFavorite: Boolean = false,
+    /** Last time a playback of it was reported, by any device (UTC). */
+    val lastPlayedDate: String? = null,
 )
 
 @Serializable
@@ -229,6 +231,9 @@ fun List<Chapter>.previousBefore(pos: Double): Int? {
 fun List<Chapter>.label(index: Int): String =
     getOrNull(index)?.name?.trim()?.takeIf { it.isNotEmpty() } ?: tr("Chapitre ${index + 1}", "Chapter ${index + 1}")
 
+/** Does this `VideoRangeType` tell an HDR picture (HDR10, HLG, Dolby Vision…)? */
+internal fun isHdrRange(type: String?): Boolean = type !in setOf(null, "", "SDR", "Unknown")
+
 /** A catalogue item: library, film, series, season, episode, folder… */
 @Serializable
 data class Item(
@@ -288,7 +293,7 @@ data class Item(
     /** Is one of the versions in HDR (HDR10, HLG, Dolby Vision…)? Needs the `MediaSources` field. */
     val isHdr: Boolean
         get() = mediaSources.any { source ->
-            source.mediaStreams.any { it.kind == "Video" && it.videoRangeType !in setOf(null, "", "SDR", "Unknown") }
+            source.mediaStreams.any { it.kind == "Video" && isHdrRange(it.videoRangeType) }
         }
 
     val isPlayable: Boolean get() = kind in setOf("Movie", "Episode", "Video", "MusicVideo")
@@ -383,7 +388,7 @@ private const val WHOLE_LIBRARY = 10_000
 /**
  * Sort and filters of a library. `reversed`: opposite of the natural direction (name A→Z, the
  * others: newest, best rated or longest first). `genres`: titles of any of them (empty: all).
- * `onlyHdr`: sorted out here, not by the server (see `Client.hdrTitles`). `minRating`: lowest
+ * `onlyHdr`: sorted out here, not by the server (see `Client.hdrIds`). `minRating`: lowest
  * community rating, out of 10. `decade`: its first year, or `BEFORE_DECADES`; `year`: a single
  * year of it. `shuffle`: changes each time a new random order is wanted.
  */
