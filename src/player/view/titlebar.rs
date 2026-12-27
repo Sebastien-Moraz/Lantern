@@ -86,7 +86,10 @@ impl Player {
                     .when(controls.maximize, |d| {
                         d.child(window_button("w-max", Icon::Maximize, false).on_click(|_, w, _| w.zoom_window()))
                     })
-                    .child(window_button("w-close", Icon::Close, true).on_click(|_, w, _| w.remove_window())),
+                    .child(window_button("w-close", Icon::Close, true).on_click(cx.listener(|this, _, w, cx| {
+                        this.shutdown(cx); // (once the window is gone, so is the player)
+                        w.remove_window();
+                    }))),
             )
     }
 

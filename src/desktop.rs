@@ -65,6 +65,8 @@ impl Root {
 
 struct Player {
     mpv: Arc<Mpv>,
+    /// Hands a file or an address to the interface, which plays it.
+    open: Box<dyn Fn(String) + Send + Sync>,
 }
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
@@ -93,7 +95,7 @@ impl Player {
         }
     }
     fn open_uri(&self, uri: &str) {
-        let _ = self.mpv.load(uri);
+        (self.open)(uri.to_string());
     }
 
     #[zbus(signal)]
@@ -212,10 +214,11 @@ pub struct Desktop {
 
 impl Desktop {
     /// Starts the thread. Without a session bus, the integration is simply absent.
-    pub fn start(mpv: Arc<Mpv>) -> Self {
+    /// `open` is called from it when the desktop asks for a file or an address to be played.
+    pub fn start(mpv: Arc<Mpv>, open: impl Fn(String) + Send + Sync + 'static) -> Self {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || {
-            if let Err(e) = run(mpv, rx) {
+            if let Err(e) = run(mpv, Box::new(open), rx) {
                 eprintln!("Desktop integration (D-Bus) unavailable: {e}");
             }
         });
@@ -229,11 +232,11 @@ impl Desktop {
     }
 }
 
-fn run(mpv: Arc<Mpv>, rx: Receiver<Msg>) -> zbus::Result<()> {
+fn run(mpv: Arc<Mpv>, open: Box<dyn Fn(String) + Send + Sync>, rx: Receiver<Msg>) -> zbus::Result<()> {
     let conn = zbus::blocking::connection::Builder::session()?
         .name(BUS_NAME)?
         .serve_at(PATH, Root)?
-        .serve_at(PATH, Player { mpv: mpv.clone() })?
+        .serve_at(PATH, Player { mpv: mpv.clone(), open })?
         .build()?;
     let iface = conn.object_server().interface::<_, Player>(PATH)?;
     let emitter = iface.signal_emitter().clone();

@@ -28,7 +28,8 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn start(mpv: Arc<Mpv>) -> Self {
+    /// (`open`: nothing asks for a file to be played on Windows)
+    pub fn start(mpv: Arc<Mpv>, _open: impl Fn(String) + Send + Sync + 'static) -> Self {
         let (tx, rx) = channel();
         let _ = std::thread::Builder::new().name("desktop".into()).spawn(move || run(mpv, rx));
         Self { tx }

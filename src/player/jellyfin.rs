@@ -10,6 +10,7 @@
 //! transcoding; the last frame stays on screen meanwhile.
 
 use std::collections::HashMap;
+use std::sync::mpsc::Sender;
 
 use super::trickplay::Trickplay;
 use super::up_next::{self, UpNext};
@@ -19,7 +20,7 @@ use crate::jellyfin::tracks::{self, Carry};
 use crate::jellyfin::{
     Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
 };
-use crate::mpv::Track;
+use crate::mpv::{PlayerState, Track};
 use crate::offline::{Download, Offline, subtitle_format};
 
 /// Interval at which progress is sent to the server.
@@ -29,6 +30,34 @@ const SEGMENT_LENGTH: &str = "&SegmentLength=2";
 
 /// Play method reported for a file of this computer.
 const DIRECT_PLAY: &str = "DirectPlay";
+
+/// A file that is open, with its data there, but still without a picture after this long
+/// cannot be decoded here: mpv does not always report it as an error.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Whether the series played are in an anime library. The server is asked once for each.
+#[derive(Default)]
+pub(super) struct AnimeCache(HashMap<String, bool>);
+
+impl AnimeCache {
+    /// (a film is only asked about when it is played: nothing to keep)
+    fn get(&self, item: &Item) -> Option<bool> {
+        self.0.get(item.series_id.as_ref()?).copied()
+    }
+
+    fn learn(&mut self, item: &Item, anime: bool) {
+        if let Some(series) = &item.series_id {
+            self.0.insert(series.clone(), anime);
+        }
+    }
+}
+
+/// mpv has what it needs to show the video track of the file (data past `from`, where it
+/// starts) and no picture has come out.
+fn picture_missing(ps: &PlayerState, has_video: bool, from: f64) -> bool {
+    let waiting_for_data = ps.paused_for_cache || ps.seeking && ps.cache_end < from + 1.;
+    ps.loaded && has_video && !ps.video_ready && !waiting_for_data
+}
 
 /// Wanted subtitle: let mpv choose (preferred languages), off, or a track.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -150,10 +179,13 @@ pub(super) struct JellyfinPlayback {
     sub_by_hand: bool,
     /// Leaving for the next episode: `last_pos` keeps the position to report.
     position_frozen: bool,
+    /// No picture since then although there should be one, and the position at that moment.
+    no_picture: Option<(Instant, f64)>,
 }
 
 /// Escaped mpv option value (`%length%text`): commas and `=` allowed.
 fn quoted(v: &str) -> String {
+    let v = v.replace('\0', ""); // (mpv would refuse the whole command)
     format!("%{}%{v}", v.len())
 }
 
@@ -385,6 +417,11 @@ impl JellyfinPlayback {
         self.post_load.done
     }
 
+    /// The position mpv gives is that of this stream (until it is open: the previous one's).
+    fn position_known(&self, st: &Status) -> bool {
+        self.post_load.done && st.duration > 0.
+    }
+
     /// The next episode did not start: the position moves on again.
     pub(super) fn unfreeze_position(&mut self) {
         self.position_frozen = false;
@@ -512,6 +549,7 @@ impl Player {
         self.preparing = self.jellyfin.is_some();
         self.play_seq += 1;
         let seq = self.play_seq;
+        self.opening = Some(seq);
         // mpv's render context is created while the server prepares the stream
         self.idle_ticks = 0;
         if let Some(m) = &self.mpv {
@@ -556,22 +594,18 @@ impl Player {
                         stream.next_episode = offline.next_episode(c.session(), &full);
                         return Ok((full, source, stream, Some((offline, d))));
                     }
-                    // optional: without a detection plugin, no segments
-                    // (a version is an item of its own for the server: its cut has its own timings)
-                    let timed = if full.media_sources.len() > 1 { &source.id } else { &full.id };
-                    stream.segments = c.media_segments(timed).unwrap_or_default();
-                    stream.next_episode = c.next_episode(&full).ok().flatten();
-                    stream.anime = c.in_anime_library(&full.id);
                     Ok::<_, String>((full, source, stream, None))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match r {
                 _ if this.play_seq != seq => {} // closed, or another title asked for meanwhile
                 Ok((full, source, stream, local)) => {
+                    this.opening = None;
                     this.chained = std::mem::take(&mut this.preparing);
                     this.start_stream(client, full, source, stream, local, start, window, cx)
                 }
                 Err(e) => {
+                    this.opening = None;
                     this.preparing = false;
                     // the previous episode is closed on the server (watched mark)
                     this.stop_jellyfin(cx);
@@ -602,7 +636,8 @@ impl Player {
         // (a new playback: its own end may chain on again, even for an episode already seen)
         self.autoplayed_for = None;
         self.clear_frame(window, cx);
-        let category = if stream.anime { crate::shaders::Category::Anime } else { crate::shaders::Category::Other };
+        let anime = if local.is_some() { stream.anime } else { self.anime.get(&item).unwrap_or(false) };
+        let category = if anime { crate::shaders::Category::Anime } else { crate::shaders::Category::Other };
         self.apply_playback_prefs(&m, category, window);
         let (loaded_gen, restart_gen) = (m.state().file_gen, m.state().restart_gen);
         self.ended_naturally = false;
@@ -622,12 +657,15 @@ impl Player {
             self.opened_for_group(restart_gen);
         }
         let report = self.new_report(&item, &source, &stream, start);
-        self.send_start(&client, &report, cx);
+        self.send_start(&client, &report);
         let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
         if let Some((offline, _)) = &local {
             offline.set_playing(Some(&item.id));
-            self.find_next_episode(&client, &item, cx);
+        } else {
+            self.find_segments(&client, &item, &source, cx);
+            self.find_library(&client, &item, cx);
         }
+        self.find_next_episode(&client, &item, cx);
         self.jellyfin = Some(JellyfinPlayback {
             client,
             item,
@@ -640,6 +678,7 @@ impl Player {
             requested_subs: Default::default(),
             sub_by_hand: false,
             position_frozen: false,
+            no_picture: None,
             post_load: PostLoad {
                 loaded_gen,
                 done: false,
@@ -667,25 +706,83 @@ impl Player {
         cx.notify();
     }
 
-    /// Next episode of a downloaded one, asked of the server while the file already plays.
-    /// Without an answer, it stays the downloaded one that follows, if there is one.
+    /// Asks the server something about the title that has just started, while it already
+    /// plays. `apply` gets the answer, unless it is no longer the title playing.
+    fn ask_for_playback<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + 'static,
+    ) {
+        let seq = self.play_seq;
+        cx.spawn(async move |this, cx| {
+            let answer = cx.background_executor().spawn(async move { ask() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.play_seq == seq && this.jellyfin.is_some() {
+                    apply(this, answer);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Intro, credits, recap. Optional: without a detection plugin, there are none.
+    fn find_segments(&self, client: &Client, item: &Item, source: &MediaSource, cx: &mut Context<Self>) {
+        // (a version is an item of its own for the server: its cut has its own timings)
+        let timed = if item.media_sources.len() > 1 { source.id.clone() } else { item.id.clone() };
+        let c = client.clone();
+        self.ask_for_playback(
+            cx,
+            move || c.media_segments(&timed).unwrap_or_default(),
+            |this, segments| {
+                if let Some(j) = &mut this.jellyfin {
+                    j.segments = segments;
+                }
+            },
+        );
+    }
+
+    /// Anime library or not: the shaders of the other kind, set meanwhile, are replaced.
+    fn find_library(&self, client: &Client, item: &Item, cx: &mut Context<Self>) {
+        if self.anime.get(item).is_some() {
+            return; // already set when the stream was opened
+        }
+        let (c, id, item) = (client.clone(), item.id.clone(), item.clone());
+        let ask = move || {
+            let anime = c.in_anime_library(&id);
+            // ("no" is also what a failed request gives: only kept if the server does answer)
+            (anime, anime || c.public_info().is_ok())
+        };
+        self.ask_for_playback(cx, ask, move |this, (anime, sure)| {
+            if sure {
+                this.anime.learn(&item, anime);
+            }
+            if anime
+                && this.shader_category != crate::shaders::Category::Anime
+                && let Some(m) = this.mpv.clone()
+            {
+                this.load_shaders(&m, crate::shaders::Category::Anime);
+            }
+        });
+    }
+
+    /// Next episode of the series. For a downloaded one, without an answer, it stays the
+    /// downloaded one that follows, if there is one.
     fn find_next_episode(&self, client: &Client, item: &Item, cx: &mut Context<Self>) {
         if !client.session().logged_in() || item.series_id.is_none() {
             return;
         }
         let (c, episode) = (client.clone(), item.clone());
-        let seq = self.play_seq;
-        cx.spawn(async move |this, cx| {
-            let next = cx.background_executor().spawn(async move { c.next_episode(&episode) }).await;
-            let _ = this.update(cx, |this, _| {
-                if let (Ok(next), Some(j)) = (next, &mut this.jellyfin)
-                    && this.play_seq == seq
-                {
+        self.ask_for_playback(
+            cx,
+            move || c.next_episode(&episode),
+            |this, next| {
+                if let (Ok(next), Some(j)) = (next, &mut this.jellyfin) {
                     j.next_episode = next;
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// Starts loading the previews; the task refreshes the bar when a thumbnail is ready
@@ -739,26 +836,15 @@ impl Player {
         }
     }
 
-    fn send_start(&self, client: &Client, report: &PlaybackReport, cx: &mut Context<Self>) {
-        let (c, r) = (client.clone(), report.clone());
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(e) = c.report_start(&r) {
-                    eprintln!("Jellyfin: {e}");
-                }
-            })
-            .detach();
-        Self::save_pending(client, report);
+    fn send_start(&self, client: &Client, report: &PlaybackReport) {
+        self.save_pending(client, report);
+        self.reports.started(client, report);
     }
 
     /// Kept on disk: sent at the next launch if the app is killed. Not for a file of this
     /// computer, whose progress is kept with the download.
-    fn save_pending(client: &Client, report: &PlaybackReport) {
-        if report.play_method == DIRECT_PLAY {
-            crate::jellyfin::pending::clear();
-        } else {
-            crate::jellyfin::pending::save(client.session(), report);
-        }
+    fn save_pending(&self, client: &Client, report: &PlaybackReport) {
+        self.reports.keep(client, report, report.play_method != DIRECT_PLAY);
     }
 
     // ------------------------------------------------------------ tracks
@@ -1049,13 +1135,7 @@ impl Player {
                 // end of the old session on the server side
                 let mut old = j.report.clone();
                 old.position_ticks = (pos * TICKS_PER_SEC) as i64;
-                let (oc, was_transcoded) = (j.client.clone(), j.transcoded.is_some());
-                std::thread::spawn(move || {
-                    let _ = oc.report_stopped(&old);
-                    if was_transcoded {
-                        oc.stop_transcoding(&old.play_session_id);
-                    }
-                });
+                this.reports.stopped(&j.client, &old, j.transcoded.is_some(), |_| {});
                 let (loaded_gen, restart_gen) = (m.state().file_gen, m.state().restart_gen);
                 if let Err(e) = load_into(&m, &item, &stream, pos, paused) {
                     m.set_freeze(false);
@@ -1085,7 +1165,7 @@ impl Player {
                 if nothing_playing {
                     this.mark_loading();
                 }
-                this.send_start(&c, &r, cx);
+                this.send_start(&c, &r);
                 this.reopened_in_group(restart_gen, pos);
                 if let Some(done) = done {
                     this.osd(done, cx);
@@ -1099,7 +1179,7 @@ impl Player {
 
     /// Called regularly: subtitles of the opened file, preparation of a change,
     /// progress sent to the server (every 10 s, or right away on pause).
-    pub(super) fn jellyfin_tick(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn jellyfin_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
             && !j.post_load.done
         {
@@ -1111,12 +1191,18 @@ impl Player {
                 self.tracks = m.tracks();
             }
             j.post_load = post;
+            if j.post_load.done {
+                return; // just opened: `st`, read before, may still be about the previous file
+            }
+        }
+        if self.picture_tick(window, cx) {
+            return;
         }
         // new frame arrived: end of the frame freeze
         if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
             && j.frozen
             && j.post_load.done
-            && self.st.video_ready
+            && (self.st.video_ready || self.st.audio_only())
         {
             m.set_freeze(false);
             j.frozen = false;
@@ -1126,6 +1212,7 @@ impl Player {
         // (even with the controls hidden, when the interface does not redraw)
         let segment = self.current_segment().map(|s| s.start_ticks);
         if let Some(j) = &mut self.jellyfin
+            && j.position_known(&self.st)
             && j.shown_segment != segment
         {
             j.shown_segment = segment;
@@ -1134,7 +1221,7 @@ impl Player {
             if let Some(seg) = self.current_segment().cloned()
                 && matches!(seg.kind.as_str(), "Intro" | "Recap")
                 && crate::prefs::get().auto_skip_intro
-                && (!self.follows_group() || self.leads_group())
+                && self.drives_playback()
             {
                 self.seek_to(seg.end());
                 self.osd(
@@ -1154,7 +1241,7 @@ impl Player {
         if idle {
             return;
         }
-        if pos > 0. && !j.position_frozen {
+        if pos > 0. && !j.position_frozen && j.position_known(&self.st) {
             j.last_pos = pos;
         }
         if j.last_report.elapsed() < REPORT_EVERY && paused == j.report.is_paused {
@@ -1167,9 +1254,37 @@ impl Player {
         j.report.volume_level = volume as i32;
         // (stays to be sent until the end of the playback is known to the server)
         j.record(self.st.duration);
-        Self::save_pending(&j.client, &j.report);
         let (c, r) = (j.client.clone(), j.report.clone());
-        cx.background_executor().spawn(async move { c.report_progress(&r) }).detach();
+        self.save_pending(&c, &r);
+        self.reports.progress(&c, &r);
+    }
+
+    /// The video of the original file does not come out although nothing is reported wrong:
+    /// the server converts it, from where it started. Returns `true` if that was asked for.
+    fn picture_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (Some(j), Some(m)) = (&mut self.jellyfin, self.mpv.clone()) else { return false };
+        let direct = j.post_load.done && j.transcoded.is_none() && j.pending.is_none() && !j.fallback_tried;
+        if !direct || self.st.video_ready {
+            j.no_picture = None;
+            return false;
+        }
+        let (since, from) = j.no_picture.unwrap_or((Instant::now(), j.last_pos));
+        if !picture_missing(&m.state(), self.st.has_video, from) {
+            j.no_picture = None;
+            return false;
+        }
+        j.no_picture = Some((since, from));
+        if since.elapsed() < PICTURE_TIMEOUT || self.preparing {
+            return false;
+        }
+        j.no_picture = None;
+        j.last_pos = from;
+        if !self.fall_back_to_transcode(window, cx) {
+            return false;
+        }
+        // (the sound may be playing alone)
+        let _ = m.command(&["stop"]);
+        true
     }
 
     // ------------------------------------------------------------ intro / credits
@@ -1178,7 +1293,8 @@ impl Player {
     pub(super) fn current_segment(&self) -> Option<&MediaSegment> {
         let j = self.jellyfin.as_ref()?;
         let pos = self.st.pos;
-        if self.st.idle {
+        // (at 0 the position may not be known yet, when resuming further on)
+        if self.st.idle || pos <= 0. || !j.position_known(&self.st) {
             return None;
         }
         j.segments
@@ -1255,7 +1371,11 @@ impl Player {
         if was_visible || j.up_next.visible() {
             cx.notify();
         }
-        if start && let Some(next) = j.next_episode.clone() {
+        // (in a group, one player asks for it for all)
+        if start
+            && let Some(next) = j.next_episode.clone()
+            && self.drives_playback()
+        {
             self.play_next_episode(next, true, window, cx);
         }
     }
@@ -1301,44 +1421,43 @@ impl Player {
         if let Some((offline, _)) = &j.local {
             offline.set_playing(None);
         }
-        let transcoded = j.transcoded.is_some();
+        self.save_pending(&j.client, &j.report);
+        let (tx, answered) = futures::channel::oneshot::channel::<()>();
+        self.reports.stopped(&j.client, &j.report, j.transcoded.is_some(), move |known| {
+            if let Some(told) = told.filter(|_| known) {
+                told.settle();
+            }
+            let _ = tx.send(());
+        });
         let browser = self.browser.downgrade();
         cx.spawn(async move |_, cx| {
-            let (c, r) = (j.client.clone(), j.report.clone());
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    if c.report_stopped(&r).is_ok() {
-                        crate::jellyfin::pending::clear();
-                        if let Some(told) = told {
-                            told.settle();
-                        }
-                    }
-                    if transcoded {
-                        c.stop_transcoding(&r.play_session_id);
-                    }
-                })
-                .await;
+            let _ = answered.await;
             // watched mark, resume point: the page shown is up to date at once
             let _ = browser.update(cx, |b, cx| b.refresh(cx));
         })
         .detach();
     }
 
-    /// On app shutdown: blocking send (the process is about to stop).
-    pub(super) fn stop_jellyfin_blocking(&mut self) {
-        if let Some(mut j) = self.jellyfin.take() {
-            j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
-            let told = j.record(self.st.duration);
-            if j.client.report_stopped(&j.report).is_ok() {
-                crate::jellyfin::pending::clear();
-                if let Some(told) = told {
-                    told.settle();
-                }
+    /// On app shutdown: the requests are sent at the same time, and `busy` is held until the
+    /// server has answered. The final position is on disk first, in case there is no time.
+    pub(super) fn stop_jellyfin_at_exit(&mut self, busy: &Sender<()>) {
+        let Some(mut j) = self.jellyfin.take() else { return };
+        j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
+        let told = j.record(self.st.duration);
+        self.save_pending(&j.client, &j.report);
+        let reporting = busy.clone();
+        self.reports.stopped(&j.client, &j.report, false, move |known| {
+            if let Some(told) = told.filter(|_| known) {
+                told.settle();
             }
-            if j.transcoded.is_some() {
-                j.client.stop_transcoding(&j.report.play_session_id);
-            }
+            drop(reporting);
+        });
+        if j.transcoded.is_some() {
+            let (client, session, busy) = (j.client.clone(), j.report.play_session_id.clone(), busy.clone());
+            std::thread::spawn(move || {
+                client.stop_transcoding(&session);
+                drop(busy);
+            });
         }
     }
 
@@ -1411,11 +1530,56 @@ mod tests {
             _trickplay_task: None,
             sub_by_hand: false,
             position_frozen: false,
+            no_picture: None,
         }
     }
 
     fn sub_track(id: i64, selected: bool) -> Track {
         Track { kind: TrackKind::Sub, id, label: String::new(), selected, external: None }
+    }
+
+    #[test]
+    fn the_position_only_counts_once_the_stream_is_open() {
+        let mut j = playback(None, None, SubChoice::Off);
+        let status = |duration| Status { pos: 30., duration, ..Default::default() };
+        assert!(j.position_known(&status(1200.)));
+        assert!(!j.position_known(&status(0.)));
+        j.post_load.done = false; // the position is still the previous file's
+        assert!(!j.position_known(&status(1200.)));
+    }
+
+    #[test]
+    fn a_missing_picture_is_not_a_slow_network() {
+        let ps = PlayerState { loaded: true, seeking: true, cache_end: 640., ..Default::default() };
+        assert!(picture_missing(&ps, true, 600.));
+        assert!(picture_missing(&PlayerState { seeking: false, cache_end: 0., ..ps.clone() }, true, 600.));
+        assert!(!picture_missing(&ps, false, 600.)); // sound only
+        assert!(!picture_missing(&PlayerState { video_ready: true, ..ps.clone() }, true, 600.));
+        assert!(!picture_missing(&PlayerState { loaded: false, ..ps.clone() }, true, 600.));
+        assert!(!picture_missing(&PlayerState { cache_end: 0., ..ps.clone() }, true, 600.));
+        assert!(!picture_missing(&PlayerState { paused_for_cache: true, ..ps }, true, 600.));
+    }
+
+    #[test]
+    fn the_library_of_a_series_is_asked_once() {
+        let episode = |id: &str, series: Option<&str>| Item {
+            id: id.into(),
+            series_id: series.map(Into::into),
+            ..Default::default()
+        };
+        let mut cache = AnimeCache::default();
+        assert_eq!(cache.get(&episode("e1", Some("s1"))), None);
+        cache.learn(&episode("e1", Some("s1")), true);
+        cache.learn(&episode("x1", Some("s2")), false);
+        assert_eq!(cache.get(&episode("e2", Some("s1"))), Some(true));
+        assert_eq!(cache.get(&episode("x2", Some("s2"))), Some(false));
+        cache.learn(&episode("film", None), true);
+        assert_eq!(cache.get(&episode("film", None)), None);
+    }
+
+    #[test]
+    fn a_title_never_holds_a_nul() {
+        assert_eq!(quoted("a\0b"), "%2%ab");
     }
 
     #[test]

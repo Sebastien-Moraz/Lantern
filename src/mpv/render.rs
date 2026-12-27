@@ -130,6 +130,8 @@ struct Renderer {
     ctx: *mut MpvRenderContext,
     backend: Backend,
     last_target: u64,
+    /// Size of the video when it was last drawn (see `Shared::video_size`).
+    last_size: u64,
 }
 
 impl Renderer {
@@ -141,6 +143,7 @@ impl Renderer {
                 ctx: std::ptr::null_mut(),
                 backend: Backend::Sw { scratch: Vec::new() },
                 last_target: 0,
+                last_size: 0,
             });
         }
         let (ctx, backend, name) = create_render_context(handle, window)?;
@@ -148,32 +151,34 @@ impl Renderer {
         #[cfg(target_os = "linux")]
         shared.direct.store(matches!(backend, Backend::Direct { .. }), Ordering::Relaxed);
         unsafe { mpv_render_context_set_update_callback(ctx, Some(on_update), Arc::as_ptr(shared) as *mut c_void) };
-        Ok(Self { ctx, backend, last_target: 0 })
+        Ok(Self { ctx, backend, last_target: 0, last_size: 0 })
     }
 
     /// Draws the current frame if mpv has a new one (or if the video area has changed).
-    fn draw(&mut self, handle: Handle, shared: &Shared) {
+    fn draw(&mut self, shared: &Shared) {
         if self.ctx.is_null() {
             return;
         }
         let new_frame = unsafe { mpv_render_context_update(self.ctx) } & UPDATE_FRAME != 0;
+        // told by the event thread: only the render API may be called from this one. It can come
+        // after the first frame, which is then drawn when it does.
+        let size = shared.video_size.load(Ordering::Relaxed);
+        let resized = size != 0 && size != self.last_size;
 
         // Direct mode: mpv draws into the subsurface, the compositor displays it.
         #[cfg(target_os = "linux")]
         if let Backend::Direct { gl, surface } = &mut self.backend {
             surface.dispatch();
             let moved = surface.apply(*shared.placement.lock().unwrap());
-            if !surface.placed() || !(new_frame || moved) {
+            if !surface.placed() || !(new_frame || moved || resized) {
                 return;
             }
             // reload in progress: no black screen, the last frame stays displayed
-            if shared.freeze.load(Ordering::Relaxed) {
-                let mut dw = 0i64;
-                unsafe { mpv_get_property(handle.0, c"dwidth".as_ptr(), MPV_FORMAT_INT64, &mut dw as *mut _ as _) };
-                if dw <= 0 {
-                    return;
-                }
+            if shared.freeze.load(Ordering::Relaxed) && size == 0 {
+                self.last_size = 0; // drawn as soon as the size is known, even if it is the same
+                return;
             }
+            self.last_size = size;
             let (w, h) = surface.buffer_size;
             let t0 = std::time::Instant::now();
             let mut fbo = MpvOpenglFbo { fbo: 0, w, h, internal_format: 0 };
@@ -211,22 +216,19 @@ impl Renderer {
 
         let target = shared.target.load(Ordering::Relaxed);
         // a new frame, or the window was resized (we redraw the current frame)
-        if !new_frame && target == self.last_target {
+        if !new_frame && !resized && target == self.last_target {
             return;
         }
         self.last_target = target;
         let (tw, th) = ((target >> 32) as f64, (target & 0xffff_ffff) as f64);
 
         // Display size of the video (takes the aspect ratio into account)
-        let (mut dw, mut dh) = (0i64, 0i64);
-        unsafe {
-            mpv_get_property(handle.0, c"dwidth".as_ptr(), MPV_FORMAT_INT64, &mut dw as *mut _ as _);
-            mpv_get_property(handle.0, c"dheight".as_ptr(), MPV_FORMAT_INT64, &mut dh as *mut _ as _);
-        }
-        if dw <= 0 || dh <= 0 {
+        if size == 0 {
+            self.last_size = 0;
             return; // no video (yet), e.g. audio-only file
         }
-        let (dw, dh) = (dw as f64, dh as f64);
+        self.last_size = size;
+        let (dw, dh) = ((size >> 32) as f64, (size & 0xffff_ffff) as f64);
         // Render size = the video fitted to the display area.
         // GPU: we upscale (that is where shaders are useful), up to 4K.
         // CPU: never larger than the video, and at most 1080p.
@@ -331,10 +333,15 @@ pub(super) fn render_loop(handle: Handle, window: Option<ParentWindow>, shared: 
                 break;
             }
             st.dirty = false;
+            if !st.want_ctx {
+                // under the same lock: `acquire_render` must not take the context about to be
+                // destroyed for a ready one
+                st.has_ctx = false;
+            }
             st.want_ctx
         };
         match (&mut renderer, want) {
-            (Some(r), true) => r.draw(handle, &shared),
+            (Some(r), true) => r.draw(&shared),
             (None, true) => {
                 let created = Renderer::create(handle, window, &shared);
                 let mut st = shared.state.lock().unwrap();
@@ -355,8 +362,6 @@ pub(super) fn render_loop(handle: Handle, window: Option<ParentWindow>, shared: 
             }
             (Some(_), false) => {
                 renderer = None;
-                shared.state.lock().unwrap().has_ctx = false;
-                shared.ctx_changed.notify_all();
                 // End of playback: otherwise the memory freed by mpv, FFmpeg and the driver (demuxer
                 // cache, decoded frames…) stays in malloc's free pools.
                 #[cfg(target_os = "linux")]

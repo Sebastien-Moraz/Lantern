@@ -2,6 +2,7 @@
 //!
 //! - `actions`: commands (keyboard, mouse, menus);
 //! - `jellyfin`: playback from a Jellyfin server and playback reporting;
+//! - `reports`: playback reports, sent in their order;
 //! - `stats`: statistics panel;
 //! - `up_next`: "Épisode suivant" countdown at the end of an episode;
 //! - `syncplay`: playback shared with a group;
@@ -9,6 +10,7 @@
 
 mod actions;
 mod jellyfin;
+mod reports;
 mod stats;
 mod syncplay;
 mod trickplay;
@@ -53,6 +55,9 @@ fn hide_after() -> Duration {
 /// Idle time (catalogue shown) before releasing mpv's render context: 30 `tick`s
 /// of 150 ms. Long enough to chain an episode or restart playback without recreating it.
 const RELEASE_RENDER_AFTER_TICKS: u32 = 30;
+/// Time given in all to the last requests when the app quits. What the server has not heard
+/// of by then is sent at the next launch.
+const QUIT_DEADLINE: Duration = Duration::from_millis(1500);
 /// Time given to mpv to leave idle after a `loadfile`.
 const LOAD_GRACE: Duration = Duration::from_secs(2);
 
@@ -72,8 +77,18 @@ struct Status {
     buffering: bool,
     /// mpv has displayed at least one frame of the current file (direct mode).
     video_ready: bool,
+    /// The file is open, and has a video track.
+    loaded: bool,
+    has_video: bool,
     /// End of the already downloaded / preloaded range, in seconds.
     cache_end: f64,
+}
+
+impl Status {
+    /// Nothing to wait for but the sound.
+    fn audio_only(&self) -> bool {
+        self.loaded && !self.has_video
+    }
 }
 
 /// Playback to restart after an error.
@@ -178,6 +193,14 @@ pub struct Player {
     /// Incremented on every playback request and on closing: a preparation still on
     /// its way when another one starts (or the player is closed) is dropped.
     play_seq: u64,
+    /// `play_seq` of the playback whose stream is being asked of the server.
+    opening: Option<u64>,
+    /// Playback reports on their way to the server.
+    reports: reports::Reports,
+    /// Series known to be in an anime library, or not.
+    anime: jellyfin::AnimeCache,
+    /// `shutdown` has run: nothing is left to do but close.
+    closed: bool,
     /// The playback about to start follows another one (next episode).
     chained: bool,
     /// Tracks chosen by hand in a series (its id): applied to its next episodes.
@@ -230,7 +253,20 @@ impl Player {
             Err(e) => (None, Some(trf!("Impossible de démarrer mpv : {e}", "Could not start mpv: {e}").into())),
         };
 
-        let desktop = mpv.clone().map(desktop::Desktop::start);
+        let (open, mut to_open) = futures::channel::mpsc::unbounded::<String>();
+        let desktop = mpv.clone().map(|m| {
+            desktop::Desktop::start(m, move |uri| {
+                let _ = open.unbounded_send(uri);
+            })
+        });
+        // a file or an address the desktop asks to play (MPRIS)
+        let opener = cx.spawn_in(window, async move |this, cx| {
+            while let Some(uri) = to_open.next().await {
+                if this.update_in(cx, |this, window, cx| this.load(&uri, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let frames = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = rx.next().await {
                 // batch the pending notifications
@@ -271,16 +307,16 @@ impl Player {
         });
         // Saves the position if the app is quit (resume at the next launch).
         cx.on_app_quit(|this, cx| {
-            this.stop_jellyfin_blocking();
-            this.browser.read(cx).offline().shutdown();
-            this.leave_group_blocking();
-            // rendering stops cleanly before the program ends
-            if let Some(m) = &this.mpv {
-                m.shutdown();
-            }
+            this.shutdown(cx);
             async {}
         })
         .detach();
+        // closed by the desktop: the player goes away with its window, before the app quits
+        let player = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = player.update(cx, |this, cx| this.shutdown(cx));
+            true
+        });
 
         let browser = cx.new(|cx| crate::browse::Browser::new(window, cx));
         // back to the window: the catalogue shown catches up with the server
@@ -374,6 +410,10 @@ impl Player {
             carry: None,
             preparing: false,
             play_seq: 0,
+            opening: None,
+            reports: reports::Reports::new(),
+            anime: Default::default(),
+            closed: false,
             chained: false,
             jellyfin_quality: crate::jellyfin::load_quality(),
             tracks_gen: 0,
@@ -390,7 +430,7 @@ impl Player {
             idle_ticks: 0,
             images_to_drop: Vec::new(),
             ticks: 0,
-            _tasks: vec![frames, ticker],
+            _tasks: vec![frames, ticker, opener],
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|a| a == "--fullscreen" || a == "-f") {
@@ -410,6 +450,30 @@ impl Player {
             this.load(&source, window, cx);
         }
         this
+    }
+
+    /// Everything to be done before the app ends, once: whichever way it is closed, this runs
+    /// while the player still exists. The sound stops at once, then the server is told, for
+    /// `QUIT_DEADLINE` at most.
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        let deadline = Instant::now() + QUIT_DEADLINE;
+        self.play_seq += 1; // (a title being prepared will not start)
+        if let Some(m) = &self.mpv {
+            let _ = m.command_async(&["stop"]);
+        }
+        let (busy, done) = std::sync::mpsc::channel();
+        self.stop_jellyfin_at_exit(&busy);
+        self.leave_group_at_exit(&busy);
+        self.reports.flush(busy);
+        self.browser.read(cx).offline().shutdown();
+        // rendering stops cleanly before the program ends
+        if let Some(m) = &self.mpv {
+            m.shutdown();
+        }
+        reports::wait_until(&done, deadline);
     }
 
     fn show_new_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,6 +501,9 @@ impl Player {
 
     /// Called every 150 ms: re-reads mpv's state, handles auto-hiding.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed {
+            return;
+        }
         self.ticks = self.ticks.wrapping_add(1);
         for img in std::mem::take(&mut self.images_to_drop) {
             cx.drop_image(img, Some(window));
@@ -486,7 +553,7 @@ impl Player {
                 changed = true;
             }
         }
-        self.jellyfin_tick(cx);
+        self.jellyfin_tick(window, cx);
         self.up_next_tick(window, cx);
         self.sync_tick(cx);
         // catalogue on screen: caught up with the server's news as they come, otherwise
@@ -498,15 +565,12 @@ impl Player {
         }
 
         // Idle for a while: mpv's render context is released (OpenGL, CUDA).
-        if self.st.idle {
-            self.idle_ticks = self.idle_ticks.saturating_add(1);
-            if self.idle_ticks == RELEASE_RENDER_AFTER_TICKS
-                && let Some(m) = &self.mpv
-            {
-                m.release_render();
-            }
-        } else {
-            self.idle_ticks = 0;
+        // Not while a stream is being prepared, however slow the server is: it is about to serve.
+        self.idle_ticks = idle_ticks(self.idle_ticks, self.st.idle, self.opening == Some(self.play_seq));
+        if self.idle_ticks == RELEASE_RENDER_AFTER_TICKS
+            && let Some(m) = &self.mpv
+        {
+            m.release_render();
         }
 
         if (self.show_stats || self.log_stats) && self.ticks % 4 == 0 && !self.st.idle {
@@ -539,7 +603,7 @@ impl Player {
     /// Returns `true` if a redraw is needed: the position only counts to the nearest
     /// second, and only if the controls are visible.
     fn sync_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(m) = self.mpv.clone() else { return false };
+        let Some(m) = self.mpv.clone().filter(|_| !self.closed) else { return false };
         let ps = m.state();
         // `loadfile` just sent: mpv may not have left idle yet
         if !ps.idle || self.loading_since.is_some_and(|t| t.elapsed() > LOAD_GRACE) {
@@ -556,6 +620,8 @@ impl Player {
             title: ps.title,
             buffering: ps.paused_for_cache || ps.seeking && ps.core_idle,
             video_ready: ps.video_ready,
+            loaded: ps.loaded,
+            has_video: self.st.has_video,
             cache_end: ps.cache_end,
         };
         if ps.eof_gen != self.eof_gen {
@@ -601,6 +667,7 @@ impl Player {
         if ps.tracks_gen != self.tracks_gen {
             self.tracks_gen = ps.tracks_gen;
             self.tracks = m.tracks();
+            st.has_video = m.has_video();
         }
         // sound processing: follows the setting and the channels of the track being played
         let sound = (crate::prefs::sound(), ps.audio_layout);
@@ -614,6 +681,8 @@ impl Player {
         }
         if ps.file_gen != self.file_gen {
             self.local_chapters = m.chapters();
+            // (the news of the track list may only come later)
+            st.has_video = m.has_video();
         }
         // back cache: recomputed for each file, then every ~5 s (estimated bitrate)
         if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
@@ -709,16 +778,21 @@ impl Player {
             m.set_f64("speed", p.speed);
         }
         m.set_string("resume-playback", if p.resume { "yes" } else { "no" });
-        self.shader_category = category;
-        self.active_shaders = shaders::load(category);
-        if m.supports_shaders() {
-            m.set_shaders(&self.active_shaders);
-        }
+        self.load_shaders(m, category);
         if p.start_fullscreen && !window.is_fullscreen() && !chained {
             window.toggle_fullscreen();
         }
         if p.stats_at_launch && !chained {
             self.show_stats = true;
+        }
+    }
+
+    /// Shader chain chosen for this kind of video.
+    fn load_shaders(&mut self, m: &Mpv, category: shaders::Category) {
+        self.shader_category = category;
+        self.active_shaders = shaders::load(category);
+        if m.supports_shaders() {
+            m.set_shaders(&self.active_shaders);
         }
     }
 
@@ -746,7 +820,7 @@ impl Player {
     fn autoplay_next(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // (in a group, one player goes on with the next episode for all)
         let grouped = self.follows_group();
-        if !crate::prefs::get().autoplay_next || grouped && !self.leads_group() {
+        if !crate::prefs::get().autoplay_next || !self.drives_playback() {
             return false;
         }
         let Some(j) = self.jellyfin.as_ref() else { return false };
@@ -771,6 +845,11 @@ impl Player {
         // (the group's next title comes from the server: the catalogue shows meanwhile)
         !grouped
     }
+}
+
+/// Number of `tick`s spent idle, after one more. `opening`: a stream is being prepared.
+fn idle_ticks(ticks: u32, idle: bool, opening: bool) -> u32 {
+    if idle && !opening { ticks.saturating_add(1) } else { 0 }
 }
 
 /// `PLAYER_UI` (read only once: these functions are called on every `tick`).
@@ -811,4 +890,24 @@ fn parent_window(window: &Window) -> Option<crate::mpv::ParentWindow> {
         return None;
     };
     Some(crate::mpv::ParentWindow { hwnd: w.hwnd.get() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_start_does_not_count_as_idle() {
+        assert_eq!(idle_ticks(29, true, false), RELEASE_RENDER_AFTER_TICKS);
+        assert_eq!(idle_ticks(29, true, true), 0);
+        assert_eq!(idle_ticks(29, false, false), 0);
+    }
+
+    #[test]
+    fn a_file_is_audio_only_once_its_tracks_are_known() {
+        let status = |loaded, has_video| Status { loaded, has_video, ..Default::default() };
+        assert!(!status(false, false).audio_only()); // still opening
+        assert!(!status(true, true).audio_only());
+        assert!(status(true, false).audio_only());
+    }
 }

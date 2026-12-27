@@ -5,6 +5,8 @@
 //! player tells the server when it is ready (file opened, seek finished) or has to wait
 //! for the network: the group waits for it.
 
+use std::sync::mpsc::Sender;
+
 use super::*;
 use crate::i18n::tr;
 use crate::jellyfin::syncplay::{
@@ -67,6 +69,11 @@ pub(super) struct SyncPlay {
     caught_up: Instant,
     /// Number of the last command: one that waits for its moment is dropped by the next.
     command: u64,
+}
+
+/// In a group, only one player goes on by itself, otherwise each would ask the server for it.
+fn drives(follows: bool, leads: bool) -> bool {
+    !follows || leads
 }
 
 impl SyncPlay {
@@ -134,6 +141,12 @@ impl Player {
         self.sync.as_ref().is_some_and(|s| s.leader)
     }
 
+    /// What starts by itself (next episode, skipped intro) starts from here: alone, or for
+    /// the group whose title was launched from here.
+    pub(super) fn drives_playback(&self) -> bool {
+        drives(self.follows_group(), self.leads_group())
+    }
+
     // ------------------------------------------------------------ asked by the user
 
     /// Pause or resume. `false`: no group to ask, to be done here.
@@ -190,11 +203,15 @@ impl Player {
         self.osd(tr("Tu as quitté le groupe", "You left the group"), cx);
     }
 
-    /// On app shutdown: the others must not wait for a player that is gone.
-    pub(super) fn leave_group_blocking(&mut self) {
-        if let Some(s) = self.sync.take() {
-            let _ = s.client.sync_play(&Request::Leave);
-        }
+    /// On app shutdown: the others must not wait for a player that is gone. `busy` is held
+    /// until the server has answered.
+    pub(super) fn leave_group_at_exit(&mut self, busy: &Sender<()>) {
+        let Some(s) = self.sync.take() else { return };
+        let (client, busy) = (s.client.clone(), busy.clone());
+        std::thread::spawn(move || {
+            let _ = client.sync_play(&Request::Leave);
+            drop(busy);
+        });
     }
 
     // ------------------------------------------------------------ playback
@@ -558,5 +575,18 @@ impl Player {
             Correction::Seek if s.caught_up.elapsed() > SEEK_EVERY => self.seek_for_group(target, cx),
             Correction::Seek => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_leader_of_a_group_goes_on_by_itself() {
+        assert!(drives(false, false)); // alone
+        assert!(drives(false, true)); // left the title of the group
+        assert!(drives(true, true));
+        assert!(!drives(true, false));
     }
 }

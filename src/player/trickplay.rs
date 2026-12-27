@@ -8,9 +8,10 @@
 //! One thread per playback: it handles the last requested thumbnail (while the
 //! bar is being hovered, intermediate requests are skipped) and stops with `Trickplay`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use image::RgbaImage;
@@ -19,6 +20,55 @@ use crate::jellyfin::{Client, TrickplayInfo};
 
 /// Cropped thumbnails kept (230 kB each at 320 × 180).
 const THUMB_CACHE: usize = 64;
+
+/// Times a sheet is asked for ahead of time before it is left aside.
+const TRIES: u32 = 3;
+/// While hovering, a sheet that has just failed is not asked for again right away.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// Sheets downloaded, and those that could not be.
+#[derive(Default)]
+struct Sheets {
+    jpegs: HashMap<u32, Vec<u8>>,
+    /// Failed downloads: how many, and the last one.
+    failed: HashMap<u32, (u32, Instant)>,
+    /// Received, but not images that can be read: no use asking again.
+    unreadable: HashSet<u32>,
+}
+
+impl Sheets {
+    /// Sheet to download ahead of time: those that failed come after the others.
+    fn next_missing(&self, count: u32) -> Option<u32> {
+        let tries = |n: &u32| self.failed.get(n).map_or(0, |f| f.0);
+        (0..count)
+            .filter(|n| !self.jpegs.contains_key(n) && !self.unreadable.contains(n) && tries(n) < TRIES)
+            .min_by_key(tries)
+    }
+
+    /// May this one, shown now, be downloaded?
+    fn may_fetch(&self, n: u32, now: Instant) -> bool {
+        !self.unreadable.contains(&n)
+            && self.failed.get(&n).is_none_or(|(_, at)| now.saturating_duration_since(*at) >= RETRY_AFTER)
+    }
+
+    fn received(&mut self, n: u32, jpeg: Option<Vec<u8>>, now: Instant) {
+        match jpeg {
+            Some(b) => {
+                self.failed.remove(&n);
+                self.jpegs.insert(n, b);
+            }
+            None => {
+                let tries = self.failed.get(&n).map_or(0, |f| f.0);
+                self.failed.insert(n, (tries + 1, now));
+            }
+        }
+    }
+
+    fn set_unreadable(&mut self, n: u32) {
+        self.jpegs.remove(&n);
+        self.unreadable.insert(n);
+    }
+}
 
 #[derive(Default)]
 struct Cache {
@@ -105,7 +155,7 @@ fn worker(
 ) {
     let per_sheet = (info.tile_width * info.tile_height).max(1);
     let sheet_count = info.thumbnail_count.div_ceil(per_sheet);
-    let mut sheets: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut sheets = Sheets::default();
     let mut decoded: Option<(u32, RgbaImage)> = None;
     let fetch = |n: u32| client.trickplay_sheet(&item_id, &source_id, info.width, n).ok();
 
@@ -114,13 +164,9 @@ fn worker(
         let wanted = cache.lock().unwrap().wanted;
         let Some(index) = wanted else {
             // nothing to do: make progress on downloading the sheets, otherwise wait
-            if let Some(n) = (0..sheet_count).find(|n| !sheets.contains_key(n)) {
-                match fetch(n) {
-                    Some(b) => {
-                        sheets.insert(n, b);
-                    }
-                    None => return, // server unreachable: no previews
-                }
+            if let Some(n) = sheets.next_missing(sheet_count) {
+                let jpeg = fetch(n);
+                sheets.received(n, jpeg, Instant::now());
                 if wake.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
                     return;
                 }
@@ -133,19 +179,18 @@ fn worker(
         };
 
         let sheet = index / per_sheet;
-        if let std::collections::hash_map::Entry::Vacant(e) = sheets.entry(sheet) {
-            match fetch(sheet) {
-                Some(b) => {
-                    e.insert(b);
-                }
-                None => {
-                    cache.lock().unwrap().wanted = None;
-                    continue;
-                }
-            }
+        if !sheets.jpegs.contains_key(&sheet) && sheets.may_fetch(sheet, Instant::now()) {
+            let jpeg = fetch(sheet);
+            sheets.received(sheet, jpeg, Instant::now());
         }
         if decoded.as_ref().is_none_or(|(n, _)| *n != sheet) {
-            decoded = image::load_from_memory(&sheets[&sheet]).ok().map(|i| (sheet, i.to_rgba8()));
+            decoded = None;
+            if let Some(jpeg) = sheets.jpegs.get(&sheet) {
+                decoded = image::load_from_memory(jpeg).ok().map(|i| (sheet, i.to_rgba8()));
+                if decoded.is_none() {
+                    sheets.set_unreadable(sheet);
+                }
+            }
         }
         let thumb = decoded.as_ref().and_then(|(_, img)| crop(img, &info, index % per_sheet));
 
@@ -153,14 +198,14 @@ fn worker(
         if c.wanted == Some(index) {
             c.wanted = None;
         }
-        if let Some(t) = thumb {
-            c.thumbs.insert(index, Arc::new(t));
-            c.order.push_back(index);
-            while c.order.len() > THUMB_CACHE {
-                let old = c.order.pop_front().unwrap();
-                if let Some(t) = c.thumbs.remove(&old) {
-                    c.evicted.push(t);
-                }
+        // (without a thumbnail, no redraw: it would ask for the same one again, endlessly)
+        let Some(t) = thumb else { continue };
+        c.thumbs.insert(index, Arc::new(t));
+        c.order.push_back(index);
+        while c.order.len() > THUMB_CACHE {
+            let old = c.order.pop_front().unwrap();
+            if let Some(t) = c.thumbs.remove(&old) {
+                c.evicted.push(t);
             }
         }
         drop(c);
@@ -182,4 +227,37 @@ fn crop(sheet: &RgbaImage, info: &TrickplayInfo, pos: u32) -> Option<RenderImage
         px.swap(0, 2);
     }
     Some(RenderImage::new(smallvec::smallvec![image::Frame::new(out)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_sheet_is_tried_again_after_the_others_then_left_aside() {
+        let now = Instant::now();
+        let mut s = Sheets::default();
+        s.received(0, None, now);
+        assert_eq!(s.next_missing(3), Some(1));
+        s.received(1, Some(vec![1]), now);
+        s.received(2, Some(vec![2]), now);
+        assert_eq!(s.next_missing(3), Some(0));
+        s.received(0, None, now);
+        s.received(0, None, now);
+        assert_eq!(s.next_missing(3), None);
+        // shown again later: one more try
+        assert!(!s.may_fetch(0, now));
+        assert!(s.may_fetch(0, now + RETRY_AFTER));
+    }
+
+    #[test]
+    fn an_unreadable_sheet_is_never_asked_for_again() {
+        let now = Instant::now();
+        let mut s = Sheets::default();
+        s.received(0, Some(vec![0]), now);
+        s.set_unreadable(0);
+        assert_eq!(s.next_missing(1), None);
+        assert!(!s.may_fetch(0, now + RETRY_AFTER));
+        assert!(s.jpegs.is_empty());
+    }
 }

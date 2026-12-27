@@ -29,6 +29,8 @@ pub struct PlayerState {
     pub cache_end: f64,
     /// Incremented when the track list changes.
     pub tracks_gen: u64,
+    /// The current file is open: its tracks are known.
+    pub loaded: bool,
     /// Incremented for each file loaded.
     pub file_gen: u64,
     /// Incremented when playback (re)starts at a new place: file opened, seek finished.
@@ -57,6 +59,7 @@ impl Default for PlayerState {
             error: String::new(),
             cache_end: 0.,
             tracks_gen: 0,
+            loaded: false,
             file_gen: 0,
             restart_gen: 0,
             audio_layout: String::new(),
@@ -92,6 +95,8 @@ pub(super) const OBSERVED: &[(&str, c_int)] = &[
     ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
     ("track-list", MPV_FORMAT_NONE),
     ("audio-params/channels", MPV_FORMAT_STRING),
+    ("dwidth", MPV_FORMAT_INT64),
+    ("dheight", MPV_FORMAT_INT64),
 ];
 
 /// Replaces `*slot` with `v`; `true` if the value changed.
@@ -101,19 +106,32 @@ fn set<T: PartialEq>(slot: &mut T, v: T) -> bool {
     changed
 }
 
+/// Integer property, 0 if it is not available.
+fn get_i64(handle: Handle, name: &CStr) -> i64 {
+    let mut v = 0i64;
+    let r = unsafe { mpv_get_property(handle.0, name.as_ptr(), MPV_FORMAT_INT64, &mut v as *mut _ as _) };
+    if r >= 0 { v } else { 0 }
+}
+
 /// Waits for mpv's notifications and keeps `PlayerState` up to date.
 pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
+    // display size of the video, 0 without one
+    let (mut dw, mut dh) = (0i64, 0i64);
     while !shared.events_stop.load(Ordering::Relaxed) {
         let ev = unsafe { &*mpv_wait_event(handle.0, -1.) };
         match ev.event_id {
             EVENT_SHUTDOWN => break,
             EVENT_FILE_LOADED => {
-                shared.player.lock().unwrap().file_gen += 1;
+                let mut st = shared.player.lock().unwrap();
+                st.file_gen += 1;
+                st.loaded = true;
+                drop(st);
                 (shared.notify)(Change::State);
             }
             EVENT_END_FILE => {
                 let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
                 let mut st = shared.player.lock().unwrap();
+                st.loaded = false;
                 match end.reason {
                     END_FILE_EOF => st.eof_gen += 1,
                     END_FILE_ERROR => {
@@ -126,6 +144,10 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                 (shared.notify)(Change::State);
             }
             EVENT_PLAYBACK_RESTART => {
+                // mpv says nothing when the new stream has the size of the previous one, which
+                // `load_with` has forgotten
+                (dw, dh) = (get_i64(handle, c"dwidth"), get_i64(handle, c"dheight"));
+                shared.set_video_size(dw, dh);
                 shared.player.lock().unwrap().restart_gen += 1;
                 (shared.notify)(Change::Seeked)
             }
@@ -142,6 +164,12 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                     let p = unsafe { *(prop.data as *const *const c_char) };
                     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
                 };
+                if matches!(name, "dwidth" | "dheight") {
+                    let v = if present { unsafe { *(prop.data as *const i64) } } else { 0 };
+                    *(if name == "dwidth" { &mut dw } else { &mut dh }) = v;
+                    shared.set_video_size(dw, dh);
+                    continue;
+                }
                 let mut st = shared.player.lock().unwrap();
                 let st = &mut *st;
                 // the position and the cache change constantly: the UI re-reads them at its own pace

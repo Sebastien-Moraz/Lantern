@@ -125,6 +125,9 @@ struct Shared {
     /// Signals the creation / destruction of the render context (`acquire_render`).
     ctx_changed: Condvar,
     latest_frame: Mutex<Option<VideoFrame>>,
+    /// Display size of the video (w << 32 | h), 0 without one: the render thread must not
+    /// ask mpv for it, the event thread keeps it up to date.
+    video_size: AtomicU64,
     stats: Mutex<RenderStats>,
     /// Description of the rendering backend ("GPU OpenGL (…)" or "CPU (logiciel)").
     backend: Mutex<String>,
@@ -138,6 +141,17 @@ struct Shared {
     events_stop: AtomicBool,
     /// Notifies the UI (from the render / event threads).
     notify: Box<dyn Fn(Change) + Send + Sync>,
+}
+
+impl Shared {
+    fn set_video_size(&self, w: i64, h: i64) {
+        let v = if w > 0 && h > 0 { ((w as u64) << 32) | (h as u64 & 0xffff_ffff) } else { 0 };
+        if self.video_size.swap(v, Ordering::Relaxed) != v && v != 0 {
+            // (a frame may have been left aside meanwhile)
+            self.state.lock().unwrap().dirty = true;
+            self.wake.notify_one();
+        }
+    }
 }
 
 pub struct Mpv {
@@ -162,8 +176,8 @@ impl Mpv {
         }
         let handle = Handle(raw);
         let opt = |k: &str, v: &str| {
-            let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
-            check(unsafe { mpv_set_option_string(raw, k.as_ptr(), v.as_ptr()) }, k.to_str().unwrap())
+            let (name, v) = (c_string(k)?, c_string(v)?);
+            check(unsafe { mpv_set_option_string(raw, name.as_ptr(), v.as_ptr()) }, k)
         };
         // Essential: the video goes through the render API, not through an mpv window.
         opt("vo", "libmpv")?;
@@ -292,6 +306,7 @@ impl Mpv {
             wake: Condvar::new(),
             ctx_changed: Condvar::new(),
             latest_frame: Mutex::new(None),
+            video_size: AtomicU64::new(0),
             stats: Mutex::new(RenderStats::default()),
             #[cfg(target_os = "linux")]
             backend: Mutex::new(String::new()),
@@ -371,7 +386,7 @@ impl Mpv {
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
-        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let owned = args.iter().map(|a| c_string(a)).collect::<Result<Vec<_>, _>>()?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         check(unsafe { mpv_command(self.handle.0, ptrs.as_mut_ptr()) }, args[0])
@@ -380,7 +395,7 @@ impl Mpv {
     /// Command run in the background by mpv: the function returns immediately.
     /// For commands that can take a long time (`sub-add` of a remote file…).
     pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
-        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let owned = args.iter().map(|a| c_string(a)).collect::<Result<Vec<_>, _>>()?;
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         check(unsafe { mpv_command_async(self.handle.0, 0, ptrs.as_mut_ptr()) }, args[0])
@@ -395,7 +410,14 @@ impl Mpv {
     /// `loadfile` with per-file options (`key=value,key=value`).
     pub fn load_with(&self, path_or_url: &str, options: &str) -> Result<(), String> {
         self.acquire_render()?;
-        self.command(&["loadfile", path_or_url, "replace", "-1", options])
+        // stream reload: the picture stays frozen until the new one has a size
+        let size = &self.shared.video_size;
+        let previous = if self.shared.freeze.load(Ordering::Relaxed) { size.swap(0, Ordering::Relaxed) } else { 0 };
+        let r = self.command(&["loadfile", path_or_url, "replace", "-1", options]);
+        if r.is_err() && previous != 0 {
+            size.store(previous, Ordering::Relaxed);
+        }
+        r
     }
     pub fn seek_relative(&self, secs: f64) {
         let _ = self.command(&["seek", &secs.to_string(), "relative"]);
@@ -406,14 +428,18 @@ impl Mpv {
         let _ = self.command(&["seek", &format!("{:.3}", pct.clamp(0., 100.)), mode]);
     }
     pub fn set_string(&self, name: &str, v: &str) {
-        let (name, v) = (CString::new(name).unwrap(), CString::new(v).unwrap());
-        unsafe { mpv_set_property_string(self.handle.0, name.as_ptr(), v.as_ptr()) };
+        if let Err(e) = self.try_set_string(name, v) {
+            eprintln!("mpv: {e}");
+        }
+    }
+    fn try_set_string(&self, name: &str, v: &str) -> Result<(), String> {
+        let (c_name, v) = (c_string(name)?, c_string(v)?);
+        check(unsafe { mpv_set_property_string(self.handle.0, c_name.as_ptr(), v.as_ptr()) }, name)
     }
     /// Replaces the audio filter chain (`af`, empty for none). `false` if mpv refuses
     /// it (a filter missing from this build): the previous chain stays in place.
     pub fn set_audio_filters(&self, af: &str) -> bool {
-        let (name, v) = (CString::new("af").unwrap(), CString::new(af).unwrap());
-        unsafe { mpv_set_property_string(self.handle.0, name.as_ptr(), v.as_ptr()) >= 0 }
+        self.try_set_string("af", af).is_ok()
     }
     pub fn get_i64(&self, name: &str) -> Option<i64> {
         let name = CString::new(name).unwrap();
@@ -455,6 +481,11 @@ impl Mpv {
                 Some(Track { kind, id: t.id, label, selected: t.selected, external: t.external })
             })
             .collect()
+    }
+
+    /// The current file has a picture (the cover of an audio file does not count).
+    pub fn has_video(&self) -> bool {
+        self.get_string("track-list").is_some_and(|json| has_video_track(&json))
     }
 
     /// Chapters of the current file, in order.
@@ -615,6 +646,24 @@ impl Mpv {
     }
 }
 
+/// Text for mpv, which reads it up to the first NUL: refused if it holds one.
+fn c_string(s: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| tr("texte invalide (caractère nul)", "invalid text (NUL character)").into())
+}
+
+/// Does mpv's `track-list` (JSON) hold a video track, other than a cover?
+fn has_video_track(json: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        albumart: bool,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).unwrap_or_default();
+    raw.iter().any(|t| t.kind == "video" && !t.albumart)
+}
+
 /// mpv's `chapter-list`, as JSON.
 fn parse_chapters(json: &str) -> Vec<Chapter> {
     #[derive(serde::Deserialize)]
@@ -699,5 +748,18 @@ mod tests {
         assert_eq!(c.iter().map(Chapter::start_secs).collect::<Vec<_>>(), [0., 90.5]);
         assert_eq!((c[0].name.as_deref(), c[1].name.as_deref()), (Some("Intro"), None));
         assert!(parse_chapters("").is_empty());
+    }
+
+    #[test]
+    fn text_with_a_nul_is_refused() {
+        assert_eq!(c_string("loadfile").unwrap().to_str(), Ok("loadfile"));
+        assert!(c_string("a\0b").is_err());
+    }
+
+    #[test]
+    fn a_cover_is_not_a_video_track() {
+        assert!(has_video_track(r#"[{"type":"audio","id":1},{"type":"video","id":1,"albumart":false}]"#));
+        assert!(!has_video_track(r#"[{"type":"video","id":1,"albumart":true},{"type":"audio","id":1}]"#));
+        assert!(!has_video_track("[]"));
     }
 }

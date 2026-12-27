@@ -11,7 +11,8 @@ impl Player {
         // no picture yet: in direct mode the picture is not in GPUI (`frame`), so we ask mpv
         let direct = self.mpv.as_ref().is_some_and(|m| m.is_direct());
         let no_picture = if direct { !self.st.video_ready } else { self.frame.is_none() };
-        let loading = !self.st.idle && (self.st.buffering || no_picture) && self.error.is_none();
+        let loading =
+            !self.st.idle && (self.st.buffering || no_picture && !self.st.audio_only()) && self.error.is_none();
         // visual feedback: an 88 px circle that appears, stays, then grows while fading out
         let flash = self.flash.map(|(seq, kind, _)| {
             let i = match kind {

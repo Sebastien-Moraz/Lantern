@@ -202,13 +202,14 @@ fn main() {
     if let Some(code) = jellyfin_cli(&args) {
         std::process::exit(code);
     }
-    // launcher and icon for the desktop (off the startup path)
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(install::desktop_entry);
     env_logger::init(); // internal GPUI/mpv messages: RUST_LOG=warn cargo run
     system::select_graphics_driver();
     // after select_graphics_driver (which modifies the environment): spawns a thread
     jellyfin::pending::install_handlers();
+    // launcher and icon for the desktop (off the startup path); after the two above, which
+    // must run before any other thread exists
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(install::desktop_entry);
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         ui::theme::load_fonts(cx);
         ui::theme::set_accent(prefs::get().accent);
