@@ -9,7 +9,7 @@ use crate::icons::Icon;
 use crate::jellyfin::{Item, MediaSource, MediaStream, version_labels};
 use crate::ui::format::fmt_time;
 use crate::ui::theme::{LINE, S1, S2, WARN, accent, c};
-use crate::ui::widgets::{Btn, button, chip, icon, progress, seen_badge, tag};
+use crate::ui::widgets::{Btn, button, chip, icon, icon_button, icon_button_on, progress, seen_badge, tag};
 
 /// Top of the poster and of the information (below the back button).
 const HEADER_TOP: f32 = 76.;
@@ -177,7 +177,8 @@ impl Browser {
                     .text_size(px(14.))
                     .line_height(px(22.))
                     .text_color(secondary())
-                    .line_clamp(4)
+                    // the page of an episode shows its whole synopsis
+                    .when(item.kind != "Episode", |d| d.line_clamp(4))
                     .child(o)
             }))
     }
@@ -434,6 +435,37 @@ impl Browser {
         self.scrolling(page, cx)
     }
 
+    /// Actions of an episode row: watched mark, from the beginning, its page. Discreet
+    /// until the row is hovered. None of them lets the click reach the row (which plays).
+    fn episode_actions(&self, e: &Item, resume: f64, group: SharedString, cx: &mut Context<Self>) -> Div {
+        let (marked, restarted, opened) = (e.clone(), e.clone(), e.clone());
+        let played = e.played();
+        let id = |action: &str| SharedString::from(format!("{group}-{action}"));
+        div()
+            .flex_none()
+            .flex()
+            .justify_end()
+            .gap_1()
+            .opacity(0.4)
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .when(resume > 5., |d| {
+                d.child(icon_button(id("restart"), Icon::Retry, false).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.play(restarted.clone(), 0., cx);
+                })))
+            })
+            .child(icon_button_on(id("played"), Icon::Check, false, played).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_played(&marked, !played, cx);
+                },
+            )))
+            .child(icon_button(id("open"), Icon::ChevronRight, false).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open(opened.clone(), cx);
+            })))
+    }
+
     /// Episode: thumbnail (progress, watched), "1. Title", duration, synopsis on 3 lines.
     fn episode_row(&self, e: &Item, current: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let target = e.clone();
@@ -525,5 +557,6 @@ impl Browser {
                             .child(o)
                     })),
             )
+            .child(self.episode_actions(e, resume, group, cx))
     }
 }

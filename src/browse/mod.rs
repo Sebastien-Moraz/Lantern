@@ -732,61 +732,7 @@ impl Browser {
         match self.stack.last() {
             Some(Page::Library { items, .. }) if items.is_empty() => self.reload_library(cx),
             Some(Page::Library { .. }) => {}
-            Some(Page::Series { series, seasons, season, next_up, .. }) => {
-                let id = series.id.clone();
-                let season_id = seasons.get(*season).map(|s| s.id.clone());
-                // the season shown is the one of the next episode (not picked by hand):
-                // it follows if the next episode is now in another season
-                let follows_next = next_up.as_ref().is_some_and(|n| n.season_id.is_some() && n.season_id == season_id);
-                self.fetch(
-                    true,
-                    cx,
-                    move |c| {
-                        let full = c.item(&id)?;
-                        let seasons = c.seasons(&id)?;
-                        let next = c.series_next_up(&id).ok().flatten();
-                        let eps = match &season_id {
-                            Some(s) => Some(c.episodes(&id, s)?),
-                            None => None,
-                        };
-                        Ok((full, seasons, next, eps, season_id))
-                    },
-                    move |this, r, cx| {
-                        let Ok((full, new_seasons, next, eps, season_id)) = r else { return };
-                        let Some(Page::Series { series, seasons, season, episodes, next_up, .. }) =
-                            this.stack.last_mut()
-                        else {
-                            return;
-                        };
-                        if seasons.is_empty() {
-                            return; // the page's first load is still on its way
-                        }
-                        *series = full;
-                        *next_up = next;
-                        // the same season stays selected (a new one may have been added before it)
-                        let mut kept = season_id.as_ref().and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
-                        let moved_to = next_up
-                            .as_ref()
-                            .and_then(|n| n.season_id.as_ref())
-                            .filter(|s| follows_next && Some(*s) != season_id.as_ref())
-                            .and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
-                        if moved_to.is_some() {
-                            kept = None; // episodes of the new season loaded below
-                        }
-                        *seasons = new_seasons;
-                        match (kept, eps) {
-                            (Some(i), Some(eps)) => {
-                                *season = i;
-                                *episodes = eps;
-                            }
-                            _ => {
-                                *season = moved_to.unwrap_or(0);
-                                this.load_episodes(cx);
-                            }
-                        }
-                    },
-                );
-            }
+            Some(Page::Series { .. }) => self.reload_series(true, cx),
             Some(Page::Detail { item, .. }) => {
                 let id = item.id.clone();
                 self.fetch(
@@ -803,6 +749,65 @@ impl Browser {
             // (search results: left as they are, rerunning would scroll back to the top)
             Some(Page::Search { .. } | Page::Person { .. } | Page::Local | Page::Prefs) | None => {}
         }
+    }
+
+    /// Reloads the series page on display without emptying it. `follow`: the season shown
+    /// moves on with the next episode to watch.
+    fn reload_series(&mut self, follow: bool, cx: &mut Context<Self>) {
+        let Some(Page::Series { series, seasons, season, next_up, .. }) = self.stack.last() else { return };
+        let id = series.id.clone();
+        let season_id = seasons.get(*season).map(|s| s.id.clone());
+        // the season shown is the one of the next episode (not picked by hand):
+        // it follows if the next episode is now in another season
+        let follows_next =
+            follow && next_up.as_ref().is_some_and(|n| n.season_id.is_some() && n.season_id == season_id);
+        self.fetch(
+            true,
+            cx,
+            move |c| {
+                let full = c.item(&id)?;
+                let seasons = c.seasons(&id)?;
+                let next = c.series_next_up(&id).ok().flatten();
+                let eps = match &season_id {
+                    Some(s) => Some(c.episodes(&id, s)?),
+                    None => None,
+                };
+                Ok((full, seasons, next, eps, season_id))
+            },
+            move |this, r, cx| {
+                let Ok((full, new_seasons, next, eps, season_id)) = r else { return };
+                let Some(Page::Series { series, seasons, season, episodes, next_up, .. }) = this.stack.last_mut()
+                else {
+                    return;
+                };
+                if seasons.is_empty() {
+                    return; // the page's first load is still on its way
+                }
+                *series = full;
+                *next_up = next;
+                // the same season stays selected (a new one may have been added before it)
+                let mut kept = season_id.as_ref().and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
+                let moved_to = next_up
+                    .as_ref()
+                    .and_then(|n| n.season_id.as_ref())
+                    .filter(|s| follows_next && Some(*s) != season_id.as_ref())
+                    .and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
+                if moved_to.is_some() {
+                    kept = None; // episodes of the new season loaded below
+                }
+                *seasons = new_seasons;
+                match (kept, eps) {
+                    (Some(i), Some(eps)) => {
+                        *season = i;
+                        *episodes = eps;
+                    }
+                    _ => {
+                        *season = moved_to.unwrap_or(0);
+                        this.load_episodes(cx);
+                    }
+                }
+            },
+        );
     }
 
     fn push(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -824,6 +829,8 @@ impl Browser {
         }
         self.images.cancel_pending();
         self.nav_gen += 1;
+        // (an episode may have been watched or marked on the page just left)
+        self.reload_series(true, cx);
         cx.notify();
         true
     }
@@ -1237,10 +1244,19 @@ impl Browser {
             cx,
             move |c| c.set_played(&id, played).and_then(|_| c.item(&id)),
             |this, r, cx| {
-                if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut())
-                    && item.id == full.id
-                {
-                    *item = full;
+                if let Ok(full) = r {
+                    match this.stack.last_mut() {
+                        Some(Page::Detail { item, .. }) if item.id == full.id => *item = full,
+                        // an episode marked from its row: shown at once, then the counts and
+                        // the next episode, without leaving the season
+                        Some(Page::Series { episodes, .. }) => {
+                            if let Some(e) = episodes.iter_mut().find(|e| e.id == full.id) {
+                                *e = full;
+                            }
+                            this.reload_series(false, cx);
+                        }
+                        _ => {}
+                    }
                 }
                 this.load_home(cx);
             },

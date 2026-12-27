@@ -89,6 +89,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var season by mutableStateOf<String?>(null)
     /** A season was picked by hand: it no longer follows the next episode. */
     var seasonByHand = false
+    /** The next reload keeps the season shown (an episode was marked from its options). */
+    var holdSeason = false
     var episodes by mutableStateOf<List<Item>>(emptyList())
     var nextUp by mutableStateOf<Item?>(null)
     /** Titles close to this one (loaded once: the server does not always give the same). */

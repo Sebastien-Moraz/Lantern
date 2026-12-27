@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.remember
 import coil3.request.transformations
 import coil3.request.ImageRequest
@@ -35,11 +36,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -73,7 +82,9 @@ fun Detail(screen: DetailScreen) {
                 screen.seasons = App.client.seasons(item.id)
                 // opens on the season of the next episode to watch, and follows it when it
                 // moves on to the next season (unless a season was picked by hand)
-                val followsNext = screen.season == null || (!screen.seasonByHand && screen.season == previousNext)
+                val followsNext = screen.season == null ||
+                    (!screen.seasonByHand && !screen.holdSeason && screen.season == previousNext)
+                screen.holdSeason = false
                 val season = (if (followsNext) screen.nextUp?.seasonId else null) ?: screen.season ?: screen.seasons.firstOrNull()?.id
                 screen.season = season
                 if (season != null) screen.episodes = App.client.episodes(item.id, season)
@@ -93,6 +104,17 @@ fun Detail(screen: DetailScreen) {
         screen.error?.let { Notice("Chargement impossible : $it", error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
         return
     }
+
+    // episode whose options are open
+    var menuFor by remember { mutableStateOf<Item?>(null) }
+    fun closeMenu(ep: Item) {
+        // the focus goes back to the button of the episode (see `screenFocus`)
+        screen.focusKey = "more|${ep.id}"
+        screen.restoring = true
+        menuFor = null
+    }
+    BackHandler(enabled = menuFor != null) { menuFor?.let(::closeMenu) }
+    val scope = rememberCoroutineScope()
 
     Box(Modifier.fillMaxSize()) {
         // backdrop, darkened towards the text and the bottom of the page (in the image itself,
@@ -116,7 +138,12 @@ fun Detail(screen: DetailScreen) {
             if (item.kind == "Series") {
                 if (screen.seasons.size > 1) item(key = "seasons") { SeasonTabs(screen, item) }
                 val next = screen.nextUp?.id
-                items(screen.episodes, key = { it.id }) { ep -> EpisodeRow(screen, ep, current = ep.id == next) }
+                items(screen.episodes, key = { it.id }) { ep ->
+                    EpisodeRow(screen, ep, current = ep.id == next, menuClosed = menuFor == null) {
+                        screen.focusKey = "more|${ep.id}"
+                        menuFor = ep
+                    }
+                }
             }
             if (item.cast.isNotEmpty()) item(key = "cast") {
                 CardsRow("Distribution") {
@@ -133,7 +160,38 @@ fun Detail(screen: DetailScreen) {
                 }
             }
         } }
+
+        menuFor?.let { ep ->
+            EpisodeMenu(
+                ep,
+                onPlayed = {
+                    // the season on screen stays, even if the next episode moves on
+                    screen.holdSeason = true
+                    scope.launch {
+                        attempt {
+                            App.client.setPlayed(ep.id, !ep.played)
+                            catalogueVersion++
+                        }
+                    }
+                },
+                onClose = { closeMenu(ep) },
+            )
+        }
     }
+}
+
+/** What can be done with an episode, apart from playing it with OK on its row. */
+@Composable
+private fun EpisodeMenu(ep: Item, onPlayed: () -> Unit, onClose: () -> Unit) {
+    val resume = if (App.prefs.resume) ep.resumeSecs else 0.0
+    val choices = buildList {
+        add(Choice(if (resume > 1) "Reprendre à ${fmtTime(resume)}" else "Lire", false) { App.open(PlayerScreen(ep.id, null)) })
+        if (resume > 1) add(Choice("Depuis le début", false) { App.open(PlayerScreen(ep.id, 0.0)) })
+        add(Choice(if (ep.played) "Marquer non vu" else "Marquer vu", false, onClick = onPlayed))
+        add(Choice("Fiche de l'épisode", false) { App.open(DetailScreen(ep.id)) })
+    }
+    val number = ep.indexNumber?.let { "$it. " }.orEmpty()
+    ChoiceMenu("$number${ep.name}", choices, onClose = onClose)
 }
 
 /**
@@ -226,11 +284,14 @@ private fun Header(screen: DetailScreen, item: Item) {
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val logo = App.client.logoUrl(item)
+            val series = item.seriesName.takeIf { item.kind == "Episode" }
+            val title = series ?: item.name
             if (logo != null) {
-                AsyncImage(logo, item.name, Modifier.height(88.dp).width(380.dp), contentScale = ContentScale.Fit, alignment = Alignment.BottomStart)
+                AsyncImage(logo, title, Modifier.height(88.dp).width(380.dp), contentScale = ContentScale.Fit, alignment = Alignment.BottomStart)
             } else {
-                Txt(item.name, size = 36.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 40.sp)
+                Txt(title, size = 36.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 40.sp)
             }
+            if (series != null) Txt(item.name, size = 20.sp, weight = FontWeight.Bold, maxLines = 2)
             MetaLine(facts(screen, item), rating = item.communityRating)
             if (item.genres.isNotEmpty()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -238,7 +299,7 @@ private fun Header(screen: DetailScreen, item: Item) {
                 }
             }
             item.overview?.takeIf { it.isNotBlank() }?.let {
-                Txt(it, Modifier.fillMaxWidth(0.92f), size = 14.sp, color = T2, maxLines = if (item.kind == "Series") 4 else 6, lineHeight = 21.sp)
+                Txt(it, Modifier.fillMaxWidth(0.92f), size = 14.sp, color = T2, maxLines = when (item.kind) { "Series" -> 4; "Episode" -> 12; else -> 6 }, lineHeight = 21.sp)
             }
             Spacer(Modifier.height(2.dp))
             Actions(screen, item)
@@ -250,6 +311,7 @@ private fun Header(screen: DetailScreen, item: Item) {
 
 /** Year, rating, duration or seasons and episodes, resolution, HDR. */
 private fun facts(screen: DetailScreen, item: Item): List<String> = buildList {
+    if (item.kind == "Episode") item.episodeCode?.let { add(it) }
     item.productionYear?.let { add("$it") }
     item.officialRating?.let { add(it) }
     if (item.kind == "Series") {
@@ -396,42 +458,69 @@ private fun SeasonTabs(screen: DetailScreen, series: Item) {
     }
 }
 
-/** Episode: still (progress, watched), "1. Titre", duration, overview on two lines. */
+/**
+ * Episode: still (progress, watched), "1. Titre", duration, overview on two lines. OK
+ * plays it; the "···" button beside it (or the Menu key) opens its options.
+ */
 @Composable
-private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean) {
+private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean, menuClosed: Boolean, onMenu: () -> Unit) {
     val shape = RoundedCornerShape(10.dp)
-    Focusable(
-        { App.open(PlayerScreen(ep.id, null)) },
-        Modifier.padding(horizontal = EDGE - 12.dp, vertical = 3.dp).fillMaxWidth().screenFocus(screen, "ep|${ep.id}"),
-        shape,
-        scale = 1.015f,
-    ) { focused ->
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(if (focused) S2 else if (current) S1.copy(alpha = 0.85f) else Color.Transparent)
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            Box(Modifier.size(208.dp, 117.dp).clip(RoundedCornerShape(8.dp)).background(S2)) {
-                App.client.landscapeUrl(ep)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-                if (ep.played) {
-                    Box(
-                        Modifier.align(Alignment.TopEnd).padding(7.dp).size(22.dp).background(Color(0xA8000000), RoundedCornerShape(50)),
-                        Alignment.Center,
-                    ) { IconView(Icon.Check, 13.dp, T1) }
+    Row(
+        Modifier
+            .padding(horizontal = EDGE - 12.dp, vertical = 3.dp)
+            .fillMaxWidth()
+            .onPreviewKeyEvent {
+                if (it.key != Key.Menu) return@onPreviewKeyEvent false
+                if (it.type == KeyEventType.KeyDown) onMenu()
+                true
+            },
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Focusable(
+            { App.open(PlayerScreen(ep.id, null)) },
+            Modifier.weight(1f).screenFocus(screen, "ep|${ep.id}"),
+            shape,
+            scale = 1.015f,
+        ) { focused ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(if (focused) S2 else if (current) S1.copy(alpha = 0.85f) else Color.Transparent)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                Box(Modifier.size(208.dp, 117.dp).clip(RoundedCornerShape(8.dp)).background(S2)) {
+                    App.client.landscapeUrl(ep)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+                    if (ep.played) {
+                        Box(
+                            Modifier.align(Alignment.TopEnd).padding(7.dp).size(22.dp).background(Color(0xA8000000), RoundedCornerShape(50)),
+                            Alignment.Center,
+                        ) { IconView(Icon.Check, 13.dp, T1) }
+                    }
+                    ep.progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomStart).padding(8.dp).fillMaxWidth(), Color(0x52FFFFFF)) }
                 }
-                ep.progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomStart).padding(8.dp).fillMaxWidth(), Color(0x52FFFFFF)) }
+                Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (current) Overline("À suivre")
+                    val number = ep.indexNumber?.let { "$it. " }.orEmpty()
+                    Txt("$number${ep.name}", size = 16.sp, weight = FontWeight.Bold, maxLines = 1)
+                    val facts = listOfNotNull(ep.runtimeSecs?.takeIf { it >= 60 }?.let { fmtRuntime(it) }, leftText(ep)?.substringAfter(" · "))
+                    if (facts.isNotEmpty()) Txt(facts.joinToString(" · "), size = 12.sp, color = T3, weight = FontWeight.Medium, maxLines = 1)
+                    ep.overview?.takeIf { it.isNotBlank() }?.let {
+                        Txt(it, size = 13.sp, color = T2, maxLines = 2, lineHeight = 19.sp)
+                    }
+                }
             }
-            Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (current) Overline("À suivre")
-                val number = ep.indexNumber?.let { "$it. " }.orEmpty()
-                Txt("$number${ep.name}", size = 16.sp, weight = FontWeight.Bold, maxLines = 1)
-                val facts = listOfNotNull(ep.runtimeSecs?.takeIf { it >= 60 }?.let { fmtRuntime(it) }, leftText(ep)?.substringAfter(" · "))
-                if (facts.isNotEmpty()) Txt(facts.joinToString(" · "), size = 12.sp, color = T3, weight = FontWeight.Medium, maxLines = 1)
-                ep.overview?.takeIf { it.isNotBlank() }?.let {
-                    Txt(it, size = 13.sp, color = T2, maxLines = 2, lineHeight = 19.sp)
-                }
+        }
+        Focusable(
+            onMenu,
+            // (`version`: takes the focus back when the menu closes)
+            Modifier.screenFocus(screen, "more|${ep.id}", version = menuClosed),
+            RoundedCornerShape(50),
+            scale = 1.08f,
+        ) { focused ->
+            Box(Modifier.size(44.dp).background(if (focused) T1 else Color(0x24FFFFFF)), Alignment.Center) {
+                Txt("···", size = 18.sp, color = if (focused) BG else T1, weight = FontWeight.ExtraBold)
             }
         }
     }

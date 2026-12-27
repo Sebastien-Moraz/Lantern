@@ -300,7 +300,7 @@ internal fun fmtSpeed(speed: Double) = speed.toString().removeSuffix(".0").repla
  * A line of a menu. `detail`: second line (current value); `opens`: leads to another
  * menu instead of closing.
  */
-private class Choice(
+internal class Choice(
     val label: String,
     val current: Boolean,
     val detail: String? = null,
@@ -1227,7 +1227,7 @@ private fun SkipButton(label: String, icon: Icon, reachable: Boolean, hint: Bool
 
 /** Panel on the right: a list of choices, the current one having the focus. */
 @Composable
-private fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = false, onClose: () -> Unit) {
+internal fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = false, onClose: () -> Unit) {
     val focus = remember { FocusRequester() }
     // (the choice that has the focus when the menu opens: it must not move afterwards)
     val initial = remember { choices.indexOfFirst { it.current }.coerceAtLeast(0) }
