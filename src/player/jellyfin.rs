@@ -19,11 +19,15 @@ use crate::jellyfin::{
     Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
 };
 use crate::mpv::Track;
+use crate::offline::{Download, Offline, subtitle_format};
 
 /// Interval at which progress is sent to the server.
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// 2 s HLS segments (3 s by default): the server delivers the first one sooner.
 const SEGMENT_LENGTH: &str = "&SegmentLength=2";
+
+/// Play method reported for a file of this computer.
+const DIRECT_PLAY: &str = "DirectPlay";
 
 /// Wanted subtitle: let mpv choose (preferred languages), off, or a track.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -71,6 +75,18 @@ struct Stream {
     anime: bool,
     /// Tracks to select once the file is open.
     pick: tracks::Pick,
+    /// The downloaded file: nothing comes from the server.
+    local: bool,
+}
+
+impl Stream {
+    fn play_method(&self) -> &'static str {
+        match self.transcoded {
+            Some(_) => "Transcode",
+            None if self.local => DIRECT_PLAY,
+            None => "DirectStream",
+        }
+    }
 }
 
 /// Settings to apply once mpv has opened the file, then the last tracks chosen by hand.
@@ -88,6 +104,9 @@ pub(super) struct JellyfinPlayback {
     pub(super) item: Item,
     /// Original file (resolution, bitrate, tracks).
     pub(super) source: MediaSource,
+    /// The item is on this computer: its file is the original quality, and what is watched
+    /// is recorded here too.
+    local: Option<(Offline, Download)>,
     /// Quality transcoded by the server, `None` for direct play.
     pub(super) transcoded: Option<Quality>,
     /// Audio track of the transcoded stream (Jellyfin index).
@@ -148,15 +167,6 @@ fn display_title(item: &Item) -> String {
     }
 }
 
-/// File format of an external subtitle, from its codec.
-fn subtitle_format(codec: Option<&str>) -> &'static str {
-    match codec.unwrap_or("") {
-        "ass" | "ssa" => "ass",
-        "webvtt" | "vtt" => "vtt",
-        _ => "srt",
-    }
-}
-
 /// Transcoding only makes sense if the requested quality is below the original.
 pub(super) fn needs_transcode(q: Quality, source: &MediaSource) -> bool {
     let w = source.video().and_then(|v| v.width).unwrap_or(u32::MAX);
@@ -178,8 +188,16 @@ fn stream_label(s: &MediaStream) -> String {
 use tracks::is_image as is_image_subtitle;
 
 /// Prepares the stream of the version `source`: the original file without `quality`,
-/// transcoded otherwise (blocking: call it in the background).
-fn prepare(client: &Client, item: &Item, source: &MediaSource, wanted: Wanted, start: f64) -> Result<Stream, String> {
+/// transcoded otherwise (blocking: call it in the background). The original file is the one
+/// of this computer if it was downloaded (`local`): then without any request.
+fn prepare(
+    client: &Client,
+    item: &Item,
+    source: &MediaSource,
+    local: Option<&Download>,
+    wanted: Wanted,
+    start: f64,
+) -> Result<Stream, String> {
     if let Some(q) = wanted.quality {
         let (audio, burned) = (wanted.audio, wanted.burn(source));
         let (t, session) = client.transcode_info(&item.id, &source.id, q, start, audio, burned)?;
@@ -202,21 +220,32 @@ fn prepare(client: &Client, item: &Item, source: &MediaSource, wanted: Wanted, s
             next_episode: None,
             anime: false,
             pick: Default::default(),
+            local: false,
         });
     }
     let session = Client::new_play_session_id();
+    if let Some(d) = local {
+        let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        return Ok(Stream {
+            url: path(&d.file_path),
+            subtitles: d.subtitles.iter().map(|(index, _, p)| (*index, path(p))).collect(),
+            play_session_id: session,
+            transcoded: None,
+            audio: None,
+            burned: None,
+            segments: d.segments.clone(),
+            next_episode: None,
+            anime: d.anime,
+            pick: Default::default(),
+            local: true,
+        });
+    }
     let subtitles = source
         .media_streams
         .iter()
         .filter(|s| s.kind == "Subtitle" && s.is_external)
         .map(|s| {
-            let path = format!(
-                "/Videos/{}/{}/Subtitles/{}/0/Stream.{}",
-                item.id,
-                source.id,
-                s.index,
-                subtitle_format(s.codec.as_deref())
-            );
+            let path = Client::subtitle_path(&item.id, &source.id, s.index, subtitle_format(s.codec.as_deref()));
             (s.index, client.absolute_url(&path))
         })
         .collect();
@@ -231,7 +260,17 @@ fn prepare(client: &Client, item: &Item, source: &MediaSource, wanted: Wanted, s
         next_episode: None,
         anime: false,
         pick: Default::default(),
+        local: false,
     })
+}
+
+/// Version of a downloaded title as it can be played from here: without the external
+/// subtitles that could not be downloaded.
+fn local_source(d: &Download) -> Option<MediaSource> {
+    let mut source = d.source()?.clone();
+    let here = |s: &MediaStream| d.subtitles.iter().any(|(index, ..)| *index == s.index);
+    source.media_streams.retain(|s| s.kind != "Subtitle" || !s.is_external || here(s));
+    Some(source)
 }
 
 /// Starts the file in `m` (without selecting it until `post_load` has been applied).
@@ -303,6 +342,16 @@ impl TrackMap<'_> {
 }
 
 impl JellyfinPlayback {
+    /// Writes on disk how far a downloaded title was watched. To be called before telling the
+    /// server, and what it returns settled once the server has answered (see `told`).
+    fn record(&self, duration: f64) -> Option<Told> {
+        let (offline, _) = self.local.as_ref()?;
+        let duration = self.item.runtime_secs().filter(|d| *d > 0.).unwrap_or(duration);
+        let session = self.client.session().clone();
+        let progress = offline.record(&session, &self.item.id, self.last_pos, duration)?;
+        Some(Told { offline: offline.clone(), session, item_id: self.item.id.clone(), progress })
+    }
+
     /// Subtitle going with the audio track `audio` (the rule of `tracks::pick`).
     fn subtitle_for_audio(&self, audio: i32) -> SubChoice {
         let p = crate::prefs::get();
@@ -365,6 +414,21 @@ impl JellyfinPlayback {
     }
 }
 
+/// Progress of a downloaded title being sent to the server.
+struct Told {
+    offline: Offline,
+    session: crate::jellyfin::Session,
+    item_id: String,
+    progress: crate::offline::Progress,
+}
+
+impl Told {
+    /// The server has it.
+    fn settle(self) {
+        self.offline.mark_synced(&self.session, &self.item_id, &self.progress);
+    }
+}
+
 /// Adds a separately delivered subtitle (`sub_urls`) to mpv and selects it when it
 /// arrives. Asynchronous: the server can take a long time to provide it (extraction
 /// from the video file, 25 s measured the first time), the interface does not wait.
@@ -402,7 +466,15 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.browser.read(cx).client_for_playback() else { return };
+        let browser = self.browser.read(cx);
+        let offline = browser.offline().clone();
+        let local = browser.downloaded(&item.id, source_id.as_deref());
+        let client = match browser.client_for_playback() {
+            Some(c) => c,
+            // signed out: what is on this computer can still be played
+            None if local.is_some() => Client::new(browser.session().clone()),
+            None => return,
+        };
         // (asked for by its id alone: the name is not known yet)
         let loading =
             if item.name.is_empty() { "Chargement…".into() } else { format!("Chargement de « {} »…", item.name) };
@@ -424,30 +496,44 @@ impl Player {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let full = c.item(&item.id)?;
-                    let source =
-                        full.source(source_id.as_deref()).ok_or("aucun fichier lisible pour cet élément")?.clone();
-                    let quality = quality.filter(|q| needs_transcode(*q, &source));
+                    let (full, source, quality) = match &local {
+                        // nothing asked of the server, which may be out of reach
+                        Some(d) => {
+                            (d.watched_item(), local_source(d).ok_or("téléchargement illisible : supprime-le")?, None)
+                        }
+                        None => {
+                            let full = c.item(&item.id)?;
+                            let source = full.source(source_id.as_deref());
+                            let source = source.ok_or("aucun fichier lisible pour cet élément")?.clone();
+                            let quality = quality.filter(|q| needs_transcode(*q, &source));
+                            (full, source, quality)
+                        }
+                    };
                     let p = crate::prefs::get();
                     let carry = carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
                     let pick = tracks::pick(&source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
                     let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
-                    let mut stream = prepare(&c, &full, &source, Wanted { quality, audio: pick.audio, sub }, start)?;
+                    let wanted = Wanted { quality, audio: pick.audio, sub };
+                    let mut stream = prepare(&c, &full, &source, local.as_ref(), wanted, start)?;
                     stream.pick = pick;
+                    if let Some(d) = local {
+                        stream.next_episode = offline.next_episode(c.session(), &full);
+                        return Ok((full, source, stream, Some((offline, d))));
+                    }
                     // optional: without a detection plugin, no segments
                     // (a version is an item of its own for the server: its cut has its own timings)
                     let timed = if full.media_sources.len() > 1 { &source.id } else { &full.id };
                     stream.segments = c.media_segments(timed).unwrap_or_default();
                     stream.next_episode = c.next_episode(&full).ok().flatten();
                     stream.anime = c.in_anime_library(&full.id);
-                    Ok::<_, String>((full, source, stream))
+                    Ok::<_, String>((full, source, stream, None))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match r {
                 _ if this.play_seq != seq => {} // closed, or another title asked for meanwhile
-                Ok((full, source, stream)) => {
+                Ok((full, source, stream, local)) => {
                     this.chained = std::mem::take(&mut this.preparing);
-                    this.start_stream(client, full, source, stream, start, window, cx)
+                    this.start_stream(client, full, source, stream, local, start, window, cx)
                 }
                 Err(e) => {
                     this.preparing = false;
@@ -469,6 +555,7 @@ impl Player {
         item: Item,
         source: MediaSource,
         mut stream: Stream,
+        local: Option<(Offline, Download)>,
         start: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -494,10 +581,15 @@ impl Player {
         let report = self.new_report(&item, &source, &stream, start);
         self.send_start(&client, &report, cx);
         let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
+        if let Some((offline, _)) = &local {
+            offline.set_playing(Some(&item.id));
+            self.find_next_episode(&client, &item, cx);
+        }
         self.jellyfin = Some(JellyfinPlayback {
             client,
             item,
             source,
+            local,
             transcoded: stream.transcoded,
             transcoded_audio: stream.audio,
             burned: stream.burned,
@@ -530,6 +622,27 @@ impl Player {
         self.menu = Menu::Closed;
         self.poke(cx);
         cx.notify();
+    }
+
+    /// Next episode of a downloaded one, asked of the server while the file already plays.
+    /// Without an answer, it stays the downloaded one that follows, if there is one.
+    fn find_next_episode(&self, client: &Client, item: &Item, cx: &mut Context<Self>) {
+        if !client.session().logged_in() || item.series_id.is_none() {
+            return;
+        }
+        let (c, episode) = (client.clone(), item.clone());
+        let seq = self.play_seq;
+        cx.spawn(async move |this, cx| {
+            let next = cx.background_executor().spawn(async move { c.next_episode(&episode) }).await;
+            let _ = this.update(cx, |this, _| {
+                if let (Ok(next), Some(j)) = (next, &mut this.jellyfin)
+                    && this.play_seq == seq
+                {
+                    j.next_episode = next;
+                }
+            });
+        })
+        .detach();
     }
 
     /// Starts loading the previews; the task refreshes the bar when a thumbnail is ready
@@ -575,7 +688,7 @@ impl Player {
             play_session_id: stream.play_session_id.clone(),
             position_ticks: (start * TICKS_PER_SEC) as i64,
             can_seek: true,
-            play_method: if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into(),
+            play_method: stream.play_method().into(),
             volume_level: self.st.volume as i32,
             audio_stream_index: stream.audio,
             subtitle_stream_index: stream.burned,
@@ -592,7 +705,17 @@ impl Player {
                 }
             })
             .detach();
-        crate::jellyfin::pending::save(client.session(), report);
+        Self::save_pending(client, report);
+    }
+
+    /// Kept on disk: sent at the next launch if the app is killed. Not for a file of this
+    /// computer, whose progress is kept with the download.
+    fn save_pending(client: &Client, report: &PlaybackReport) {
+        if report.play_method == DIRECT_PLAY {
+            crate::jellyfin::pending::clear();
+        } else {
+            crate::jellyfin::pending::save(client.session(), report);
+        }
     }
 
     // ------------------------------------------------------------ tracks
@@ -823,13 +946,17 @@ impl Player {
         let seq = j.reload_seq;
         let play_seq = self.play_seq;
         let (client, item, source) = (j.client.clone(), j.item.clone(), j.source.clone());
+        let local = j.local.as_ref().map(|(_, d)| d.clone());
         m.set_freeze(true);
         j.frozen = true;
         self.osd(notice, cx);
         cx.spawn_in(window, async move |this, cx| {
             let c = client.clone();
             let it = item.clone();
-            let r = cx.background_executor().spawn(async move { prepare(&c, &it, &source, wanted, pos) }).await;
+            let r = cx
+                .background_executor()
+                .spawn(async move { prepare(&c, &it, &source, local.as_ref(), wanted, pos) })
+                .await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.play_seq != play_seq {
                     return; // closed, or another title asked for meanwhile
@@ -886,7 +1013,7 @@ impl Player {
                 j.post_load =
                     PostLoad { loaded_gen, done: false, audio: stream.audio.or(wanted.audio), sub: wanted.sub };
                 j.report.play_session_id = stream.play_session_id.clone();
-                j.report.play_method = if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into();
+                j.report.play_method = stream.play_method().into();
                 j.report.audio_stream_index = stream.audio;
                 j.report.subtitle_stream_index = stream.burned;
                 j.report.position_ticks = (pos * TICKS_PER_SEC) as i64;
@@ -968,8 +1095,9 @@ impl Player {
         j.report.is_paused = paused;
         j.report.is_muted = muted;
         j.report.volume_level = volume as i32;
-        // kept on disk: sent at the next launch if the app is killed
-        crate::jellyfin::pending::save(j.client.session(), &j.report);
+        // (stays to be sent until the end of the playback is known to the server)
+        j.record(self.st.duration);
+        Self::save_pending(&j.client, &j.report);
         let (c, r) = (j.client.clone(), j.report.clone());
         cx.background_executor().spawn(async move { c.report_progress(&r) }).detach();
     }
@@ -1099,6 +1227,10 @@ impl Player {
             self.images_to_drop.extend(t.take_all());
         }
         j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
+        let told = j.record(self.st.duration);
+        if let Some((offline, _)) = &j.local {
+            offline.set_playing(None);
+        }
         let transcoded = j.transcoded.is_some();
         let browser = self.browser.downgrade();
         cx.spawn(async move |_, cx| {
@@ -1108,6 +1240,9 @@ impl Player {
                 .spawn(async move {
                     if c.report_stopped(&r).is_ok() {
                         crate::jellyfin::pending::clear();
+                        if let Some(told) = told {
+                            told.settle();
+                        }
                     }
                     if transcoded {
                         c.stop_transcoding(&r.play_session_id);
@@ -1124,8 +1259,12 @@ impl Player {
     pub(super) fn stop_jellyfin_blocking(&mut self) {
         if let Some(mut j) = self.jellyfin.take() {
             j.report.position_ticks = (j.last_pos * TICKS_PER_SEC) as i64;
+            let told = j.record(self.st.duration);
             if j.client.report_stopped(&j.report).is_ok() {
                 crate::jellyfin::pending::clear();
+                if let Some(told) = told {
+                    told.settle();
+                }
             }
             if j.transcoded.is_some() {
                 j.client.stop_transcoding(&j.report.play_session_id);
@@ -1138,7 +1277,10 @@ impl Player {
         match &self.jellyfin {
             Some(j) => match j.transcoded {
                 Some(q) => q.label(),
-                None => format!("Originale · {}", j.source.resolution_label().unwrap_or_default()),
+                None => {
+                    let origin = if j.local.is_some() { "Hors-ligne" } else { "Originale" };
+                    format!("{origin} · {}", j.source.resolution_label().unwrap_or_default())
+                }
             },
             None => "—".into(),
         }
@@ -1174,6 +1316,7 @@ mod tests {
             client: Client::new(Default::default()),
             item: Item::default(),
             source: source(),
+            local: None,
             transcoded,
             transcoded_audio: transcoded.map(|_| 1),
             burned,

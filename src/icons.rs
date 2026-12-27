@@ -57,6 +57,8 @@ pub enum Icon {
     Chapters,
     Keyboard,
     Spinner,
+    Download,
+    Trash,
 }
 
 impl Icon {
@@ -148,13 +150,19 @@ impl Icon {
                 r##"<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01M8 14h8"/>"##
             }
             Icon::Spinner => r##"<circle cx="12" cy="12" r="9" stroke-width="2.5" stroke-dasharray="38 100"/>"##,
+            Icon::Download => {
+                r##"<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>"##
+            }
+            Icon::Trash => {
+                r##"<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12a1.5 1.5 0 0 0 1.5 1.5h6.4a1.5 1.5 0 0 0 1.5-1.5l.8-12M10 11v5.5M14 11v5.5"/>"##
+            }
         };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##
         )
     }
 
-    pub const ALL: [Icon; 45] = [
+    pub const ALL: [Icon; 48] = [
         Icon::Home,
         Icon::Logo,
         Icon::Search,
@@ -201,6 +209,8 @@ impl Icon {
         Icon::Chapters,
         Icon::Keyboard,
         Icon::Spinner,
+        Icon::Download,
+        Icon::Trash,
     ];
 }
 

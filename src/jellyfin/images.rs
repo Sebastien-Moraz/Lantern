@@ -261,6 +261,9 @@ impl ImageCache {
 /// image that covers its frame past the edges of that frame, which then cannot be a circle.
 pub const SQUARE: &str = "#square";
 
+/// Start of the address of an image already on this computer (posters of the downloads).
+pub const LOCAL: &str = "file://";
+
 fn worker(shared: Arc<Shared>) {
     loop {
         let url = {
@@ -287,13 +290,17 @@ fn worker(shared: Arc<Shared>) {
         if client.is_none() && is_avatar(&url) {
             client = Some(Client::new(Default::default()));
         }
-        let image = client.and_then(|c| {
-            let (address, square) = match url.strip_suffix(SQUARE) {
-                Some(address) => (address, true),
-                None => (url.as_str(), false),
-            };
-            decode(&fetch(&c, address, &shared)?, square)
-        });
+        let image = if let Some(path) = url.strip_prefix(LOCAL) {
+            std::fs::read(path).ok().and_then(|bytes| decode(&bytes, false))
+        } else {
+            client.and_then(|c| {
+                let (address, square) = match url.strip_suffix(SQUARE) {
+                    Some(address) => (address, true),
+                    None => (url.as_str(), false),
+                };
+                decode(&fetch(&c, address, &shared)?, square)
+            })
+        };
         let size = image.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4);
         let mut st = shared.state.lock().unwrap();
         // the request may have been cancelled in the meantime

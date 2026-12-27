@@ -196,6 +196,8 @@ impl Browser {
         let Some(Page::Detail { item, version, similar, collections }) = self.stack.last() else {
             return div().into_any_element();
         };
+        // (the version on this computer, unless another one was picked)
+        let version = version.clone().or_else(|| self.offline.version(&self.session, &item.id));
         let source = item.source(version.as_deref());
         let id = source.map(|s| s.id.clone());
         let (va, vb, vb2) = (id.clone(), id.clone(), id);
@@ -250,6 +252,7 @@ impl Browser {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
             )
             .child(self.favorite_button(item, cx))
+            .children(source.map(|s| self.download_buttons(item, s, cx)).unwrap_or_default())
             .children(trailer_button(item));
 
         let info = self

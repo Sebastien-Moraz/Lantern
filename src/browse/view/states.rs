@@ -57,7 +57,14 @@ impl Browser {
                 div()
                     .mt_3()
                     .flex()
+                    .flex_wrap()
+                    .justify_center()
                     .gap(px(10.))
+                    .when(self.offline.count(&self.session) > 0, |d| {
+                        d.child(button("go-downloads", Btn::Primary, Some(Icon::Download), "Téléchargements").on_click(
+                            cx.listener(|this, _, window, cx| this.navigate(crate::browse::Nav::Downloads, window, cx)),
+                        ))
+                    })
                     .child(
                         button("retry", Btn::Primary, Some(Icon::Retry), "Réessayer maintenant")
                             .on_click(cx.listener(|this, _, _, cx| this.retry_now(cx))),

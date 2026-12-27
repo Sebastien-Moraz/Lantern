@@ -12,6 +12,7 @@ use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownE
 
 use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, Sort, normalize_server};
 use crate::keys::{self, Capture, Shortcut};
+use crate::offline::{Download, Key, Offline};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 /// Size of a library page loaded in one go.
@@ -61,6 +62,7 @@ pub enum Nav {
     Search,
     /// Library (its id).
     Library(String),
+    Downloads,
     Local,
     Prefs,
 }
@@ -168,6 +170,7 @@ enum Page {
         items: Option<Vec<Item>>,
     },
     Search(SearchPage),
+    Downloads,
     Local,
     Prefs,
 }
@@ -211,6 +214,12 @@ pub struct Browser {
     started: bool,
     /// No server: local files only (chosen from the login screen).
     local_only: bool,
+    /// Films and episodes kept on this computer.
+    offline: Offline,
+    /// The page follows the downloads under way (`watch_downloads`).
+    watching_downloads: bool,
+    /// Why the last deletion of a download failed.
+    offline_error: Option<String>,
     /// Recent local files (reloaded when the page opens).
     recents: Vec<crate::recent::Recent>,
     /// Number of the last keystroke in the search (search started after a pause).
@@ -344,6 +353,9 @@ impl Browser {
             capturing: None,
             capture_focus,
             shortcut_note: None,
+            offline: Offline::open_default(),
+            watching_downloads: false,
+            offline_error: None,
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
@@ -678,6 +690,7 @@ impl Browser {
     }
 
     pub fn logout(&mut self, cx: &mut Context<Self>) {
+        self.offline.cancel_account(&self.session);
         if let Some(c) = self.client.take() {
             cx.background_executor().spawn(async move { c.logout() }).detach();
         }
@@ -719,14 +732,23 @@ impl Browser {
     /// than showing the "server unreachable" page.
     fn load_home_with(&mut self, quiet: bool, cx: &mut Context<Self>) {
         self.refresh_avatar(cx);
+        let offline = self.offline.clone();
         self.fetch(
             false,
             cx,
-            |c| {
+            move |c| {
                 // playback interrupted last time (app killed): finish it first
                 crate::jellyfin::pending::flush_at_startup();
+                // watched without the server: it has to know before it says what to resume
+                let unsent = offline.has_unsent(c.session());
+                if unsent {
+                    let _ = offline.sync(&c);
+                }
                 // everything asked at once: one after the other, the requests take three times longer
                 std::thread::scope(|s| {
+                    if !unsent {
+                        s.spawn(|| offline.sync(&c)); // (what was watched elsewhere)
+                    }
                     let resume = s.spawn(|| c.resume(20));
                     let next_up = s.spawn(|| c.next_up(20));
                     let favorites = s.spawn(|| c.favorites(20));
@@ -794,6 +816,7 @@ impl Browser {
     /// keeps its scroll position. Called after a playback, when the window comes back
     /// to the front, and every minute while the catalogue is shown.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.show_offline_progress(cx);
         if self.client.is_none() || self.refreshed_at.elapsed() < std::time::Duration::from_secs(5) {
             return;
         }
@@ -811,15 +834,16 @@ impl Browser {
                     true,
                     cx,
                     move |c| c.item(&id),
-                    |this, r, _| {
+                    |this, r, cx| {
                         if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
                             *item = full;
+                            this.show_offline_progress(cx);
                         }
                     },
                 );
             }
             // (search results: left as they are, rerunning would scroll back to the top)
-            Some(Page::Search(_) | Page::Person { .. } | Page::Local | Page::Prefs) | None => {}
+            Some(Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::Local | Page::Prefs) | None => {}
         }
     }
 
@@ -1184,6 +1208,7 @@ impl Browser {
         // (an episode is in no saga; a title opened by its id has no kind yet)
         let film = item.kind != "Episode";
         self.push(Page::Detail { item, version: None, similar: Vec::new(), collections: Vec::new() }, cx);
+        self.show_offline_progress(cx);
         self.load_similar(id.clone(), cx);
         if film {
             self.load_collections(id.clone(), cx);
@@ -1195,6 +1220,7 @@ impl Browser {
             |this, r, cx| {
                 if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
                     *item = full;
+                    this.show_offline_progress(cx);
                     this.warm_detail(cx);
                 }
             },
@@ -1204,7 +1230,8 @@ impl Browser {
     /// Another version was picked on the page of a film or an episode.
     fn select_version(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(Page::Detail { item, version, .. }) = self.stack.last_mut() else { return };
-        if item.source(version.as_deref()).is_some_and(|s| s.id == id) {
+        let shown = version.clone().or_else(|| self.offline.version(&self.session, &item.id));
+        if item.source(shown.as_deref()).is_some_and(|s| s.id == id) {
             return;
         }
         *version = Some(id);
@@ -1218,6 +1245,10 @@ impl Browser {
     fn warm_detail(&mut self, cx: &mut Context<Self>) {
         let Some(Page::Detail { item, version, .. }) = self.stack.last() else { return };
         let (item, version) = (item.clone(), version.clone());
+        // (a file of this computer needs no preparation)
+        if self.downloaded(&item.id, version.as_deref()).is_some() {
+            return;
+        }
         self.warm(item.id.clone(), version, item.resume_secs(), Some(item), cx);
     }
 
@@ -1314,7 +1345,10 @@ impl Browser {
             }
             return;
         }
-        if !item.is_playable() || self.warmed.contains(&item.id) {
+        if !item.is_playable()
+            || self.warmed.contains(&item.id)
+            || self.offline.version(&self.session, &item.id).is_some()
+        {
             return;
         }
         let (id, at) = (item.id.clone(), item.resume_secs());
@@ -1417,10 +1451,20 @@ impl Browser {
 
     fn set_played(&mut self, item: &Item, played: bool, cx: &mut Context<Self>) {
         let id = item.id.clone();
+        // a downloaded title: recorded here first, the server may be out of reach
+        let recorded = self.offline.record_played(&self.session, &id, played);
+        self.show_offline_progress(cx);
+        let (offline, session) = (self.offline.clone(), self.session.clone());
         self.fetch(
             false,
             cx,
-            move |c| c.set_played(&id, played).and_then(|_| c.item(&id)),
+            move |c| {
+                c.set_played(&id, played)?;
+                if let Some(progress) = recorded {
+                    offline.mark_synced(&session, &id, &progress);
+                }
+                c.item(&id)
+            },
             |this, r, cx| {
                 if let Ok(full) = r {
                     match this.stack.last_mut() {
@@ -1487,6 +1531,7 @@ impl Browser {
             None => Nav::Home,
             Some(Page::Search(_)) => Nav::Search,
             Some(Page::Library { lib, .. }) => Nav::Library(lib.id.clone()),
+            Some(Page::Downloads) => Nav::Downloads,
             Some(Page::Local) => Nav::Local,
             Some(Page::Prefs) => Nav::Prefs,
             // detail page opened from the home
@@ -1511,6 +1556,7 @@ impl Browser {
                     self.open_library(lib, cx);
                 }
             }
+            Nav::Downloads => self.show_downloads(cx),
             Nav::Local => {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
@@ -1630,7 +1676,8 @@ impl Browser {
     }
 
     /// `PLAYER_START_PAGE` (diagnostics, screenshots): page opened at launch,
-    /// `search:<text>`, `library:<name>`, `detail:<id>`, `series:<id>`, `local`, `prefs`.
+    /// `search:<text>`, `library:<name>`, `detail:<id>`, `series:<id>`, `downloads`, `local`,
+    /// `prefs`.
     fn open_start_page(&mut self, cx: &mut Context<Self>) {
         // "Open Lantern on" preference, only once at launch
         if !self.started {
@@ -1670,6 +1717,7 @@ impl Browser {
                 self.search.update(cx, |f, cx| f.set_text(arg, cx));
                 self.run_search(cx);
             }
+            "downloads" => self.show_downloads(cx),
             "local" => {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
@@ -1811,9 +1859,85 @@ impl Browser {
             Some(Page::Detail { item, .. }) => item.name.clone(),
             Some(Page::Person { person, .. }) => person.name.clone(),
             Some(Page::Search(_)) => "Rechercher".into(),
+            Some(Page::Downloads) => "Téléchargements".into(),
             Some(Page::Local) => "Fichiers locaux".into(),
             Some(Page::Prefs) => "Préférences".into(),
         }
+    }
+
+    // ------------------------------------------------------------ downloads
+
+    pub fn offline(&self) -> &Offline {
+        &self.offline
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The title on this computer, if its file is still there: the version `source`, any
+    /// without it.
+    pub fn downloaded(&self, item_id: &str, source: Option<&str>) -> Option<Download> {
+        self.offline.find(&self.session, item_id, source).filter(|d| d.file_path.is_file())
+    }
+
+    /// The server cannot be asked anything for now.
+    fn is_offline(&self) -> bool {
+        self.client.is_none() || self.home.error.is_some()
+    }
+
+    fn show_downloads(&mut self, cx: &mut Context<Self>) {
+        self.offline_error = None;
+        self.stack.push(Page::Downloads);
+        self.watch_downloads(cx);
+    }
+
+    /// The page of a title shows what was watched here, even if the server does not know yet.
+    fn show_offline_progress(&mut self, cx: &mut Context<Self>) {
+        if let Some(Page::Detail { item, .. }) = self.stack.last_mut() {
+            self.offline.overlay(&self.session, item);
+        }
+        cx.notify();
+    }
+
+    fn start_download(&mut self, item: &Item, source_id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else { return };
+        self.offline.start(&client, item, source_id);
+        self.watch_downloads(cx);
+        cx.notify();
+    }
+
+    fn cancel_download(&mut self, key: &Key, cx: &mut Context<Self>) {
+        self.offline.cancel(key);
+        cx.notify();
+    }
+
+    fn delete_download(&mut self, key: &Key, cx: &mut Context<Self>) {
+        self.offline_error = self.offline.delete(key).err();
+        cx.notify();
+    }
+
+    /// Redraws twice a second as long as a download is under way.
+    fn watch_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.watching_downloads || !self.offline.busy() {
+            return;
+        }
+        self.watching_downloads = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let busy = this.update(cx, |this, cx| {
+                    // (one last time once they are all over)
+                    cx.notify();
+                    this.watching_downloads = this.offline.busy();
+                    this.watching_downloads
+                });
+                if !busy.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn client_for_playback(&self) -> Option<Client> {

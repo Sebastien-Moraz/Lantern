@@ -173,6 +173,25 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Text of 401 errors: the session is no longer valid (token revoked or expired).
 pub const UNAUTHORIZED: &str = "session expirée ou révoquée";
 
+/// Longest a single request of a download lasts: a connection gone silent is noticed by then,
+/// and the download goes on from where it was with another request.
+const DOWNLOAD_REQUEST: Duration = Duration::from_secs(60);
+/// Requests in a row that may bring nothing before a download is given up (about a minute).
+const DOWNLOAD_ATTEMPTS: u32 = 9;
+
+/// Why a request of a download ended before the end of the file.
+enum Interrupted {
+    /// Network or server trouble: worth another request.
+    Cut(String),
+    Fatal(String),
+}
+
+/// Start and total size told by a `Content-Range` header ("bytes 100-199/200").
+fn content_range(header: &str) -> Option<(u64, u64)> {
+    let (range, total) = header.trim().strip_prefix("bytes ")?.split_once('/')?;
+    Some((range.split_once('-')?.0.parse().ok()?, total.parse().ok()?))
+}
+
 /// Does the error indicate a session that is no longer valid?
 pub fn is_unauthorized(e: &str) -> bool {
     e.contains(UNAUTHORIZED)
@@ -717,6 +736,117 @@ impl Client {
                 });
             }
         });
+    }
+
+    /// Downloads the original file of a version into `out` (empty) and returns its size. Goes on
+    /// where it was after a cut. `progress` is told the bytes received and the total, `stop`
+    /// gives up. Blocking, for as long as it takes.
+    pub fn download(
+        &self,
+        item_id: &str,
+        source_id: &str,
+        out: &mut std::fs::File,
+        progress: &dyn Fn(u64, Option<u64>),
+        stop: &AtomicBool,
+    ) -> Result<u64> {
+        let url = self.url(&format!("/Videos/{item_id}/stream?static=true&mediaSourceId={source_id}"));
+        let (mut done, mut total, mut failures) = (0, None, 0);
+        loop {
+            let before = done;
+            match self.download_from(&url, out, &mut done, &mut total, progress, stop) {
+                Ok(()) => return Ok(done),
+                Err(Interrupted::Fatal(e)) => return Err(e),
+                Err(Interrupted::Cut(e)) => {
+                    failures = if done > before { 0 } else { failures + 1 };
+                    if failures >= DOWNLOAD_ATTEMPTS {
+                        return Err(e);
+                    }
+                    let until = std::time::Instant::now() + Duration::from_millis(100 << failures);
+                    while std::time::Instant::now() < until && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+    }
+
+    /// One request of `download`, from the byte `done` on. `Ok` once the file is complete.
+    fn download_from(
+        &self,
+        url: &str,
+        out: &mut std::fs::File,
+        done: &mut u64,
+        total: &mut Option<u64>,
+        progress: &dyn Fn(u64, Option<u64>),
+        stop: &AtomicBool,
+    ) -> std::result::Result<(), Interrupted> {
+        use std::io::{Read, Seek, Write};
+        let stopped = || match stop.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(Interrupted::Fatal("téléchargement annulé".into())),
+            false => Ok(()),
+        };
+        let disk = |e: std::io::Error| Interrupted::Fatal(format!("écriture impossible : {e}"));
+        stopped()?;
+        let mut req = self
+            .0
+            .agent
+            .get(url)
+            .header("Authorization", self.auth_header())
+            .header("Accept-Encoding", "identity")
+            .config()
+            .timeout_global(Some(DOWNLOAD_REQUEST))
+            .build();
+        if *done > 0 {
+            req = req.header("Range", format!("bytes={done}-"));
+        }
+        let mut resp = req.call().map_err(|e| Interrupted::Cut(e.to_string()))?;
+        let code = resp.status().as_u16();
+        Self::check(&mut resp, "téléchargement").map_err(|e| match code {
+            400..500 => Interrupted::Fatal(e),
+            _ => Interrupted::Cut(e),
+        })?;
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        let size = if code == 206 {
+            let range = header("Content-Range").and_then(content_range).filter(|(start, _)| *start == *done);
+            Some(range.ok_or_else(|| Interrupted::Fatal("réponse inattendue du serveur".into()))?.1)
+        } else {
+            // the whole file (also from a server that ignores the range): from the start
+            *done = 0;
+            out.set_len(0).and_then(|_| out.rewind()).map_err(disk)?;
+            header("Content-Length").and_then(|v| v.parse().ok())
+        };
+        if total.is_some() && size.is_some() && *total != size {
+            return Err(Interrupted::Fatal("le fichier a changé sur le serveur".into()));
+        }
+        *total = size.or(*total);
+        progress(*done, *total);
+        let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+        let mut buf = vec![0; 256 << 10];
+        loop {
+            stopped()?;
+            let n = reader.read(&mut buf).map_err(|e| Interrupted::Cut(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(disk)?;
+            *done += n as u64;
+            progress(*done, *total);
+        }
+        match *total {
+            Some(t) if *done < t => Err(Interrupted::Cut("connexion au serveur interrompue".into())),
+            Some(t) if *done > t => Err(Interrupted::Fatal("réponse inattendue du serveur".into())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Server path of an external subtitle, as a file of the format `format`.
+    pub fn subtitle_path(item_id: &str, source_id: &str, index: i32, format: &str) -> String {
+        format!("/Videos/{item_id}/{source_id}/Subtitles/{index}/0/Stream.{format}")
+    }
+
+    /// The external subtitle `index`, as a file of the format `format`.
+    pub fn subtitle(&self, item_id: &str, source_id: &str, index: i32, format: &str) -> Result<Vec<u8>> {
+        self.get_bytes(&self.url(&Self::subtitle_path(item_id, source_id, index, format)))
     }
 
     /// Full URL (for mpv) of a server path, with the token if it is not already there.

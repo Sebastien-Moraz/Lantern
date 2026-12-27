@@ -7,6 +7,7 @@ mod item;
 mod library;
 mod local;
 mod login;
+mod offline;
 mod person;
 mod prefs;
 mod scrollbar;
@@ -225,6 +226,13 @@ impl Browser {
     /// The image if it is ready; otherwise its loading is started and the blurred preview
     /// stands in for it meanwhile.
     pub(super) fn picture(&self, item: &Item, shape: Shape) -> Option<Picture> {
+        // without the server, the poster kept with the download
+        if matches!(shape, Shape::Poster)
+            && self.is_offline()
+            && let Some(poster) = self.offline.find(&self.session, &item.id, None).and_then(|d| d.poster_path)
+        {
+            return self.local_picture(&poster);
+        }
         let (url, blur) = self.image_ref(item, shape)?;
         match self.images.get(&url) {
             // the image replaces a displayed blurred preview: fade (kept a little past its end,
@@ -244,6 +252,12 @@ impl Browser {
     /// 16:9 picture of `item` for the player (its blurred preview while it loads).
     pub fn thumbnail(&self, item: &Item) -> Option<Arc<RenderImage>> {
         self.picture(item, Shape::Thumb).map(|p| p.image)
+    }
+
+    /// Image file of this computer.
+    pub(super) fn local_picture(&self, path: &std::path::Path) -> Option<Picture> {
+        let (image, _) = self.images.get(&format!("{}{}", crate::jellyfin::images::LOCAL, path.display()))?;
+        Some(Picture { image, fade_from: None })
     }
 
     /// Disc of an account (32 px): its initial, covered by its avatar when it has one.
@@ -383,6 +397,7 @@ impl Render for Browser {
             Some(Page::Detail { .. }) => self.detail_page(window, cx),
             Some(Page::Person { .. }) => self.person_page(window, cx),
             Some(Page::Search(_)) => self.search_page(window, cx),
+            Some(Page::Downloads) => self.downloads_page(cx),
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),
         };

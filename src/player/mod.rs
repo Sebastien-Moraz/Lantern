@@ -265,8 +265,9 @@ impl Player {
             }
         });
         // Saves the position if the app is quit (resume at the next launch).
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
             this.stop_jellyfin_blocking();
+            this.browser.read(cx).offline().shutdown();
             // rendering stops cleanly before the program ends
             if let Some(m) = &this.mpv {
                 m.shutdown();

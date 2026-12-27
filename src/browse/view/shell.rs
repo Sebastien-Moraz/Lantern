@@ -160,6 +160,18 @@ impl Browser {
             .when(!libs.is_empty(), |d| d.child(section("Bibliothèques", compact)).children(libs))
             .child(section("Cet ordinateur", compact))
             .child(
+                nav_item(
+                    "nav-downloads",
+                    Icon::Download,
+                    "Téléchargements",
+                    None,
+                    current == Nav::Downloads,
+                    true,
+                    compact,
+                )
+                .on_click(go(Nav::Downloads)),
+            )
+            .child(
                 nav_item("nav-local", Icon::Folder, "Fichiers locaux", None, current == Nav::Local, true, compact)
                     .on_click(go(Nav::Local)),
             )

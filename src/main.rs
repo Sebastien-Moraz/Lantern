@@ -18,6 +18,7 @@ mod install;
 mod jellyfin;
 mod keys;
 mod mpv;
+mod offline;
 mod paths;
 mod player;
 mod prefs;
