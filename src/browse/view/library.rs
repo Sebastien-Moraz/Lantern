@@ -8,6 +8,7 @@ use gpui::{
     uniform_list,
 };
 
+use super::login::error_box;
 use super::shell::thousands;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
 use crate::browse::{Browser, Page};
@@ -49,16 +50,26 @@ pub(super) fn grid_row_height(card: f32) -> f32 {
     card * 1.5 + 8. + 20. + 17. + ROW_GAP
 }
 
+/// The titles, or the next ones, could not be loaded: why, and a button to try again.
+fn load_failure(error: &str, cx: &mut Context<Browser>) -> Div {
+    let text = trf!("Impossible de charger les titres : {error}", "Could not load the titles: {error}");
+    div().flex().items_center().gap_3().child(error_box(text).flex_1().min_w_0()).child(
+        button("library-retry", Btn::Secondary, Some(Icon::Retry), tr("Réessayer", "Retry"))
+            .on_click(cx.listener(|this, _, _, cx| this.load_library_page(cx))),
+    )
+}
+
 impl Browser {
     pub(super) fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Library { lib, items, total, loading, query, filters_open, .. }) = self.stack.last() else {
+        let Some(Page::Library { lib, items, total, loading, load_error, query, filters_open, .. }) = self.stack.last()
+        else {
             return div().into_any_element();
         };
         let width = self.content_width(window);
         let (cols, card) = grid_columns(width);
         let rows = items.len().div_ceil(cols);
         let count = match *total {
-            0 if *loading => String::new(),
+            0 if *loading || load_error.is_some() => String::new(),
             1 => tr("1 titre", "1 title").to_string(),
             n => trf!("{} titres", "{} titles", thousands(n)),
         };
@@ -147,24 +158,28 @@ impl Browser {
                     }))
                 }))
                 .into_any_element()
+        } else if let Some(e) = load_error.as_ref().filter(|_| items.is_empty()) {
+            div().flex_1().px(px(PAD_X)).child(load_failure(e, cx)).into_any_element()
         } else if items.is_empty() {
-            div()
-                .flex_1()
-                .px(px(PAD_X))
-                .text_color(secondary())
-                .child(tr("Aucun titre ne correspond à ces filtres.", "No title matches these filters."))
-                .into_any_element()
+            let text = if query.active_filter_count() > 0 {
+                tr("Aucun titre ne correspond à ces filtres.", "No title matches these filters.")
+            } else {
+                tr("Aucun titre ici pour le moment.", "No title here yet.")
+            };
+            div().flex_1().px(px(PAD_X)).text_color(secondary()).child(text).into_any_element()
         } else {
             let row_h = grid_row_height(card);
             let grid = uniform_list(
                 "library-grid",
                 rows,
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                    let Some(Page::Library { items, total, loading, .. }) = this.stack.last() else {
+                    let Some(Page::Library { items, total, loading, load_error, exhausted, .. }) = this.stack.last()
+                    else {
                         return Vec::new();
                     };
-                    // loads more when nearing the end
-                    if !*loading && (items.len() as u32) < *total && range.end * cols + cols * 3 >= items.len() {
+                    // loads more when nearing the end (after a failure, only once asked to)
+                    let idle = !*loading && !*exhausted && load_error.is_none();
+                    if idle && (items.len() as u32) < *total && range.end * cols + cols * 3 >= items.len() {
                         this.load_library_page(cx);
                     }
                     // (a lone first row is also asked for by the list, to measure it)
@@ -207,7 +222,10 @@ impl Browser {
             .size_full()
             .pb(px(PAD_BOTTOM));
             let handle = self.grid_scroll.0.borrow().base_handle.clone();
-            div().flex_1().min_h_0().relative().child(grid).children(self.scrollbar(&handle, cx)).into_any_element()
+            let grid = div().flex_1().min_h_0().relative().child(grid).children(self.scrollbar(&handle, cx));
+            let failure =
+                load_error.as_ref().map(|e| div().flex_none().px(px(PAD_X)).py_3().child(load_failure(e, cx)));
+            div().flex_1().min_h_0().flex().flex_col().child(grid).children(failure).into_any_element()
         };
 
         div()

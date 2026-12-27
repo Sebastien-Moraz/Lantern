@@ -71,8 +71,9 @@ struct State {
     rank: u64,
     /// Images requested by the screen while they were not ready (blurred preview shown).
     awaited: std::collections::HashSet<String>,
-    /// Decoded blurred previews, by BlurHash.
-    placeholders: HashMap<String, Arc<RenderImage>>,
+    /// Decoded blurred previews, by size (the same BlurHash may be shown as a poster and as a
+    /// thumbnail), then by BlurHash.
+    placeholders: HashMap<(u32, u32), HashMap<String, Arc<RenderImage>>>,
     evicted: Vec<Arc<RenderImage>>,
     /// Downloads since the last disk cache cleanup.
     downloads: u32,
@@ -113,6 +114,25 @@ impl State {
                 true
             }
         }
+    }
+
+    /// Gives all the blurred previews up.
+    fn drop_placeholders(&mut self) {
+        let old = std::mem::take(&mut self.placeholders);
+        self.evicted.extend(old.into_values().flat_map(HashMap::into_values));
+    }
+
+    /// Forgets every image, those being downloaded included.
+    fn clear(&mut self) {
+        for (_, entry) in self.entries.drain() {
+            if let Entry::Ready { image, .. } = entry {
+                self.evicted.push(image);
+            }
+        }
+        self.bytes = 0;
+        self.queue.clear();
+        self.awaited.clear();
+        self.drop_placeholders();
     }
 
     /// Evicts the least recently displayed images while the cache exceeds its
@@ -216,23 +236,28 @@ impl ImageCache {
     /// Blurred preview of an image (see `blurhash`), with the same proportions as `aspect`
     /// (width / height). Decoded once, then kept.
     pub fn placeholder(&self, hash: &str, aspect: f32) -> Option<Arc<RenderImage>> {
-        if let Some(p) = self.0.state.lock().unwrap().placeholders.get(hash) {
+        let size @ (w, h) = placeholder_size(aspect);
+        if let Some(p) = self.0.state.lock().unwrap().placeholders.get(&size).and_then(|p| p.get(hash)) {
             return Some(p.clone());
         }
-        let (w, h) = if aspect >= 1. {
-            (PLACEHOLDER_SIZE, (PLACEHOLDER_SIZE as f32 / aspect).round().max(1.) as u32)
-        } else {
-            ((PLACEHOLDER_SIZE as f32 * aspect).round().max(1.) as u32, PLACEHOLDER_SIZE)
-        };
         let image = Arc::new(super::blurhash::decode(hash, w, h)?);
         // (locked only now: the threads loading the images do not wait for the decoding)
-        self.0.state.lock().unwrap().placeholders.insert(hash.to_string(), image.clone());
+        let mut st = self.0.state.lock().unwrap();
+        let old = st.placeholders.entry(size).or_default().insert(hash.to_string(), image.clone());
+        st.evicted.extend(old);
         Some(image)
     }
 
     /// Images removed from the cache, to release with `cx.drop_image`.
     pub fn take_evicted(&self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.0.state.lock().unwrap().evicted)
+    }
+
+    /// Empties the memory cache (another account): the images still have to be released by the
+    /// interface, which is told so.
+    pub fn clear_memory(&self) {
+        self.0.state.lock().unwrap().clear();
+        (self.0.on_ready)();
     }
 
     /// Empties the disk cache (logout: the images belong to the previous account).
@@ -250,10 +275,21 @@ impl ImageCache {
         }
         st.awaited.clear();
         // blurred previews of the pages left behind do not pile up endlessly
-        if st.placeholders.len() > PLACEHOLDER_MAX {
-            let old: Vec<_> = st.placeholders.drain().map(|(_, p)| p).collect();
-            st.evicted.extend(old);
+        if st.placeholders.values().map(HashMap::len).sum::<usize>() > PLACEHOLDER_MAX {
+            st.drop_placeholders();
+            drop(st);
+            // (nothing else would tell the interface to release them)
+            (self.0.on_ready)();
         }
+    }
+}
+
+/// Decoded size of the blurred preview of a frame of these proportions (width / height).
+fn placeholder_size(aspect: f32) -> (u32, u32) {
+    if aspect >= 1. {
+        (PLACEHOLDER_SIZE, (PLACEHOLDER_SIZE as f32 / aspect).round().max(1.) as u32)
+    } else {
+        ((PLACEHOLDER_SIZE as f32 * aspect).round().max(1.) as u32, PLACEHOLDER_SIZE)
     }
 }
 
@@ -288,7 +324,9 @@ fn worker(shared: Arc<Shared>) {
         let mut client = shared.client.lock().unwrap().clone();
         // avatars are public: the saved accounts show theirs while signed out
         if client.is_none() && is_avatar(&url) {
-            client = Some(Client::new(Default::default()));
+            // (always the same one: its connections are reused)
+            static SIGNED_OUT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+            client = Some(SIGNED_OUT.get_or_init(|| Client::new(Default::default())).clone());
         }
         let image = if let Some(path) = url.strip_prefix(LOCAL) {
             std::fs::read(path).ok().and_then(|bytes| decode(&bytes, false))
@@ -298,7 +336,7 @@ fn worker(shared: Arc<Shared>) {
                     Some(address) => (address, true),
                     None => (url.as_str(), false),
                 };
-                decode(&fetch(&c, address, &shared)?, square)
+                decode(&fetch(&c, &url, address, &shared)?, square)
             })
         };
         let size = image.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4);
@@ -343,8 +381,8 @@ fn cache_name(url: &str) -> String {
     format!("{h:016x}.jpg")
 }
 
-/// From the disk cache, otherwise the server (then cached).
-fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
+/// From the disk cache, otherwise the server (then cached). `request`: what was asked for.
+fn fetch(client: &Client, request: &str, url: &str, shared: &Shared) -> Option<Vec<u8>> {
     // an avatar without a tag may change behind the same address: not kept on disk
     let keep = !is_avatar(url) || url.contains("&tag=");
     let path = cache_dir().filter(|_| keep).map(|d| d.join(cache_name(url)));
@@ -358,9 +396,17 @@ fn fetch(client: &Client, url: &str, shared: &Shared) -> Option<Vec<u8>> {
         return Some(bytes);
     }
     let bytes = client.get_bytes(url).ok()?;
-    if let Some(p) = &path {
+    // (not if everything was forgotten meanwhile: the image is that of an account left)
+    let wanted = matches!(shared.state.lock().unwrap().entries.get(request), Some(Entry::Loading));
+    if let Some(p) = path.filter(|_| wanted) {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(p, &bytes);
+        // put in its place once whole: half an image would stay broken for good
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = p.with_extension(format!("{}-{n}.part", std::process::id()));
+        if std::fs::write(&part, &bytes).and_then(|_| std::fs::rename(&part, &p)).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
     }
     let prune = {
         let mut st = shared.state.lock().unwrap();
@@ -430,6 +476,27 @@ fn decode(bytes: &[u8], square: bool) -> Option<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn picture() -> RenderImage {
+        RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(1, 1))])
+    }
+
+    #[test]
+    fn everything_forgotten_is_handed_over_for_release() {
+        let mut st = State::default();
+        let ready = Entry::Ready { image: Arc::new(picture()), bytes: 4, used: 1, awaited: false, shown: None };
+        st.entries.insert("ready".into(), ready);
+        st.bytes = 4;
+        assert!(st.request("asked", true));
+        // the same preview in two shapes
+        for aspect in [2. / 3., 16. / 9.] {
+            st.placeholders.entry(placeholder_size(aspect)).or_default().insert("hash".into(), Arc::new(picture()));
+        }
+        assert_eq!(st.placeholders.len(), 2);
+        st.clear();
+        assert_eq!((st.evicted.len(), st.bytes), (3, 0));
+        assert!(st.entries.is_empty() && st.queue.is_empty() && st.placeholders.is_empty());
+    }
 
     #[test]
     fn a_portrait_is_cut_to_a_square_inside_the_image() {

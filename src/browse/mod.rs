@@ -5,8 +5,14 @@
 //! It plays nothing itself: it emits `BrowseEvent::Play`, handled by the player.
 
 mod view;
+mod workers;
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
@@ -42,6 +48,94 @@ fn replace_titles(items: &mut [Item], fresh: Vec<Item>) {
             *old = item;
         }
     }
+}
+
+/// Adds a page of titles after those loaded, without those already there (the library may have
+/// changed between two pages). `false` if that brought nothing: there is no use asking again.
+fn append_titles(items: &mut Vec<Item>, more: Vec<Item>) -> bool {
+    let before = items.len();
+    let mut seen: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+    items.extend(more.into_iter().filter(|i| seen.insert(i.id.clone())));
+    items.len() > before
+}
+
+/// Season to select once the seasons of a series were loaded again, and whether the episodes
+/// that came with them are its own. `active`: the one selected now, `asked`: the one whose
+/// episodes were asked for, `next`: the one of the next episode, if the page follows it.
+fn season_after_reload(
+    seasons: &[Item],
+    active: Option<&str>,
+    asked: Option<&str>,
+    next: Option<&str>,
+) -> (usize, bool) {
+    let position = |id: Option<&str>| id.and_then(|id| seasons.iter().position(|s| s.id == id));
+    // another one was picked meanwhile: it stays, its own episodes are on their way
+    if active != asked {
+        return (position(active).unwrap_or(0), false);
+    }
+    if let Some(moved) = position(next.filter(|n| Some(*n) != asked)) {
+        return (moved, false);
+    }
+    // (a new one may have been added before it)
+    position(active).map_or((0, false), |i| (i, true))
+}
+
+/// After a change made here, the server's news about it are ignored for this long: what they
+/// tell is already known.
+const ECHO: Duration = Duration::from_secs(3);
+/// The catalogue catches up at most this often: a burst of news gives one or two refreshes.
+const REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+/// The server's news, until the catalogue has caught up with them.
+#[derive(Default)]
+struct News {
+    /// Titles added, removed or modified.
+    library: bool,
+    /// Watched marks, resume points, favorites.
+    user_data: bool,
+    /// News of the user's data are those of a change made here, until then.
+    echo_until: Option<Instant>,
+    /// A playback has ended since the last whole refresh.
+    played: bool,
+}
+
+impl News {
+    /// Something was changed from here.
+    fn changed_here(&mut self, now: Instant) {
+        self.echo_until = Some(now + ECHO);
+        self.user_data = false;
+    }
+
+    fn echoing(&self, now: Instant) -> bool {
+        self.echo_until.is_some_and(|until| now < until)
+    }
+
+    fn add(&mut self, library: bool, user_data: bool, now: Instant) {
+        self.library |= library;
+        self.user_data |= user_data && !self.echoing(now);
+    }
+}
+
+/// A file already read ahead of time on the server is not read again for this long.
+const WARM_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// What was "warmed up" on the server: a version (or an item, for its first one), around a
+/// position.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WarmKey {
+    id: String,
+    minute: u64,
+}
+
+impl WarmKey {
+    fn new(id: &str, at: f64) -> Self {
+        Self { id: id.into(), minute: (at.max(0.) / 60.) as u64 }
+    }
+}
+
+/// Was it warmed up recently?
+fn is_warm(warmed: &HashMap<WarmKey, Instant>, key: &WarmKey, now: Instant) -> bool {
+    warmed.get(key).is_some_and(|at| now.saturating_duration_since(*at) < WARM_FOR)
 }
 
 pub enum BrowseEvent {
@@ -124,7 +218,7 @@ struct Home {
     /// Recently added, per library.
     latest: Vec<(Item, Vec<Item>)>,
     /// Number of titles per library (sidebar navigation).
-    counts: std::collections::HashMap<String, u32>,
+    counts: HashMap<String, u32>,
     loaded: bool,
     error: Option<String>,
 }
@@ -146,9 +240,11 @@ struct GroupsPage {
     /// Groups open on the server; `None` until the first answer.
     open: Option<Vec<SyncPlayGroup>>,
     /// A group is being joined or created, since.
-    joining: Option<std::time::Instant>,
+    joining: Option<Instant>,
     error: Option<String>,
-    asked_at: Option<std::time::Instant>,
+    asked_at: Option<Instant>,
+    /// The list is on its way.
+    loading: bool,
 }
 
 #[allow(clippy::large_enum_variant)] // a few pages in the navigation stack
@@ -158,6 +254,10 @@ enum Page {
         items: Vec<Item>,
         total: u32,
         loading: bool,
+        /// Why the last page could not be loaded: not asked for again before "Retry".
+        load_error: Option<String>,
+        /// The last page brought nothing, whatever `total` says: there is no more to ask for.
+        exhausted: bool,
         query: LibraryQuery,
         /// What the library can be filtered on.
         filters: QueryFilters,
@@ -208,14 +308,22 @@ pub struct Browser {
     stack: Vec<Page>,
     /// Incremented on every navigation: responses for a page that was left are ignored.
     nav_gen: u64,
+    /// Raised when the page is left: its requests stop, or do not even start.
+    page_stop: Arc<AtomicBool>,
+    /// Threads of the requests.
+    workers: workers::Workers,
     search: Entity<TextField>,
     images: ImageCache,
     /// Items (or picked versions) whose file has already been "warmed up" on the server (`warm`).
-    warmed: std::collections::HashSet<String>,
+    warmed: HashMap<WarmKey, Instant>,
     /// Items whose favorite mark is on its way to the server (`set_favorite`).
-    favoriting: std::collections::HashSet<String>,
+    favoriting: HashSet<String>,
+    /// Items and seasons whose watched mark is on its way to the server.
+    marking: HashSet<String>,
+    /// Why the last watched mark could not be changed (shown on the page of the title).
+    action_error: Option<String>,
     /// The warm-up under way and what stops it.
-    warming: Option<(String, Arc<AtomicBool>)>,
+    warming: Option<(WarmKey, Arc<AtomicBool>)>,
     /// Hovered card (warm-up after a short delay).
     hovered: Option<String>,
     /// Preferences: accent color field, default quality and shaders.
@@ -232,6 +340,8 @@ pub struct Browser {
     shortcut_note: Option<(Shortcut, String)>,
     /// The start page (preference) has been applied.
     started: bool,
+    /// So has the one of `PLAYER_START_PAGE`.
+    start_page_handled: bool,
     /// No server: local files only (chosen from the login screen).
     local_only: bool,
     /// Films and episodes kept on this computer.
@@ -245,14 +355,20 @@ pub struct Browser {
     /// Number of the last keystroke in the search (search started after a pause).
     search_seq: u64,
     /// Server unreachable: next automatic retry.
-    retry_at: Option<std::time::Instant>,
-    /// Last silent refresh of the displayed page (see `refresh`).
-    refreshed_at: std::time::Instant,
+    retry_at: Option<Instant>,
+    /// Last silent refresh of the displayed page (see `refresh`), of the user's data alone
+    /// (`refresh_user_data`).
+    refreshed_at: Instant,
+    progress_at: Instant,
+    /// Without news from the server, what the client keeps of the catalogue ages: since when.
+    unfollowed_since: Instant,
     /// The server's news (see `follow_server`), while logged in.
     live: Option<crate::jellyfin::live::Live>,
     groups: GroupsPage,
-    /// News arrived during a playback: the catalogue catches up after it.
-    live_pending: bool,
+    /// News the catalogue has not caught up with yet (after the playback, if there is one).
+    news: News,
+    /// Nothing was playing at the last `follow_server`.
+    was_idle: bool,
     /// A file is being dragged over the "Local files" page.
     pub(crate) drag_over: bool,
     /// Actual width of the page area (measured during the previous render).
@@ -267,7 +383,7 @@ pub struct Browser {
     /// the maximum scroll it was drawn from.
     pub(crate) scrollbar_shown: std::cell::RefCell<Option<(gpui::ScrollHandle, (f32, f32))>>,
     /// Scroll position of the pages and of the home rows.
-    row_scroll: std::cell::RefCell<std::collections::HashMap<String, gpui::ScrollHandle>>,
+    row_scroll: std::cell::RefCell<HashMap<String, gpui::ScrollHandle>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<gpui::Task<()>>,
 }
@@ -371,6 +487,8 @@ impl Browser {
             home: Home::default(),
             stack: Vec::new(),
             nav_gen: 0,
+            page_stop: Default::default(),
+            workers: Default::default(),
             search,
             images,
             row_scroll: Default::default(),
@@ -381,6 +499,7 @@ impl Browser {
             scale: std::cell::Cell::new(1.),
             local_only: false,
             started: false,
+            start_page_handled: false,
             accent_field,
             pref_quality: None,
             pref_shaders: Default::default(),
@@ -394,19 +513,24 @@ impl Browser {
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
-            refreshed_at: std::time::Instant::now(),
+            refreshed_at: Instant::now(),
+            progress_at: Instant::now(),
+            unfollowed_since: Instant::now(),
             live: None,
-            live_pending: false,
+            news: News::default(),
+            was_idle: true,
             groups: GroupsPage::default(),
             drag_over: false,
             warmed: Default::default(),
             favoriting: Default::default(),
+            marking: Default::default(),
+            action_error: None,
             warming: None,
             hovered: None,
             _subs: subs,
             _tasks: vec![image_task],
         };
-        this.live = this.client.as_ref().map(|c| crate::jellyfin::live::Live::start(c.session()));
+        this.live = this.client.as_ref().map(crate::jellyfin::live::Live::with_client);
         this.load_home(cx);
         this.check_update(false, cx);
         // not logged in yet: the cursor is in the server field
@@ -440,8 +564,9 @@ impl Browser {
             self.update = UpdateStatus::Checking;
             cx.notify();
         }
+        let check = self.workers.run(crate::update::check);
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { crate::update::check() }).await;
+            let result = check.await.unwrap_or(crate::update::Check::Failed);
             let _ = this.update(cx, |this, cx| {
                 // (startup: never replaces what the button asked for)
                 let wanted = asked
@@ -468,11 +593,30 @@ impl Browser {
         job: impl FnOnce(Client) -> crate::jellyfin::Result<R> + Send + 'static,
         done: impl FnOnce(&mut Self, crate::jellyfin::Result<R>, &mut Context<Self>) + 'static,
     ) {
+        self.fetch_long(page_bound, cx, move |c, _| job(c), done);
+    }
+
+    /// `fetch` for a `job` made of many requests: it is given a flag, raised once its page is
+    /// left (if `page_bound`).
+    fn fetch_long<R: Send + 'static>(
+        &mut self,
+        page_bound: bool,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(Client, &AtomicBool) -> crate::jellyfin::Result<R> + Send + 'static,
+        done: impl FnOnce(&mut Self, crate::jellyfin::Result<R>, &mut Context<Self>) + 'static,
+    ) {
         let Some(client) = self.client() else { return };
         let generation = self.nav_gen;
         let asked = client.clone();
+        let stop = if page_bound { self.page_stop.clone() } else { Arc::default() };
+        // (page left before a thread was free: the request is not even sent)
+        let answer = self.workers.run(move || (!stop.load(Ordering::Relaxed)).then(|| job(client, &stop)));
         cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { job(client) }).await;
+            let r = match answer.await {
+                Ok(Some(r)) => r,
+                Ok(None) => return,
+                Err(_) => Err(tr("requête interrompue", "request interrupted").to_string()),
+            };
             let _ = this.update(cx, |this, cx| {
                 // the account was changed meanwhile: not its catalogue
                 if !this.client.as_ref().is_some_and(|c| c.is(&asked)) {
@@ -492,6 +636,14 @@ impl Browser {
             });
         })
         .detach();
+    }
+
+    /// The page displayed is no longer the same: its requests are given up.
+    fn leave_page(&mut self) {
+        self.nav_gen += 1;
+        std::mem::take(&mut self.page_stop).store(true, Ordering::Relaxed);
+        self.images.cancel_pending();
+        self.action_error = None;
     }
 
     // ------------------------------------------------------------ login
@@ -516,11 +668,9 @@ impl Browser {
         self.login.scan.running = true;
         self.login.scan.error = None;
         cx.notify();
+        let search = self.workers.run(|| crate::jellyfin::discovery::discover(Duration::from_secs(2)));
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async { crate::jellyfin::discovery::discover(std::time::Duration::from_secs(2)) })
-                .await;
+            let result = search.await.unwrap_or(Ok(Vec::new()));
             let _ = this.update(cx, |this, cx| {
                 let scan = &mut this.login.scan;
                 scan.running = false;
@@ -556,11 +706,12 @@ impl Browser {
         self.login.attempt += 1;
         let attempt = self.login.attempt;
         cx.notify();
+        let workers = self.workers.clone();
         cx.spawn(async move |this, cx| {
-            let bg = cx.background_executor().clone();
+            let interrupted = || tr("requête interrompue", "request interrupted").to_string();
             let c = client.clone();
-            let start = bg
-                .spawn(async move {
+            let start = workers
+                .run(move || {
                     let info = c.public_info()?;
                     if !c.quick_connect_enabled() {
                         return Err(tr(
@@ -571,7 +722,8 @@ impl Browser {
                     }
                     Ok((info, c.quick_connect_start()?))
                 })
-                .await;
+                .await
+                .unwrap_or_else(|_| Err(interrupted()));
             let (info, qc) = match start {
                 Ok(x) => x,
                 Err(e) => {
@@ -585,21 +737,22 @@ impl Browser {
             });
             // wait for approval (10 min at most)
             for _ in 0..300 {
-                bg.timer(std::time::Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(2)).await;
                 let still_waiting = this.update(cx, |this, _| this.login.attempt == attempt).unwrap_or(false);
                 if !still_waiting {
                     return;
                 }
                 let (c, secret) = (client.clone(), qc.secret.clone());
-                let r = bg
-                    .spawn(async move {
+                let r = workers
+                    .run(move || {
                         if c.quick_connect_check(&secret)? {
                             c.quick_connect_finish(&secret).map(Some)
                         } else {
                             Ok(None)
                         }
                     })
-                    .await;
+                    .await
+                    .unwrap_or_else(|_| Err(interrupted()));
                 match r {
                     Ok(Some(auth)) => {
                         let c = client.with_auth(&auth, &info.server_name);
@@ -633,15 +786,14 @@ impl Browser {
         self.login.attempt += 1;
         let attempt = self.login.attempt;
         cx.notify();
+        let signed_in = self.workers.run(move || {
+            let info = client.public_info()?;
+            let auth = client.login_password(&user, &password)?;
+            Ok::<_, String>(client.with_auth(&auth, &info.server_name))
+        });
         cx.spawn(async move |this, cx| {
-            let r = cx
-                .background_executor()
-                .spawn(async move {
-                    let info = client.public_info()?;
-                    let auth = client.login_password(&user, &password)?;
-                    Ok::<_, String>(client.with_auth(&auth, &info.server_name))
-                })
-                .await;
+            let r =
+                signed_in.await.unwrap_or_else(|_| Err(tr("requête interrompue", "request interrupted").to_string()));
             let _ = this.update(cx, |this, cx| match r {
                 Ok(c) => this.logged(c, cx),
                 Err(e) => this.login_failed(e, attempt, cx),
@@ -663,6 +815,25 @@ impl Browser {
         }
     }
 
+    /// Nothing of the account in use stays on screen, nor in memory.
+    fn reset_account_state(&mut self) {
+        self.live = None;
+        self.leave_page();
+        self.stop_warming();
+        self.warmed.clear();
+        self.hovered = None;
+        self.home = Home::default();
+        self.stack.clear();
+        self.row_scroll.borrow_mut().clear();
+        self.retry_at = None;
+        self.news = News::default();
+        self.groups = GroupsPage::default();
+        self.favoriting.clear();
+        self.marking.clear();
+        self.offline_error = None;
+        self.images.clear_memory();
+    }
+
     fn logged(&mut self, client: Client, cx: &mut Context<Self>) {
         client.session().save();
         self.session = client.session().clone();
@@ -673,19 +844,11 @@ impl Browser {
         self.login.step = LoginStep::Server;
         self.login.error = None;
         self.login.attempt += 1; // (a Quick Connect code still waiting is given up)
-        // nothing of the previous account stays on screen
-        self.home = Home::default();
-        self.nav_gen += 1;
-        self.retry_at = None;
-        self.live_pending = false;
-        self.groups.open = None;
-        self.favoriting.clear();
-        self.images.cancel_pending();
+        self.reset_account_state();
         self.images.set_client(Some(client.clone()));
-        self.live = Some(crate::jellyfin::live::Live::start(client.session()));
+        self.live = Some(crate::jellyfin::live::Live::with_client(&client));
         self.client = Some(client);
         self.login.busy = false;
-        self.stack.clear();
         self.load_home(cx);
         cx.notify();
     }
@@ -725,11 +888,10 @@ impl Browser {
     /// The session is no longer accepted by the server: log in again.
     fn session_expired(&mut self, cx: &mut Context<Self>) {
         self.client = None;
-        self.live = None;
+        self.reset_account_state();
         self.forget_session();
         self.images.set_client(None);
-        self.home = Home::default();
-        self.stack.clear();
+        self.images.clear_disk();
         self.login.step = LoginStep::Server;
         self.login.busy = false;
         self.login.error = Some(tr("Session expirée : reconnecte-toi.", "Session expired: sign in again.").into());
@@ -739,14 +901,12 @@ impl Browser {
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         self.offline.cancel_account(&self.session);
         if let Some(c) = self.client.take() {
-            cx.background_executor().spawn(async move { c.logout() }).detach();
+            drop(self.workers.run(move || c.logout()));
         }
-        self.live = None;
+        self.reset_account_state();
         self.forget_session();
         self.images.set_client(None);
         self.images.clear_disk();
-        self.home = Home::default();
-        self.stack.clear();
         cx.notify();
     }
 
@@ -842,39 +1002,117 @@ impl Browser {
     /// (not connected): the catalogue is then polled every minute.
     /// The commands of other clients, received the same way, are passed on to the player.
     pub fn follow_server(&mut self, idle: bool, cx: &mut Context<Self>) -> bool {
+        // what the client keeps of the catalogue, when no news tell that it changed
+        const UNFOLLOWED: Duration = Duration::from_secs(5 * 60);
+        let now = Instant::now();
+        if idle && !self.was_idle {
+            // a playback has just ended: the player asks for a refresh once the server knows
+            self.news.changed_here(now);
+            self.news.played = true;
+        }
+        self.was_idle = idle;
         let Some(live) = &self.live else { return true };
         let polled = !live.connected();
-        if live.take_changed() {
-            self.live_pending = true;
-        }
+        let library = live.take_library_changed();
+        self.news.add(library, live.take_user_data_changed(), now);
         for command in live.take_commands() {
             cx.emit(BrowseEvent::Remote(command));
         }
+        if !polled {
+            self.unfollowed_since = now;
+        }
+        if library || now.duration_since(self.unfollowed_since) >= UNFOLLOWED {
+            self.unfollowed_since = now;
+            if let Some(client) = &self.client {
+                client.forget_catalogue();
+            }
+        }
         self.follow_groups(idle, cx);
-        // (`refresh` takes one every 5 s at most: a burst of news gives one or two)
-        if self.live_pending && idle && self.refreshed_at.elapsed() >= std::time::Duration::from_secs(5) {
-            self.live_pending = false;
+        // (while a change made here is on its way, a refresh could still bring the old state)
+        let idle = idle && !self.news.echoing(now);
+        if idle && self.news.library && self.refreshed_at.elapsed() >= REFRESH_EVERY {
             self.refresh(cx);
+        } else if idle && self.news.user_data && self.progress_at.elapsed() >= REFRESH_EVERY {
+            self.refresh_user_data(cx);
         }
         polled
+    }
+
+    /// Watched marks, resume points or favorites changed elsewhere: only the rows made of them
+    /// and the title on display are loaded again.
+    fn refresh_user_data(&mut self, cx: &mut Context<Self>) {
+        self.progress_at = Instant::now();
+        self.news.user_data = false;
+        if !self.home.loaded {
+            return; // (the home is on its way, or cannot be reached)
+        }
+        let offline = self.offline.clone();
+        self.fetch(
+            false,
+            cx,
+            move |c| {
+                // (what was watched elsewhere, for the downloads)
+                let _ = offline.sync(&c);
+                std::thread::scope(|s| {
+                    let next_up = s.spawn(|| c.next_up(20));
+                    let favorites = s.spawn(|| c.favorites(20));
+                    let resume = c.resume(20)?;
+                    Ok((resume, next_up.join().ok().and_then(|r| r.ok()), favorites.join().ok().and_then(|r| r.ok())))
+                })
+            },
+            |this, r, cx| {
+                let Ok((resume, next_up, favorites)) = r else { return };
+                let home = &mut this.home;
+                for (row, fresh) in
+                    [(&mut home.resume, Some(resume)), (&mut home.next_up, next_up), (&mut home.favorites, favorites)]
+                {
+                    // (a failure keeps what is shown)
+                    if let Some(fresh) = fresh {
+                        *row = fresh;
+                    }
+                }
+                this.show_offline_progress(cx);
+            },
+        );
+        self.refresh_title(cx);
     }
 
     /// Reloads the home and the displayed page without emptying them: new series and
     /// episodes, watched marks, resume points appear without leaving the page, which
     /// keeps its scroll position. Called after a playback, when the window comes back
-    /// to the front, and every minute while the catalogue is shown.
+    /// to the front, and every minute while the catalogue is shown without the server's news.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.show_offline_progress(cx);
-        if self.client.is_none() || self.refreshed_at.elapsed() < std::time::Duration::from_secs(5) {
+        // with the server's news, nothing else needs to be asked for between two of them
+        const WHOLE_EVERY: Duration = Duration::from_secs(10 * 60);
+        if self.client.is_none() || self.refreshed_at.elapsed() < REFRESH_EVERY {
             return;
         }
-        self.refreshed_at = std::time::Instant::now();
+        let followed = self.live.as_ref().is_some_and(|l| l.connected());
+        let whole = self.news.library || self.news.played || self.refreshed_at.elapsed() >= WHOLE_EVERY;
+        if followed && self.home.loaded && !whole {
+            if self.progress_at.elapsed() >= REFRESH_EVERY {
+                self.refresh_user_data(cx);
+            }
+            return;
+        }
+        self.refreshed_at = Instant::now();
+        self.progress_at = self.refreshed_at;
+        self.news = News { echo_until: self.news.echo_until, ..Default::default() };
         self.load_home_with(true, cx);
         self.mark_grids_stale();
         cx.notify();
+        if let Some(Page::Library { items, loading: false, .. }) = self.stack.last()
+            && items.is_empty()
+        {
+            self.reload_library(cx);
+        }
+        self.refresh_title(cx);
+    }
+
+    /// Reloads the page of a title, if one is displayed, without emptying it.
+    fn refresh_title(&mut self, cx: &mut Context<Self>) {
         match self.stack.last() {
-            Some(Page::Library { items, .. }) if items.is_empty() => self.reload_library(cx),
-            Some(Page::Library { .. }) => {}
             Some(Page::Series { .. }) => self.reload_series(true, cx),
             Some(Page::Detail { item, .. }) => {
                 let id = item.id.clone();
@@ -892,7 +1130,13 @@ impl Browser {
             }
             // (search results: left as they are, rerunning would scroll back to the top)
             Some(
-                Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::SyncPlay | Page::Local | Page::Prefs,
+                Page::Library { .. }
+                | Page::Search(_)
+                | Page::Person { .. }
+                | Page::Downloads
+                | Page::SyncPlay
+                | Page::Local
+                | Page::Prefs,
             )
             | None => {}
         }
@@ -932,26 +1176,14 @@ impl Browser {
                 }
                 *series = full;
                 *next_up = next;
-                // the same season stays selected (a new one may have been added before it)
-                let mut kept = season_id.as_ref().and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
-                let moved_to = next_up
-                    .as_ref()
-                    .and_then(|n| n.season_id.as_ref())
-                    .filter(|s| follows_next && Some(*s) != season_id.as_ref())
-                    .and_then(|sid| new_seasons.iter().position(|s| &s.id == sid));
-                if moved_to.is_some() {
-                    kept = None; // episodes of the new season loaded below
-                }
+                let active = seasons.get(*season).map(|s| s.id.clone());
+                let next = next_up.as_ref().and_then(|n| n.season_id.as_deref()).filter(|_| follows_next);
+                let (index, own) = season_after_reload(&new_seasons, active.as_deref(), season_id.as_deref(), next);
                 *seasons = new_seasons;
-                match (kept, eps) {
-                    (Some(i), Some(eps)) => {
-                        *season = i;
-                        *episodes = eps;
-                    }
-                    _ => {
-                        *season = moved_to.unwrap_or(0);
-                        this.load_episodes(cx);
-                    }
+                *season = index;
+                match eps {
+                    Some(eps) if own => *episodes = eps,
+                    _ => this.load_episodes(cx),
                 }
             },
         );
@@ -959,8 +1191,7 @@ impl Browser {
 
     fn push(&mut self, page: Page, cx: &mut Context<Self>) {
         self.close_filters(cx);
-        self.images.cancel_pending();
-        self.nav_gen += 1;
+        self.leave_page();
         self.stack.push(page);
         self.reset_page_scroll();
         cx.notify();
@@ -970,9 +1201,13 @@ impl Browser {
     /// what they show is loaded again.
     fn mark_grids_stale(&mut self) {
         for page in &mut self.stack {
-            if let Page::Library { items, stale, .. } = page {
+            if let Page::Library { items, stale, exhausted, .. } = page {
                 *stale = (0..items.len().div_ceil(PAGE as usize)).collect();
+                *exhausted = false;
             }
+        }
+        if let Some(client) = &self.client {
+            client.forget_playlist();
         }
     }
 
@@ -985,8 +1220,11 @@ impl Browser {
         if self.stack.pop().is_none() {
             return false;
         }
-        self.images.cancel_pending();
-        self.nav_gen += 1;
+        self.leave_page();
+        // (the page that was loading when the grid was left has been given up)
+        if matches!(self.stack.last(), Some(Page::Library { loading: true, .. })) {
+            self.load_library_page(cx);
+        }
         // (an episode may have been watched or marked on the page just left)
         self.reload_series(true, cx);
         cx.notify();
@@ -1005,6 +1243,8 @@ impl Browser {
                 items: Vec::new(),
                 total: 0,
                 loading: true,
+                load_error: None,
+                exhausted: false,
                 query: LibraryQuery::default(),
                 filters: QueryFilters::default(),
                 filters_open: false,
@@ -1058,29 +1298,35 @@ impl Browser {
         stale.clear();
         self.grid_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
         *total = 0;
-        self.nav_gen += 1; // ignore pages still on their way for the old query
-        self.images.cancel_pending();
+        self.leave_page(); // ignore pages still on their way for the old query
         self.load_library_page(cx);
         cx.notify();
     }
 
     /// Loads the next page of the displayed library.
     fn load_library_page(&mut self, cx: &mut Context<Self>) {
-        let Some(Page::Library { lib, items, query, .. }) = self.stack.last_mut() else { return };
+        let Some(Page::Library { lib, items, query, loading, load_error, exhausted, .. }) = self.stack.last_mut()
+        else {
+            return;
+        };
         let (lib, start, query) = (lib.clone(), items.len() as u32, query.clone());
-        if let Some(Page::Library { loading, .. }) = self.stack.last_mut() {
-            *loading = true;
-        }
-        self.fetch(
+        *loading = true;
+        *load_error = None;
+        *exhausted = false;
+        self.fetch_long(
             true,
             cx,
-            move |c| c.library(&lib, &query, start, query.page_size(PAGE)),
+            move |c, stop| c.library_until(&lib, &query, start, query.page_size(PAGE), stop),
             |this, r, _| {
-                if let Some(Page::Library { items, total, loading, .. }) = this.stack.last_mut() {
+                if let Some(Page::Library { items, total, loading, load_error, exhausted, .. }) = this.stack.last_mut()
+                {
                     *loading = false;
-                    if let Ok(r) = r {
-                        *total = r.total_record_count;
-                        items.extend(r.items);
+                    match r {
+                        Ok(r) => {
+                            *total = r.total_record_count;
+                            *exhausted = !append_titles(items, r.items);
+                        }
+                        Err(e) => *load_error = Some(e),
                     }
                 }
             },
@@ -1143,19 +1389,30 @@ impl Browser {
         stale.clear();
         let n = (items.len() as u32).max(query.page_size(PAGE));
         let (lib, query, filters_lib) = (lib.clone(), query.clone(), lib.clone());
-        self.fetch(
+        self.fetch_long(
             true,
             cx,
-            move |c| c.library(&lib, &query, 0, n),
+            move |c, stop| c.library_until(&lib, &query, 0, n, stop),
             move |this, r, _| {
-                let Ok(r) = r else { return };
-                let Some(Page::Library { items, total, .. }) = this.stack.last_mut() else { return };
+                let Some(Page::Library { items, total, load_error, exhausted, .. }) = this.stack.last_mut() else {
+                    return;
+                };
+                let r = match r {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // (titles are shown: they stay, the next refresh tries again)
+                        if items.is_empty() {
+                            *load_error = Some(e);
+                        }
+                        return;
+                    }
+                };
+                (*load_error, *exhausted) = (None, false);
                 // pages loaded meanwhile by scrolling are kept after the fresh ones
                 let tail = if items.len() > n as usize { items.split_off(n as usize) } else { Vec::new() };
                 *items = r.items;
                 if !tail.is_empty() {
-                    let seen: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-                    items.extend(tail.into_iter().filter(|i| !seen.contains(&i.id)));
+                    append_titles(items, tail);
                 }
                 *total = r.total_record_count;
             },
@@ -1242,12 +1499,16 @@ impl Browser {
         let Some(Page::Series { series, seasons, season, .. }) = self.stack.last() else { return };
         let Some(s) = seasons.get(*season) else { return };
         let (series_id, season_id) = (series.id.clone(), s.id.clone());
+        let asked = season_id.clone();
         self.fetch(
             true,
             cx,
             move |c| c.episodes(&series_id, &season_id),
-            |this, r, _| {
-                if let (Ok(eps), Some(Page::Series { episodes, .. })) = (r, this.stack.last_mut()) {
+            move |this, r, _| {
+                if let (Ok(eps), Some(Page::Series { seasons, season, episodes, .. })) = (r, this.stack.last_mut())
+                    // (another season may have been picked meanwhile)
+                    && seasons.get(*season).is_some_and(|s| s.id == asked)
+                {
                     *episodes = eps;
                 }
             },
@@ -1272,7 +1533,7 @@ impl Browser {
                 if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
                     *item = full;
                     this.show_offline_progress(cx);
-                    this.warm_detail(cx);
+                    this.warm_detail();
                 }
             },
         );
@@ -1288,19 +1549,19 @@ impl Browser {
         *version = Some(id);
         // (the file of the version left is no longer needed)
         self.stop_warming();
-        self.warm_detail(cx);
+        self.warm_detail();
         cx.notify();
     }
 
     /// Warms up the version shown on the page of a film or an episode.
-    fn warm_detail(&mut self, cx: &mut Context<Self>) {
+    fn warm_detail(&mut self) {
         let Some(Page::Detail { item, version, .. }) = self.stack.last() else { return };
         let (item, version) = (item.clone(), version.clone());
         // (a file of this computer needs no preparation)
         if self.downloaded(&item.id, version.as_deref()).is_some() {
             return;
         }
-        self.warm(item.id.clone(), version, item.resume_secs(), Some(item), cx);
+        self.warm(item.id.clone(), version, item.resume_secs(), Some(item));
     }
 
     /// Similar titles of the page just opened (apart: the page does not wait for them).
@@ -1321,10 +1582,10 @@ impl Browser {
 
     /// Collections of the film just opened (apart, as the similar titles).
     fn load_collections(&mut self, id: String, cx: &mut Context<Self>) {
-        self.fetch(
+        self.fetch_long(
             true,
             cx,
-            move |c| c.collections_of(&id),
+            move |c, stop| c.collections_of(&id, stop),
             |this, r, _| {
                 if let (Ok(found), Some(Page::Detail { collections, .. })) = (r, this.stack.last_mut()) {
                     *collections = found;
@@ -1350,54 +1611,54 @@ impl Browser {
     }
 
     /// Prepares playback: makes the server read the parts of the file needed at startup
-    /// (see `Client::warm_up`), only once per item and `version` picked.
-    fn warm(&mut self, id: String, version: Option<String>, at: f64, full: Option<Item>, cx: &mut Context<Self>) {
+    /// (see `Client::warm_up`), once in a while per item, `version` picked and position.
+    fn warm(&mut self, id: String, version: Option<String>, at: f64, full: Option<Item>) {
         let Some(client) = self.client() else { return };
-        let key = version.clone().unwrap_or_else(|| id.clone());
-        if !self.warmed.insert(key.clone()) {
+        // (the first version has its own id, not always known yet: that of the item stands for it)
+        let source = version.as_deref().or(full.as_ref().and_then(|i| i.source(None)).map(|s| s.id.as_str()));
+        let key = WarmKey::new(source.unwrap_or(&id), at);
+        let now = Instant::now();
+        if is_warm(&self.warmed, &key, now) {
             return;
         }
-        // one at a time: each reads tens of megabytes
+        // one at a time: each reads several megabytes
         self.stop_warming();
+        self.warmed.retain(|_, at| now.duration_since(*at) < WARM_FOR);
+        self.warmed.insert(key.clone(), now);
         let stop = Arc::new(AtomicBool::new(false));
         self.warming = Some((key, stop.clone()));
-        cx.background_executor()
-            .spawn(async move {
-                let item = match full {
-                    Some(i) => i,
-                    None => match client.item(&id) {
-                        Ok(i) => i,
-                        Err(_) => return,
-                    },
-                };
-                client.warm_up(&item, version.as_deref(), at, &stop);
-            })
-            .detach();
+        drop(self.workers.run(move || {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(item) = full.or_else(|| client.files(&id).ok().flatten()) else { return };
+            client.warm_up(&item, version.as_deref(), at, &stop);
+        }));
     }
 
     /// Stops the warm-up under way; its item may be warmed up again later.
     fn stop_warming(&mut self) {
-        let Some((id, stop)) = self.warming.take() else { return };
+        let Some((key, stop)) = self.warming.take() else { return };
         // (its task holds the other reference: none left, it had finished)
         if Arc::strong_count(&stop) > 1 {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.warmed.remove(&id);
+            stop.store(true, Ordering::Relaxed);
+            self.warmed.remove(&key);
         }
     }
 
-    /// Hovering a playable card: warm-up if the mouse stays on it for 0.35 s.
+    /// Hovering a playable card: warm-up if the mouse stays on it for 0.8 s.
     fn hover_card(&mut self, item: &Item, hovered: bool, cx: &mut Context<Self>) {
         if !hovered {
             if self.hovered.as_deref() == Some(item.id.as_str()) {
                 self.hovered = None;
             }
-            if self.warming.as_ref().is_some_and(|(id, _)| *id == item.id) {
+            if self.warming.as_ref().is_some_and(|(key, _)| key.id == item.id) {
                 self.stop_warming();
             }
             return;
         }
         if !item.is_playable()
-            || self.warmed.contains(&item.id)
+            || is_warm(&self.warmed, &WarmKey::new(&item.id, item.resume_secs()), Instant::now())
             || self.offline.version(&self.session, &item.id).is_some()
         {
             return;
@@ -1405,10 +1666,10 @@ impl Browser {
         let (id, at) = (item.id.clone(), item.resume_secs());
         self.hovered = Some(id.clone());
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
-            let _ = this.update(cx, |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(800)).await;
+            let _ = this.update(cx, |this, _| {
                 if this.hovered.as_deref() == Some(id.as_str()) {
-                    this.warm(id, None, at, None, cx);
+                    this.warm(id, None, at, None);
                 }
             });
         })
@@ -1420,7 +1681,7 @@ impl Browser {
         self.search_seq += 1;
         let seq = self.search_seq;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            cx.background_executor().timer(Duration::from_millis(250)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.search_seq == seq {
                     this.run_search(cx);
@@ -1502,10 +1763,21 @@ impl Browser {
 
     fn set_played(&mut self, item: &Item, played: bool, cx: &mut Context<Self>) {
         let id = item.id.clone();
+        // one request at a time per item: two could reach the server in the wrong order
+        if !self.marking.insert(id.clone()) {
+            return;
+        }
+        self.action_error = None;
+        self.news.changed_here(Instant::now());
         // a downloaded title: recorded here first, the server may be out of reach
         let recorded = self.offline.record_played(&self.session, &id, played);
         self.show_offline_progress(cx);
         let (offline, session) = (self.offline.clone(), self.session.clone());
+        let (kept, marked) = (recorded.is_some(), id.clone());
+        if self.client.is_none() {
+            self.marking.remove(&marked); // (no answer will come: recorded here only)
+            return;
+        }
         self.fetch(
             false,
             cx,
@@ -1516,7 +1788,15 @@ impl Browser {
                 }
                 c.item(&id)
             },
-            |this, r, cx| {
+            move |this, r, cx| {
+                this.marking.remove(&marked);
+                this.news.changed_here(Instant::now());
+                // (a downloaded title keeps its mark here, sent later)
+                if let Err(e) = &r
+                    && !kept
+                {
+                    this.show_action_error(e.clone());
+                }
                 if let Ok(full) = r {
                     match this.stack.last_mut() {
                         Some(Page::Detail { item, .. }) if item.id == full.id => *item = full,
@@ -1531,9 +1811,16 @@ impl Browser {
                         _ => {}
                     }
                 }
-                this.load_home(cx);
+                this.load_home_with(true, cx);
             },
         );
+    }
+
+    /// Tells, on the page of a title, that a change made there did not reach the server.
+    fn show_action_error(&mut self, error: String) {
+        if matches!(self.stack.last(), Some(Page::Detail { .. } | Page::Series { .. })) {
+            self.action_error = Some(error);
+        }
     }
 
     /// Adds an item to the favorites, or removes it: shown at once, undone if the server
@@ -1552,6 +1839,7 @@ impl Browser {
             move |c| c.set_favorite(&item_id, favorite),
             move |this, r, cx| {
                 this.favoriting.remove(&id);
+                this.news.changed_here(Instant::now());
                 // (also when it worked: a refresh under way may have brought the old mark back)
                 this.show_favorite(&id, if r.is_ok() { favorite } else { !favorite });
                 if r.is_ok() {
@@ -1594,8 +1882,7 @@ impl Browser {
     /// Opens a sidebar navigation entry (starts again from its root).
     pub fn navigate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         self.stack.clear();
-        self.nav_gen += 1;
-        self.images.cancel_pending();
+        self.leave_page();
         match nav {
             Nav::Home => self.load_home(cx),
             Nav::Search => {
@@ -1780,10 +2067,10 @@ impl Browser {
                 cx.notify();
             }
         }
+        if std::mem::replace(&mut self.start_page_handled, true) {
+            return;
+        }
         let Some(spec) = std::env::var("PLAYER_START_PAGE").ok() else { return };
-        // only once
-        // SAFETY: read then removed on the UI thread, no other thread reads it.
-        unsafe { std::env::remove_var("PLAYER_START_PAGE") };
         let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), ""));
         match kind {
             "library" => {
@@ -1882,16 +2169,22 @@ impl Browser {
 
     /// Groups open on the server.
     fn load_groups(&mut self, cx: &mut Context<Self>) {
-        self.groups.asked_at = Some(std::time::Instant::now());
+        // (a slow server: the requests would pile up)
+        if self.groups.loading || self.client.is_none() {
+            return;
+        }
+        self.groups.loading = true;
+        self.groups.asked_at = Some(Instant::now());
         self.fetch(
             false,
             cx,
             |c| c.sync_play_groups(),
-            |this, r, _| match r {
-                Ok(open) => {
-                    this.groups.open = Some(open);
+            |this, r, _| {
+                this.groups.loading = false;
+                match r {
+                    Ok(open) => this.groups.open = Some(open),
+                    Err(e) => this.groups.error = Some(Self::group_error(e)),
                 }
-                Err(e) => this.groups.error = Some(Self::group_error(e)),
             },
         );
     }
@@ -1923,7 +2216,7 @@ impl Browser {
             return;
         }
         self.groups.error = None;
-        self.groups.joining = Some(std::time::Instant::now());
+        self.groups.joining = Some(Instant::now());
         cx.notify();
         self.fetch(
             false,
@@ -1969,14 +2262,15 @@ impl Browser {
 
     /// While the SyncPlay page is shown outside a group: its list stays up to date.
     fn follow_groups(&mut self, idle: bool, cx: &mut Context<Self>) {
-        const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-        if !idle || self.groups.joined.is_some() || !matches!(self.stack.last(), Some(Page::SyncPlay)) {
-            return;
-        }
+        const EVERY: Duration = Duration::from_secs(5);
+        // (whatever is on screen: nothing could be joined any more otherwise)
         if self.groups.joining.is_some_and(|t| t.elapsed() > EVERY * 2) {
             self.groups.joining = None;
             self.groups.error = Some(tr("Le serveur n'a pas répondu.", "The server did not answer.").into());
             cx.notify();
+        }
+        if !idle || self.groups.joined.is_some() || !matches!(self.stack.last(), Some(Page::SyncPlay)) {
+            return;
         }
         if self.groups.asked_at.is_none_or(|t| t.elapsed() >= EVERY) {
             self.load_groups(cx);
@@ -1987,18 +2281,18 @@ impl Browser {
 
     /// Retries the home in 15 s (countdown displayed).
     fn schedule_retry(&mut self, cx: &mut Context<Self>) {
-        const DELAY: std::time::Duration = std::time::Duration::from_secs(15);
-        let at = std::time::Instant::now() + DELAY;
+        const DELAY: Duration = Duration::from_secs(15);
+        let at = Instant::now() + DELAY;
         self.retry_at = Some(at);
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let go = this.update(cx, |this, cx| {
                     if this.retry_at != Some(at) {
                         return None; // cancelled or replaced
                     }
                     cx.notify(); // countdown
-                    Some(std::time::Instant::now() >= at)
+                    Some(Instant::now() >= at)
                 });
                 match go {
                     Ok(Some(true)) => {
@@ -2023,13 +2317,27 @@ impl Browser {
 
     /// Marks a whole season as watched (or unwatched), then reloads the series.
     fn set_season_played(&mut self, season_id: String, played: bool, cx: &mut Context<Self>) {
+        if self.client.is_none() || !self.marking.insert(season_id.clone()) {
+            return;
+        }
+        self.action_error = None;
+        self.news.changed_here(Instant::now());
+        let marked = season_id.clone();
+        // (not bound to the page: the change is made even if it is left)
         self.fetch(
-            true,
+            false,
             cx,
             move |c| c.set_played(&season_id, played),
-            |this, _, cx| {
-                this.load_episodes(cx);
-                this.load_home(cx);
+            move |this, r, cx| {
+                this.marking.remove(&marked);
+                this.news.changed_here(Instant::now());
+                match r {
+                    Ok(()) => {
+                        this.reload_series(false, cx);
+                        this.load_home_with(true, cx);
+                    }
+                    Err(e) => this.show_action_error(e),
+                }
             },
         );
     }
@@ -2116,7 +2424,7 @@ impl Browser {
         self.watching_downloads = true;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                cx.background_executor().timer(Duration::from_millis(500)).await;
                 let busy = this.update(cx, |this, cx| {
                     // (one last time once they are all over)
                     cx.notify();
@@ -2157,6 +2465,59 @@ mod tests {
         assert!(!replace_block(&mut items, 0, titles(0..page - 1, "new")));
         assert!(!replace_block(&mut items, page * 3, Vec::new()));
         assert_eq!(items[0].name, "old");
+    }
+
+    #[test]
+    fn a_page_that_brings_nothing_new_ends_the_loading() {
+        let mut items = titles(0..3, "old");
+        assert!(append_titles(&mut items, titles(2..5, "new")));
+        assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["0", "1", "2", "3", "4"]);
+        assert_eq!(items[2].name, "old");
+        assert!(!append_titles(&mut items, titles(1..4, "new")));
+        assert!(!append_titles(&mut items, Vec::new()));
+        assert_eq!(items.len(), 5);
+    }
+
+    #[test]
+    fn the_season_picked_during_a_reload_stays() {
+        let seasons = titles(0..4, "season"); // ("0" to "3")
+        let after = |active, asked, next| season_after_reload(&seasons, active, asked, next);
+        assert_eq!(after(Some("2"), Some("2"), None), (2, true));
+        // another one was picked while the request was under way
+        assert_eq!(after(Some("3"), Some("2"), None), (3, false));
+        assert_eq!(after(Some("3"), Some("2"), Some("1")), (3, false));
+        // the next episode is now in another season
+        assert_eq!(after(Some("1"), Some("1"), Some("2")), (2, false));
+        assert_eq!(after(Some("1"), Some("1"), Some("1")), (1, true));
+        assert_eq!(after(Some("1"), Some("1"), Some("gone")), (1, true));
+        // the season shown is gone
+        assert_eq!(after(Some("gone"), Some("gone"), None), (0, false));
+    }
+
+    #[test]
+    fn the_echo_of_a_change_made_here_is_ignored() {
+        let start = Instant::now();
+        let mut news = News::default();
+        news.add(false, true, start);
+        assert!(news.user_data && !news.library);
+        news.changed_here(start);
+        news.add(false, true, start + ECHO / 2);
+        assert!(!news.user_data);
+        // the library's news always count
+        news.add(true, true, start + ECHO / 2);
+        assert!(news.library && !news.user_data);
+        news.add(false, true, start + ECHO);
+        assert!(news.user_data);
+    }
+
+    #[test]
+    fn a_file_is_warmed_up_again_elsewhere_or_later() {
+        let now = Instant::now();
+        let warmed = HashMap::from([(WarmKey::new("v", 125.), now)]);
+        assert!(is_warm(&warmed, &WarmKey::new("v", 130.), now));
+        assert!(!is_warm(&warmed, &WarmKey::new("v", 600.), now));
+        assert!(!is_warm(&warmed, &WarmKey::new("w", 125.), now));
+        assert!(!is_warm(&warmed, &WarmKey::new("v", 125.), now + WARM_FOR));
     }
 
     #[test]

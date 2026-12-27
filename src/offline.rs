@@ -11,10 +11,9 @@
 //! The functions doing requests (`sync`) are blocking; the downloads have their own threads.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -185,6 +184,8 @@ struct State {
 struct Inner {
     dir: PathBuf,
     state: Mutex<State>,
+    /// A download may have its turn, or was given up while waiting for it.
+    turn: Condvar,
 }
 
 /// The downloads of this computer (all accounts).
@@ -203,21 +204,32 @@ fn index_file(dir: &Path) -> PathBuf {
     dir.join("index.json")
 }
 
-fn read_index(dir: &Path) -> Option<Vec<Download>> {
-    serde_json::from_slice(&std::fs::read(index_file(dir)).ok()?).ok()
+/// Why the list could not be read.
+enum Unread {
+    /// There is none.
+    Missing,
+    /// The disk did not answer: the file may be perfectly good.
+    Disk(std::io::Error),
+    /// It does not hold a list.
+    Invalid,
+}
+
+fn read_index(dir: &Path) -> Result<Vec<Download>, Unread> {
+    let bytes = std::fs::read(index_file(dir)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Unread::Missing,
+        _ => Unread::Disk(e),
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| Unread::Invalid)
+}
+
+fn list_error(e: std::io::Error) -> String {
+    trf!("liste des téléchargements : {e}", "list of downloads: {e}")
 }
 
 /// Written next to the index, then put in its place: never half an index.
 fn write_index(dir: &Path, downloads: &[Download]) -> Result<(), String> {
-    let write = || {
-        std::fs::create_dir_all(dir)?;
-        let temporary = dir.join("index.json.tmp");
-        let mut file = crate::paths::create_private(&temporary)?;
-        file.write_all(&serde_json::to_vec(downloads)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, index_file(dir))
-    };
-    write().map_err(|e: std::io::Error| trf!("liste des téléchargements : {e}", "list of downloads: {e}"))
+    let bytes = serde_json::to_vec(downloads).map_err(|e| list_error(e.into()))?;
+    crate::prefs::write_atomic(&index_file(dir), &bytes).map_err(list_error)
 }
 
 /// Text received from the server, safe in a file name.
@@ -271,18 +283,16 @@ fn progress_at(position: f64, duration: f64) -> (i64, bool) {
     }
 }
 
-/// Unix time of a date of the server ("2026-01-31T18:05:09.123Z", UTC).
+/// Unix time of a date of the server ("2026-01-31T18:05:09.123Z", or with an offset).
 fn unix_time(date: &str) -> Option<u64> {
-    let (day, time) = date.split_once('T')?;
-    let number = |s: &str| s.parse::<i64>().ok();
-    let mut day = day.splitn(3, '-').map(number);
-    let (y, m, d) = (day.next()??, day.next()??, day.next()??);
-    let mut time = time.get(..8)?.splitn(3, ':').map(number);
-    let (h, min, s) = (time.next()??, time.next()??, time.next()??);
-    // days since 1970, in years starting in March
-    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
-    let days = 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (153 * m + 2) / 5 + d - 1 - 719_468;
-    u64::try_from(days * 86_400 + h * 3600 + min * 60 + s).ok()
+    u64::try_from(crate::jellyfin::syncplay::parse_utc(date)?.div_euclid(1000)).ok()
+}
+
+/// Names (up to their first dot) of the files of `dir`: a new download must not write over
+/// one, even if the list does not know it (that of another window, a list put aside).
+fn files_of(dir: &Path) -> HashSet<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|e| Some(e.file_name().to_str()?.split('.').next()?.to_string())).collect()
 }
 
 /// Deletes the files written so far, unless the download succeeds.
@@ -318,12 +328,22 @@ impl Offline {
                 let _ = std::fs::remove_file(path);
             }
         }
-        let downloads = read_index(&dir).unwrap_or_else(|| {
-            // unreadable: put aside rather than overwritten
-            let _ = std::fs::rename(index_file(&dir), dir.join("index.json.bad"));
-            Vec::new()
-        });
-        Self(Arc::new(Inner { dir, state: Mutex::new(State { downloads, ..Default::default() }) }))
+        let downloads = match read_index(&dir) {
+            Ok(list) => list,
+            Err(Unread::Missing) => Vec::new(),
+            // (left where it is: `change` reads it again, and writes nothing until it can)
+            Err(Unread::Disk(e)) => {
+                eprintln!("List of downloads not read: {e}");
+                Vec::new()
+            }
+            Err(Unread::Invalid) => {
+                // unreadable: put aside rather than overwritten
+                let _ = std::fs::rename(index_file(&dir), dir.join("index.json.bad"));
+                Vec::new()
+            }
+        };
+        let state = Mutex::new(State { downloads, ..Default::default() });
+        Self(Arc::new(Inner { dir, state, turn: Condvar::new() }))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -332,7 +352,12 @@ impl Offline {
 
     /// Changes the list, on disk first (read again: another window may have changed it).
     fn change<R>(&self, state: &mut State, change: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R, String> {
-        let mut downloads = read_index(&self.0.dir).unwrap_or_else(|| state.downloads.clone());
+        let mut downloads = match read_index(&self.0.dir) {
+            Ok(list) => list,
+            // (written over what could not be read, the list would lose what it holds)
+            Err(Unread::Disk(e)) => return Err(list_error(e)),
+            Err(Unread::Missing | Unread::Invalid) => state.downloads.clone(),
+        };
         let r = change(&mut downloads);
         write_index(&self.0.dir, &downloads)?;
         state.downloads = downloads;
@@ -411,6 +436,7 @@ impl Offline {
             let state = self.state();
             let later = state.downloads.iter().any(|d| {
                 d.of(session)
+                    && !d.deleted
                     && d.item.series_id.as_ref() == Some(series)
                     && d.item.parent_index_number == Some(season)
                     && d.item.index_number > Some(number)
@@ -459,6 +485,8 @@ impl Offline {
             }
             a.key != *key
         });
+        // (one that waits for its turn stops at once)
+        self.0.turn.notify_all();
     }
 
     /// Gives up the downloads of the account (its token is no longer valid).
@@ -474,6 +502,7 @@ impl Offline {
         for a in state.active.drain(..) {
             a.cancel.store(true, Ordering::Relaxed);
         }
+        self.0.turn.notify_all();
         for stem in &state.stems {
             let _ = std::fs::remove_file(self.0.dir.join(format!("{stem}.part")));
         }
@@ -481,32 +510,34 @@ impl Offline {
 
     /// Thread of a download, from the wait for its turn to its place in the list.
     fn run(&self, client: &Client, active: &Active) {
-        let stem = loop {
+        let stem = {
+            let mut state = self.state();
+            while state.running >= PARALLEL && !active.cancelled() {
+                state = self.0.turn.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
             if active.cancelled() {
                 return;
             }
-            let mut state = self.state();
-            if state.running < PARALLEL {
-                state.running += 1;
-                // (the same title may be there for another account, or in another version)
-                let id = safe(&active.key.item_id);
-                let taken = |stem: &String| {
-                    state.stems.contains(stem)
-                        || state.downloads.iter().any(|d| d.file_path.file_stem().is_some_and(|s| s == stem.as_str()))
-                };
-                let names = std::iter::once(id.clone()).chain((2..).map(|n| format!("{id}-{n}")));
-                let stem = names.into_iter().find(|s| !taken(s)).unwrap_or(id);
-                state.stems.insert(stem.clone());
-                break stem;
-            }
-            drop(state);
-            std::thread::sleep(Duration::from_millis(200));
+            state.running += 1;
+            // (the same title may be there for another account, or in another version)
+            let id = safe(&active.key.item_id);
+            let on_disk = files_of(&self.0.dir);
+            let taken = |stem: &String| {
+                state.stems.contains(stem)
+                    || on_disk.contains(stem)
+                    || state.downloads.iter().any(|d| d.file_path.file_stem().is_some_and(|s| s == stem.as_str()))
+            };
+            let names = std::iter::once(id.clone()).chain((2..).map(|n| format!("{id}-{n}")));
+            let stem = names.into_iter().find(|s| !taken(s)).unwrap_or(id);
+            state.stems.insert(stem.clone());
+            stem
         };
         active.waiting.store(false, Ordering::Relaxed);
         let result = self.download(client, active, &stem);
         let mut state = self.state();
         state.running -= 1;
         state.stems.remove(&stem);
+        self.0.turn.notify_all();
         if let Err(e) = result {
             *lock(&active.error) = Some(e);
         }
@@ -591,6 +622,10 @@ impl Offline {
         let mut state = self.state();
         if active.cancelled() {
             return Err(tr("téléchargement annulé", "download canceled").into());
+        }
+        // (put there since the name was chosen: not ours to replace)
+        if download.file_path.exists() {
+            return Err(tr("ce fichier existe déjà", "this file already exists").into());
         }
         std::fs::rename(&part, &download.file_path)
             .map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
@@ -784,7 +819,7 @@ fn poster_url(client: &Client, item: &Item) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
 
     /// Folder of a test, deleted at its end.
@@ -1027,8 +1062,8 @@ mod tests {
         assert_eq!(active.bytes().1, SIZE as u64);
         offline.cancel(&key);
         assert!(offline.active(client.session()).is_empty() && !offline.busy());
-        // (the thread notices it with the next bytes, or once the request has lasted too long:
-        // here, the end of the app)
+        // (the thread notices it with the next bytes, or within a few seconds: here, the end
+        // of the app)
         offline.shutdown();
         assert!(!folder.files().contains(&"film.part".to_string()));
         assert_eq!(offline.count(client.session()), 0);
@@ -1085,6 +1120,70 @@ mod tests {
         std::fs::write(folder.0.join("index.json"), "[{").unwrap();
         assert_eq!(Offline::open(folder.0.clone()).count(&account("a")), 0);
         assert_eq!(folder.files(), ["index.json.bad"]);
+    }
+
+    #[test]
+    fn an_index_the_disk_does_not_give_is_left_alone() {
+        let folder = Folder::new("disk-error");
+        // (a folder in its place: reading it fails, whoever runs the test)
+        std::fs::create_dir(folder.0.join("index.json")).unwrap();
+        let offline = Offline::open(folder.0.clone());
+        assert_eq!(folder.files(), ["index.json"]);
+        assert!(offline.change(&mut offline.state(), |list| list.clear()).is_err());
+        // back again: nothing was lost
+        std::fs::remove_dir(folder.0.join("index.json")).unwrap();
+        let kept = Download { item: film_item(), source_id: "v1".into(), ..Default::default() };
+        write_index(&folder.0, &[kept]).unwrap();
+        offline.change(&mut offline.state(), |_| ()).unwrap();
+        assert_eq!(offline.state().downloads.len(), 1);
+        assert_eq!(folder.files(), ["index.json"]);
+    }
+
+    #[test]
+    fn a_download_never_replaces_a_file_the_list_does_not_know() {
+        let folder = Folder::new("unknown-file");
+        std::fs::write(folder.0.join("film.mkv"), "precious").unwrap();
+        let (_, client) = Server::default().start();
+        let offline = Offline::open(folder.0.clone());
+        offline.start(&client, &film_item(), "v1");
+        wait_until(|| !offline.busy());
+        assert_eq!(std::fs::read(folder.0.join("film.mkv")).unwrap(), b"precious");
+        let d = offline.find(client.session(), "film", Some("v1")).unwrap();
+        assert_eq!(d.file_path, folder.0.join("film-2.mkv"));
+    }
+
+    #[test]
+    fn a_stalled_download_stops_soon_after_it_is_cancelled() {
+        let folder = Folder::new("stalled");
+        let (_, client) = Server { stall_at: Some(100_000), ..Default::default() }.start();
+        let offline = Offline::open(folder.0.clone());
+        // two run, the third waits for its turn
+        let keys = ["a", "b", "c"].map(|id| Key::new(client.session(), "film", id));
+        let turn = |key: &Key| Active {
+            key: Key { source_id: "v1".into(), ..key.clone() },
+            item: film_item(),
+            received: Default::default(),
+            total: Default::default(),
+            waiting: AtomicBool::new(true),
+            cancel: Default::default(),
+            error: Default::default(),
+        };
+        let all: Vec<_> = keys.iter().map(|k| Arc::new(turn(k))).collect();
+        let threads: Vec<_> = all
+            .iter()
+            .map(|a| {
+                let (offline, client, a) = (offline.clone(), client.clone(), a.clone());
+                std::thread::spawn(move || offline.run(&client, &a))
+            })
+            .collect();
+        wait_until(|| all.iter().filter(|a| a.bytes().0 >= 100_000).count() == PARALLEL);
+        assert_eq!(all.iter().filter(|a| a.waiting()).count(), 1);
+        let start = std::time::Instant::now();
+        all.iter().for_each(|a| a.cancel.store(true, Ordering::Relaxed));
+        offline.0.turn.notify_all();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(9), "{:?}", start.elapsed());
+        assert!(folder.files().is_empty(), "{:?}", folder.files());
     }
 
     #[test]
@@ -1153,7 +1252,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains(r#""PositionTicks": 1000000000"#), "{}", sent[0]);
         assert!(!offline.has_unsent(&session));
-        assert!(read_index(&folder.0).unwrap().is_empty());
+        assert!(read_index(&folder.0).is_ok_and(|l| l.is_empty()));
 
         // watched to the end
         add(&offline, &session, film_item(), 1);
@@ -1214,6 +1313,11 @@ mod tests {
         assert_eq!(next(1, 2), None); // the third one is missing
         assert_eq!(next(1, 4).as_deref(), Some("s2e1"));
         assert_eq!(next(2, 1), None);
+        // a deleted episode, kept only until the server is told, no longer counts
+        offline.record(&a, "s1e4", 100., 1000.).unwrap();
+        offline.delete(&Key::new(&a, "s1e4", "v1")).unwrap();
+        assert!(offline.state().downloads.iter().any(|d| d.item.id == "s1e4" && d.deleted));
+        assert_eq!(next(1, 2).as_deref(), Some("s2e1"));
     }
 
     #[test]
@@ -1233,6 +1337,9 @@ mod tests {
     fn dates_of_the_server_are_read() {
         assert_eq!(unix_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(unix_time("2024-02-29T12:30:05.1234567Z"), Some(1_709_209_805));
+        assert_eq!(unix_time("2024-02-29T14:30:05.1234567+02:00"), Some(1_709_209_805));
+        assert_eq!(unix_time("2024-02-29T07:30:05-0500"), Some(1_709_209_805));
         assert_eq!(unix_time("nonsense"), None);
+        assert_eq!(unix_time("1969-12-31T23:59:59Z"), None);
     }
 }

@@ -117,9 +117,18 @@ pub fn parse_utc(text: &str) -> Option<i64> {
         None => (time, 0),
         Some(i) => {
             let (time, zone) = time.split_at(i);
-            let minutes = match zone.get(1..)?.split_once(':') {
-                Some((h, m)) => h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?,
-                None => 0,
+            let digits = zone.get(1..)?;
+            let two = |s: &str| {
+                let number = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+                if number { s.parse::<i64>().ok() } else { None }
+            };
+            // "Z", "+02:00", "+0200" or "+02"
+            let minutes = match (zone.starts_with('Z'), digits.split_once(':')) {
+                (true, _) if digits.is_empty() => 0,
+                (true, _) => return None,
+                (false, Some((h, m))) => two(h)? * 60 + two(m)?,
+                (false, None) if digits.len() == 2 => two(digits)? * 60,
+                (false, None) => two(digits.get(..2)?)? * 60 + two(digits.get(2..)?)?,
             };
             (time, if zone.starts_with('-') { -minutes } else { minutes })
         }
@@ -127,7 +136,11 @@ pub fn parse_utc(text: &str) -> Option<i64> {
     let mut t = time.splitn(3, ':');
     let (hour, minute) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
     let seconds = t.next()?.parse::<f64>().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // (`parse` also reads "NaN" and "inf")
+    let date = (0..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day);
+    let time = (0..24).contains(&hour) && (0..60).contains(&minute);
+    let seconds_valid = seconds.is_finite() && (0.0..60.0).contains(&seconds);
+    if !date || !time || !seconds_valid {
         return None;
     }
     // days since 1970 (years counted from March: the leap day comes last)
@@ -388,6 +401,16 @@ mod tests {
         assert_eq!(parse_utc("2024-02-29T12:00:00.123"), Some(1_709_208_000_123));
         for bad in ["", "2024-02-29", "2024-13-01T00:00:00Z", "yesterday", "2024-02-29T12"] {
             assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+        // offsets without a colon, behind UTC, hours only
+        assert_eq!(parse_utc("2024-02-29T14:00:00.123+0200"), Some(1_709_208_000_123));
+        assert_eq!(parse_utc("2024-02-29T08:30:00.123-0330"), Some(1_709_208_000_123));
+        assert_eq!(parse_utc("2024-02-29T14:00:00.123+02"), Some(1_709_208_000_123));
+        for seconds in ["NaN", "inf", "-1", "60", "1e9"] {
+            assert_eq!(parse_utc(&format!("2024-02-29T12:00:{seconds}Z")), None, "{seconds}");
+        }
+        for bad in ["25:00:00Z", "12:60:00Z", "12:00:00+2", "12:00:00+02h0", "12:00:00+é0", "12:00:00Zx"] {
+            assert_eq!(parse_utc(&format!("2024-02-29T{bad}")), None, "{bad}");
         }
         assert_eq!(format_utc(1_709_208_000_123), "2024-02-29T12:00:00.123Z");
         for ms in [0, 951_827_696_789, 1_735_689_599_999, 1_798_761_600_000] {

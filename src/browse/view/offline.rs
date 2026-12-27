@@ -175,7 +175,7 @@ impl Browser {
     }
 
     fn active_row(&self, a: &Active, cx: &mut Context<Self>) -> Div {
-        let id = |action: &str| SharedString::from(format!("dl-{action}-{}", a.key.source_id));
+        let id = |action: &str| SharedString::from(format!("dl-{action}-{}-{}", a.key.item_id, a.key.source_id));
         let small = |t: String| div().text_size(px(12.)).text_color(discreet()).child(t);
         let error = a.error();
         let failed = error.is_some();
@@ -215,7 +215,7 @@ impl Browser {
     }
 
     fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> Div {
-        let id = |action: &str| SharedString::from(format!("dl-{action}-{}", d.source_id));
+        let id = |action: &str| SharedString::from(format!("dl-{action}-{}-{}", d.item.id, d.source_id));
         let item = d.watched_item();
         let mut facts = vec![fmt_size(d.size_bytes)];
         facts.extend(d.source().and_then(|s| s.resolution_label()));

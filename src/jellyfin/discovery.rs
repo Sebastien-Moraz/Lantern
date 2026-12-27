@@ -5,6 +5,7 @@
 //! Nothing leaves the local network: broadcasts do not cross routers.
 
 use crate::i18n::tr;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -84,7 +85,15 @@ pub fn discover(wait: Duration) -> Result<Vec<Found>, String> {
         if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
             break;
         }
-        let Ok((n, from)) = socket.recv_from(&mut buf) else { break };
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(received) => received,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            // (a machine that refuses the port says so here: the others may still answer)
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
         let Ok(answer) = serde_json::from_slice::<Answer>(&buf[..n]) else { continue };
         // address advertised by the server; failing that, the one the reply came from
         let address = if answer.address.starts_with("http") {

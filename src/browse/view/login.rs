@@ -36,7 +36,8 @@ pub(super) fn error_box(text: String) -> Div {
 
 /// "482913" → "482 913".
 fn spaced_code(code: &str) -> String {
-    if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.to_string() }
+    // (cut by bytes: only between ASCII characters)
+    if code.len() == 6 && code.is_ascii() { format!("{} {}", &code[..3], &code[3..]) } else { code.to_string() }
 }
 
 impl Browser {
@@ -399,5 +400,18 @@ impl Browser {
                 .on_click(cx.listener(|this, _, window, cx| this.use_local_only(window, cx)))
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spaced_code;
+
+    #[test]
+    fn a_code_is_cut_in_two_only_if_it_can_be() {
+        assert_eq!(spaced_code("482913"), "482 913");
+        assert_eq!(spaced_code("48291"), "48291");
+        assert_eq!(spaced_code("a\u{e9}\u{e9}b"), "a\u{e9}\u{e9}b"); // 6 bytes
+        assert_eq!(spaced_code("\u{20ac}\u{20ac}"), "\u{20ac}\u{20ac}");
     }
 }

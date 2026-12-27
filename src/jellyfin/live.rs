@@ -11,14 +11,35 @@
 
 use super::{Client, Session, SyncPlayCommand, SyncPlayGroupUpdate, TICKS_PER_SEC};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-/// Messages that change what the catalogue shows.
-const CHANGES: &[&str] = &["LibraryChanged", "UserDataChanged"];
+/// Longest message read: far above anything Jellyfin sends (the news of a whole library scan).
+const MAX_MESSAGE: usize = 4 << 20;
+
+/// What changed on the server and was not looked at yet.
+#[derive(Default)]
+struct Changes {
+    /// Titles added, removed or modified.
+    library: AtomicBool,
+    /// Watched marks, resume points, favorites.
+    user_data: AtomicBool,
+}
+
+impl Changes {
+    fn all(&self) {
+        self.library.store(true, Ordering::Relaxed);
+        self.user_data.store(true, Ordering::Relaxed);
+    }
+
+    /// (library, user data)
+    #[cfg(test)]
+    fn take(&self) -> (bool, bool) {
+        (self.library.swap(false, Ordering::Relaxed), self.user_data.swap(false, Ordering::Relaxed))
+    }
+}
 
 /// What another Jellyfin client asks this one to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,24 +66,30 @@ pub enum RemoteCommand {
 
 pub struct Live {
     stop: Arc<AtomicBool>,
-    changed: Arc<AtomicBool>,
+    changed: Arc<Changes>,
     connected: Arc<AtomicBool>,
     commands: mpsc::Receiver<RemoteCommand>,
 }
 
 impl Live {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(session: &Session) -> Live {
+        Self::with_client(&Client::new(session.clone()))
+    }
+
+    /// Follows the server of `client`, whose connections are used for the requests.
+    pub fn with_client(client: &Client) -> Live {
         let (sender, commands) = mpsc::channel();
         let live = Live { stop: Arc::default(), changed: Arc::default(), connected: Arc::default(), commands };
         let (stop, changed, connected) = (live.stop.clone(), live.changed.clone(), live.connected.clone());
-        let session = session.clone();
+        let client = client.clone();
         let _ = std::thread::Builder::new().name("jellyfin-live".into()).spawn(move || {
             let mut wait = Duration::from_secs(2);
             let mut again = false;
             while !stop.load(Ordering::Relaxed) {
                 let began = Instant::now();
                 // (the reason of a cut does not matter: polling covers until the next connection)
-                let _ = listen(&session, again, &stop, &changed, &connected, &sender);
+                let _ = listen(&client, again, &stop, &changed, &connected, &sender);
                 again |= connected.swap(false, Ordering::Relaxed);
                 // (a connection that held a while: the next attempt comes quickly)
                 if began.elapsed() > Duration::from_secs(60) {
@@ -79,8 +106,21 @@ impl Live {
     }
 
     /// Something changed on the server since the last call.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_changed(&self) -> bool {
-        self.changed.swap(false, Ordering::Relaxed)
+        // (both are taken, whatever the first one says)
+        self.take_library_changed() | self.take_user_data_changed()
+    }
+
+    /// Titles were added, removed or modified since the last call.
+    pub fn take_library_changed(&self) -> bool {
+        self.changed.library.swap(false, Ordering::Relaxed)
+    }
+
+    /// Watched marks, resume points or favorites changed since the last call (also those this
+    /// app has just changed itself).
+    pub fn take_user_data_changed(&self) -> bool {
+        self.changed.user_data.swap(false, Ordering::Relaxed)
     }
 
     /// Commands received since the last call, in their order.
@@ -103,16 +143,48 @@ impl Drop for Live {
 trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
 
+/// Settings of the TLS connections, the same for all of them.
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
+/// Connection to the first of the addresses that accepts one (a name often has an IPv6 address
+/// first, that the network may not reach).
+fn connect(addresses: impl Iterator<Item = SocketAddr>, stop: &AtomicBool) -> Result<TcpStream, String> {
+    let mut error = "address not found".to_string();
+    for address in addresses {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => error = e.to_string(),
+        }
+    }
+    Err(error)
+}
+
 /// One connection, until it is cut or `stop` is raised.
 /// `again`: a connection held before this one (what changed in between is unknown).
 fn listen(
-    session: &Session,
+    client: &Client,
     again: bool,
-    stop: &AtomicBool,
-    changed: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    changed: &Changes,
     connected: &AtomicBool,
     commands: &mpsc::Sender<RemoteCommand>,
 ) -> Result<(), String> {
+    let session = client.session();
     let (tls, rest) = if let Some(r) = session.server.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = session.server.strip_prefix("http://") {
@@ -133,20 +205,15 @@ fn listen(
             None => (authority, default_port),
         },
     };
-    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("address not found")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    let tcp = connect((host, port).to_socket_addrs().map_err(|e| e.to_string())?, stop)?;
     tcp.set_nodelay(true).ok();
-    // short reads: `stop` and the keep-alive are looked at between them
-    tcp.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+    // a server gone silent must not hold the thread; the TLS handshake reads during a write
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let socket = tcp.try_clone().map_err(|e| e.to_string())?;
     let mut stream: Box<dyn Stream> = if tls {
-        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-        let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(tls_config()?, name).map_err(|e| e.to_string())?;
         Box::new(rustls::StreamOwned::new(conn, tcp))
     } else {
         Box::new(tcp)
@@ -160,6 +227,8 @@ fn listen(
     );
     stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
+    // short reads: `stop` and the keep-alive are looked at between them
+    socket.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
 
     // the answer's head, then the frames (`buf` may already hold the first ones)
     let mut buf = Vec::new();
@@ -180,20 +249,27 @@ fn listen(
     buf.drain(..head_end);
     connected.store(true, Ordering::Relaxed);
     if again {
-        changed.store(true, Ordering::Relaxed);
+        changed.all();
         let _ = commands.send(RemoteCommand::Reconnected);
     }
     // the server now offers this session as a playback target. At each connection: it may
     // have restarted. In a thread of its own: the socket is read meanwhile.
-    let client = Client::new(session.clone());
-    let _ = std::thread::Builder::new().name("jellyfin-capabilities".into()).spawn(move || {
-        if let Err(e) = client.report_capabilities() {
-            eprintln!("Jellyfin: {e}");
-        }
-    });
+    // (not once the account was left: its session would show up again)
+    if !stop.load(Ordering::Relaxed) {
+        let (client, stop) = (client.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("jellyfin-capabilities".into()).spawn(move || {
+            if !stop.load(Ordering::Relaxed)
+                && let Err(e) = client.report_capabilities()
+            {
+                eprintln!("Jellyfin: {e}");
+            }
+        });
+    }
 
     let mut keep_alive = Duration::from_secs(30);
     let mut last_sent = Instant::now();
+    // the server answers the keep-alives: its silence means that the connection is dead
+    let (mut last_heard, mut answers) = (Instant::now(), false);
     let mut message = Vec::new();
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -206,8 +282,12 @@ fn listen(
                 0x8 => return Err("closed by the server".into()),
                 0x9 => send(&mut stream, 0xA, &payload)?,
                 0x0..=0x2 => {
+                    if message.len() + payload.len() > MAX_MESSAGE {
+                        return Err("message too long".into());
+                    }
                     message.extend_from_slice(&payload);
                     if fin {
+                        answers |= message.windows(ANSWER.len()).any(|w| w == ANSWER);
                         if let Some(every) = handle(&message, changed, commands) {
                             keep_alive = every;
                         }
@@ -217,16 +297,29 @@ fn listen(
                 _ => {}
             }
         }
+        if payload_len(&buf).is_some_and(|len| len > MAX_MESSAGE as u64) {
+            return Err("message too long".into());
+        }
+        if answers && last_heard.elapsed() > keep_alive * 3 {
+            return Err("the server went silent".into());
+        }
         if last_sent.elapsed() >= keep_alive {
             send(&mut stream, 0x1, br#"{"MessageType":"KeepAlive"}"#)?;
             last_sent = Instant::now();
         }
+        let before = buf.len();
         read_some(&mut stream, &mut buf)?;
+        if buf.len() > before {
+            last_heard = Instant::now();
+        }
     }
 }
 
+/// Type of the server's answer to a keep-alive ("ForceKeepAlive" is another message).
+const ANSWER: &[u8] = br#""KeepAlive""#;
+
 /// A message of the server; returns the keep-alive interval when it gives one.
-fn handle(message: &[u8], changed: &AtomicBool, commands: &mpsc::Sender<RemoteCommand>) -> Option<Duration> {
+fn handle(message: &[u8], changed: &Changes, commands: &mpsc::Sender<RemoteCommand>) -> Option<Duration> {
     #[derive(serde::Deserialize)]
     struct Message {
         #[serde(rename = "MessageType")]
@@ -235,8 +328,10 @@ fn handle(message: &[u8], changed: &AtomicBool, commands: &mpsc::Sender<RemoteCo
         data: serde_json::Value,
     }
     let m: Message = serde_json::from_slice(message).ok()?;
-    if CHANGES.contains(&m.kind.as_str()) {
-        changed.store(true, Ordering::Relaxed);
+    match m.kind.as_str() {
+        "LibraryChanged" => changed.library.store(true, Ordering::Relaxed),
+        "UserDataChanged" => changed.user_data.store(true, Ordering::Relaxed),
+        _ => {}
     }
     if let Some(command) = remote_command(&m.kind, &m.data) {
         let _ = commands.send(command);
@@ -288,6 +383,15 @@ fn read_some(stream: &mut Box<dyn Stream>, buf: &mut Vec<u8>) -> Result<(), Stri
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Size of the content announced by the frame at the start of `buf`, once its header is there.
+fn payload_len(buf: &[u8]) -> Option<u64> {
+    Some(match buf.get(1)? & 0x7F {
+        126 => u16::from_be_bytes(buf.get(2..4)?.try_into().ok()?).into(),
+        127 => u64::from_be_bytes(buf.get(2..10)?.try_into().ok()?),
+        n => n.into(),
+    })
 }
 
 /// A whole frame at the start of `buf`: (last of its message, opcode, payload, bytes used).
@@ -382,25 +486,111 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_too_long_is_known_from_its_header() {
+        assert_eq!(payload_len(&[0x81]), None);
+        assert_eq!(payload_len(&[0x81, 3]), Some(3));
+        assert_eq!(payload_len(&[0x81, 126, 1, 0]), Some(256));
+        let mut huge = vec![0x81, 127];
+        huge.extend(u64::MAX.to_be_bytes());
+        assert_eq!(payload_len(&huge[..9]), None);
+        assert_eq!(payload_len(&huge), Some(u64::MAX));
+        assert_eq!(frame(&huge), None);
+    }
+
+    /// Pretend server: accepts the WebSocket of a `Live`, sends it `frames`, then waits.
+    fn serve(frames: Vec<Vec<u8>>) -> Live {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, frames) = (stream.unwrap(), frames.clone());
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n > 0) {
+                        head.push(byte[0]);
+                    }
+                    if head.starts_with(b"GET /socket") {
+                        let _ = stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+                        frames.iter().for_each(|f| drop(stream.write_all(f)));
+                        while stream.read(&mut byte).is_ok_and(|n| n > 0) {}
+                    }
+                });
+            }
+        });
+        Live::start(&Session { server, ..Default::default() })
+    }
+
+    #[track_caller]
+    fn wait_until(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(start.elapsed() < Duration::from_secs(10), "waited too long");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn text(message: &str) -> Vec<u8> {
+        [&[0x81, message.len() as u8], message.as_bytes()].concat()
+    }
+
+    #[test]
+    fn each_kind_of_news_has_its_own_flag() {
+        let live = serve(vec![text(r#"{"MessageType":"UserDataChanged"}"#)]);
+        wait_until(|| live.take_user_data_changed());
+        assert!(live.connected() && !live.take_library_changed() && !live.take_changed());
+        let live = serve(vec![text(r#"{"MessageType":"LibraryChanged"}"#)]);
+        wait_until(|| live.changed.library.load(Ordering::Relaxed));
+        assert!(!live.take_user_data_changed());
+        assert!(live.take_changed() && !live.take_library_changed());
+    }
+
+    #[test]
+    fn a_message_too_long_ends_the_connection() {
+        let mut huge = vec![0x81, 127];
+        huge.extend((MAX_MESSAGE as u64 + 1).to_be_bytes());
+        let live = serve(vec![text(r#"{"MessageType":"LibraryChanged"}"#), huge]);
+        wait_until(|| live.take_library_changed());
+        wait_until(|| !live.connected());
+    }
+
+    #[test]
+    fn every_address_is_tried() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        // (nobody listens to that one any more)
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(connect([closed, open].into_iter(), &stop).unwrap().peer_addr().unwrap(), open);
+        assert!(connect([closed].into_iter(), &stop).is_err());
+        assert!(connect(std::iter::empty(), &stop).is_err());
+        stop.store(true, Ordering::Relaxed);
+        assert!(connect([open].into_iter(), &stop).is_err());
+    }
+
+    #[test]
     fn keep_alive_and_changes() {
-        let changed = AtomicBool::new(false);
+        let changed = Changes::default();
         let (tx, rx) = mpsc::channel();
         assert_eq!(
             handle(br#"{"MessageType":"ForceKeepAlive","Data":60}"#, &changed, &tx),
             Some(Duration::from_secs(30))
         );
-        assert!(!changed.load(Ordering::Relaxed));
+        assert_eq!(changed.take(), (false, false));
         handle(br#"{"MessageType":"UserDataChanged","Data":{}}"#, &changed, &tx);
-        assert!(changed.load(Ordering::Relaxed));
+        assert_eq!(changed.take(), (false, true));
+        assert_eq!(changed.take(), (false, false)); // (told once)
+        handle(br#"{"MessageType":"LibraryChanged","Data":{}}"#, &changed, &tx);
+        assert_eq!(changed.take(), (true, false));
         assert!(rx.try_recv().is_err());
     }
 
     /// The commands a message gives; it must not pass for a change of the catalogue.
     fn commands(message: &str) -> Vec<RemoteCommand> {
-        let changed = AtomicBool::new(false);
+        let changed = Changes::default();
         let (tx, rx) = mpsc::channel();
         assert_eq!(handle(message.as_bytes(), &changed, &tx), None);
-        assert!(!changed.load(Ordering::Relaxed));
+        assert_eq!(changed.take(), (false, false));
         rx.try_iter().collect()
     }
 

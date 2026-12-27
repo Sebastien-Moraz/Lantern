@@ -274,6 +274,32 @@ fn file() -> Option<std::path::PathBuf> {
     Some(crate::paths::state_dir()?.join("prefs.json"))
 }
 
+/// Writes `path` whole or not at all: next to it first, under a name no other write uses (in
+/// this window or another), then put in its place. Only the user can read the file.
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // (through a link, as a plain write would: the link stays)
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{n}.tmp", std::process::id()));
+    let temporary = path.with_file_name(name);
+    let write = || {
+        let mut file = crate::paths::create_private(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
+}
+
 /// Current preferences (read from disk on the first call).
 pub fn get() -> Prefs {
     if let Some(p) = PREFS.read().unwrap().as_ref() {
@@ -307,11 +333,11 @@ pub fn update(change: impl FnOnce(&mut Prefs)) -> Prefs {
     let mut p = get();
     change(&mut p);
     crate::ui::theme::set_accent(p.accent);
-    if let Some(f) = file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        if let Ok(text) = serde_json::to_string_pretty(&p) {
-            let _ = std::fs::write(f, text);
-        }
+    if let Some(f) = file()
+        && let Ok(text) = serde_json::to_string_pretty(&p)
+        && let Err(e) = write_atomic(&f, text.as_bytes())
+    {
+        eprintln!("Preferences not saved: {e}");
     }
     *PREFS.write().unwrap() = Some(p.clone());
     p
@@ -362,6 +388,30 @@ mod tests {
         for lang in ["French", "Japanese", "English"] {
             read(&format!(r#"{{"audio_lang": "{lang}"}}"#));
         }
+    }
+
+    #[test]
+    fn a_file_is_replaced_whole_even_by_several_writers() {
+        let dir = std::env::temp_dir().join(format!("lantern-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sub").join("file.json");
+        write_atomic(&file, b"first").unwrap();
+        std::thread::scope(|s| {
+            for letter in [b'a', b'b', b'c', b'd'] {
+                let file = &file;
+                s.spawn(move || (0..10).for_each(|_| write_atomic(file, &vec![letter; 50_000]).unwrap()));
+            }
+        });
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(bytes.len() == 50_000 && bytes.iter().all(|b| *b == bytes[0]));
+        // no temporary file is left
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -16,7 +16,11 @@ pub mod syncplay;
 pub mod tracks;
 
 use crate::i18n::{Text, tr};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +39,10 @@ const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
 const HDR_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,MediaSources";
 /// Titles asked for at once with `HDR_FIELDS`.
 const HDR_BATCH: u32 = 200;
+/// Titles asked for at once when the HDR ones are already known.
+const LIST_BATCH: u32 = 500;
+/// Batches of a library asked for at the same time.
+const BATCH_THREADS: usize = 4;
 /// For "Resume" and "Next up" (the first item serves as the home page's header).
 const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
 /// Episodes show their overview in the list.
@@ -74,13 +82,10 @@ impl Session {
 
     pub fn save(&self) {
         let Some(f) = Self::file() else { return };
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
         let Ok(text) = serde_json::to_string_pretty(self) else { return };
         // the token gives access to the account: file readable by the user only
-        use std::io::Write;
-        let file = crate::paths::create_private(&f);
-        if let Ok(mut file) = file {
-            let _ = file.write_all(text.as_bytes());
+        if let Err(e) = crate::prefs::write_atomic(&f, text.as_bytes()) {
+            eprintln!("Session not saved: {e}");
         }
     }
 
@@ -124,16 +129,84 @@ fn library_types(library: &Item) -> &'static str {
 }
 
 /// Collections queried at the same time when looking for those of a film.
-const COLLECTION_BATCH: usize = 6;
+const COLLECTION_THREADS: usize = 6;
 
-/// The titles `start..start + limit` of a playlist, in its order. A title listed twice is
-/// kept once: the grids tell titles apart by their id.
-fn playlist_page(mut all: Vec<Item>, start: u32, limit: u32) -> ItemsResult {
-    let mut seen = std::collections::HashSet::new();
-    all.retain(|i| seen.insert(i.id.clone()));
-    let total_record_count = all.len() as u32;
-    let items = all.into_iter().skip(start as usize).take(limit as usize).collect();
-    ItemsResult { items, total_record_count }
+/// Keeps each title once: the grids tell titles apart by their id.
+fn without_duplicates(items: &mut Vec<Item>) {
+    let mut seen = HashSet::new();
+    items.retain(|i| seen.insert(i.id.clone()));
+}
+
+/// The titles `start..start + limit` of a list known whole.
+fn page_of(all: &[Item], start: u32, limit: u32) -> ItemsResult {
+    let items = all.iter().skip(start as usize).take(limit as usize).cloned().collect();
+    ItemsResult { items, total_record_count: all.len() as u32 }
+}
+
+/// Runs `job` on each of the `items`, by at most `threads` at the same time; the results are in
+/// their order, `None` for those left out once `stop` is raised.
+fn parallel<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    stop: &AtomicBool,
+    job: impl Fn(&T) -> R + Sync,
+) -> Vec<Option<R>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(items.len()) {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { return };
+                    *lock(&results[i]) = Some(job(item));
+                }
+            });
+        }
+    });
+    results.into_iter().map(|r| r.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Collections by the id of each title they hold, from those of a server and their contents.
+fn index_collections(collections: &[Item], contents: &HashMap<String, Vec<String>>) -> HashMap<String, Vec<Item>> {
+    let mut index: HashMap<String, Vec<Item>> = HashMap::new();
+    for collection in collections {
+        let titles: HashSet<&String> = contents.get(&collection.id).into_iter().flatten().collect();
+        for title in titles {
+            index.entry(title.clone()).or_default().push(collection.clone());
+        }
+    }
+    index
+}
+
+/// Areas of a file of `size` bytes to read before it is played from `at` seconds: header,
+/// index (at the end of an MKV), and around the resume point. In order, without overlap.
+fn warm_zones(size: u64, duration: f64, at: f64) -> Vec<(u64, u64)> {
+    const M: u64 = 1 << 20;
+    let Some(last) = size.checked_sub(1) else { return Vec::new() };
+    let tail = (size / 1000).clamp(2 * M, 4 * M);
+    let mut zones = vec![(0, (M - 1).min(last))];
+    if at > 0. && duration > 0. {
+        // The position in the file is estimated at the average bitrate, but the bitrate varies
+        // along the film: margin of a few seconds of video.
+        let pos = (size as f64 * (at / duration).clamp(0., 1.)) as u64;
+        let margin = ((size as f64 / duration * 5.) as u64).clamp(4 * M, 8 * M);
+        zones.push((pos.saturating_sub(margin), (pos + margin).min(last)));
+    }
+    zones.push((size.saturating_sub(tail), last));
+    zones.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in zones {
+        match merged.last_mut() {
+            Some(zone) if a <= zone.1 + 1 => zone.1 = zone.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
 }
 
 /// Can the titles of a library be filtered by resolution? The server only looks at the
@@ -164,6 +237,24 @@ pub fn normalize_server(input: &str) -> String {
 struct Inner {
     agent: ureq::Agent,
     session: Session,
+    known: Mutex<Known>,
+}
+
+/// What was learnt of the catalogue at the cost of many requests: kept until the library
+/// changes (`Client::forget_catalogue`), and as long as the client, so for one account.
+#[derive(Default)]
+struct Known {
+    /// Number of times it was forgotten: what was asked for before is not kept.
+    generation: u64,
+    /// Collections by the id of each title they hold.
+    collections: Option<Arc<HashMap<String, Vec<Item>>>>,
+    /// Ids of the titles of each collection, while `collections` is being put together: a
+    /// search given up halfway is not lost.
+    contents: HashMap<String, Vec<String>>,
+    /// Is a title in HDR? By library.
+    hdr: HashMap<String, Arc<HashMap<String, bool>>>,
+    /// The playlist on display, whole.
+    playlist: Option<(String, Arc<Vec<Item>>)>,
 }
 
 /// HTTP client shareable between threads (connections are reused).
@@ -177,9 +268,11 @@ const UNAUTHORIZED: Text = Text::new("session expirée ou révoquée", "session 
 /// Text of the other HTTP errors, before their code.
 const HTTP_ERROR: Text = Text::new("erreur HTTP", "HTTP error");
 
-/// Longest a single request of a download lasts: a connection gone silent is noticed by then,
-/// and the download goes on from where it was with another request.
-const DOWNLOAD_REQUEST: Duration = Duration::from_secs(60);
+/// Longest wait for the next bytes of a download before looking at whether it was given up.
+const DOWNLOAD_READ: Duration = Duration::from_secs(5);
+/// A connection silent for that long is given up: the download goes on from where it was with
+/// another request.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(60);
 /// Requests in a row that may bring nothing before a download is given up (about a minute).
 const DOWNLOAD_ATTEMPTS: u32 = 9;
 
@@ -188,6 +281,21 @@ enum Interrupted {
     /// Network or server trouble: worth another request.
     Cut(String),
     Fatal(String),
+}
+
+/// Is it only that nothing arrived during `DOWNLOAD_READ`? The answer can still be read.
+fn is_read_timeout(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted)
+        || matches!(
+            e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+            Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+        )
+}
+
+/// Error of a request given up; never shown, its page is gone.
+fn given_up() -> String {
+    tr("requête interrompue", "request interrupted").into()
 }
 
 /// Start and total size told by a `Content-Range` header ("bytes 100-199/200").
@@ -215,7 +323,7 @@ impl Client {
             .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
             .build()
             .into();
-        Self(Arc::new(Inner { agent, session }))
+        Self(Arc::new(Inner { agent, session, known: Mutex::default() }))
     }
 
     /// The very same client (not another one signed in the same way).
@@ -253,8 +361,10 @@ impl Client {
         if (200..300).contains(&code) {
             return Ok(());
         }
-        let body = resp.body_mut().read_to_string().unwrap_or_default();
-        let detail: String = body.chars().take(200).collect();
+        // (the start is enough: an error page may be of any size)
+        let mut body = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(resp.body_mut().as_reader(), 4 << 10), &mut body);
+        let detail: String = String::from_utf8_lossy(&body).chars().take(200).collect();
         Err(match code {
             401 => trf!("{what} : {}", "{what}: {}", UNAUTHORIZED.get()),
             _ if detail.trim().is_empty() => trf!("{what} : {} {code}", "{what}: {} {code}", HTTP_ERROR.get()),
@@ -265,14 +375,23 @@ impl Client {
     }
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.get_json_up_to(10 << 20, path, query)
+    }
+
+    /// `limit`: largest answer accepted, in bytes.
+    fn get_json_up_to<T: serde::de::DeserializeOwned>(
+        &self,
+        limit: u64,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
         let mut req = self.0.agent.get(self.url(path)).header("Authorization", self.auth_header());
         for (k, v) in query {
             req = req.query(*k, *v);
         }
         let mut resp = req.call().map_err(|e| trf!("{path} : {e}", "{path}: {e}"))?;
         Self::check(&mut resp, path)?;
-        // (10 MB by default: too little for the files of many films)
-        let body = resp.body_mut().with_config().limit(64 << 20);
+        let body = resp.body_mut().with_config().limit(limit);
         body.read_json().map_err(|e| trf!("{path} : réponse illisible ({e})", "{path}: unreadable answer ({e})"))
     }
 
@@ -356,6 +475,24 @@ impl Client {
 
     // ------------------------------------------------------------ catalogue
 
+    fn known(&self) -> MutexGuard<'_, Known> {
+        lock(&self.0.known)
+    }
+
+    /// Titles were added, removed or modified on the server: what was kept is asked for again.
+    pub fn forget_catalogue(&self) {
+        let mut known = self.known();
+        *known = Known { generation: known.generation + 1, ..Default::default() };
+    }
+
+    /// Keeps something learnt since `generation`, unless the library changed meanwhile.
+    fn learn(&self, generation: u64, change: impl FnOnce(&mut Known)) {
+        let mut known = self.known();
+        if known.generation == generation {
+            change(&mut known);
+        }
+    }
+
     fn user(&self) -> &str {
         &self.0.session.user_id
     }
@@ -402,13 +539,46 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
     }
 
+    /// The titles of a playlist, whole: the server gives them in one go. Kept for the next
+    /// pages; asked for again by the first one (`start` 0).
+    fn playlist(&self, id: &str, start: u32) -> Result<Arc<Vec<Item>>> {
+        let generation = {
+            let known = self.known();
+            match &known.playlist {
+                Some((kept, all)) if start > 0 && kept == id => return Ok(all.clone()),
+                _ => known.generation,
+            }
+        };
+        let q = [("userId", self.user()), ("fields", LIST_FIELDS)];
+        let mut all = self.get_json::<ItemsResult>(&format!("/Playlists/{id}/Items"), &q)?.items;
+        without_duplicates(&mut all);
+        let all = Arc::new(all);
+        self.learn(generation, |known| known.playlist = Some((id.to_string(), all.clone())));
+        Ok(all)
+    }
+
+    /// The playlist on display is asked for again at its next page (watched marks changed).
+    pub fn forget_playlist(&self) {
+        self.known().playlist = None;
+    }
+
     /// Contents of a library, with the sort and the filters of `query`. A playlist keeps its
     /// own order, without sort nor filters.
     pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
+        self.library_until(library, query, start, limit, &AtomicBool::new(false))
+    }
+
+    /// `library`, given up as soon as `stop` is set.
+    pub fn library_until(
+        &self,
+        library: &Item,
+        query: &LibraryQuery,
+        start: u32,
+        limit: u32,
+        stop: &AtomicBool,
+    ) -> Result<ItemsResult> {
         if library.kind == "Playlist" {
-            let q = [("userId", self.user()), ("fields", LIST_FIELDS)];
-            let all = self.get_json::<ItemsResult>(&format!("/Playlists/{}/Items", library.id), &q)?.items;
-            return Ok(playlist_page(all, start, limit));
+            return Ok(page_of(&self.playlist(&library.id, start)?, start, limit));
         }
         let (sort_by, natural_ascending) = match query.sort {
             Sort::Name => ("SortName", true),
@@ -429,7 +599,6 @@ impl Client {
             ("recursive", if library.kind == "BoxSet" { "false" } else { "true" }),
             ("sortBy", sort_by),
             ("sortOrder", if ascending { "Ascending" } else { "Descending" }),
-            ("enableTotalRecordCount", "true"),
         ];
         if query.unplayed_only {
             q.push(("isPlayed", "false"));
@@ -465,40 +634,93 @@ impl Client {
             q.push(("tags", &tags));
         }
         if query.only_hdr {
-            let mut found = self.hdr_titles(&q)?;
+            let mut found = self.hdr_titles(&library.id, &q, stop)?;
             if query.sort == Sort::Random {
                 use std::hash::BuildHasher;
                 let seed = std::collections::hash_map::RandomState::new();
                 found.sort_by_cached_key(|i| seed.hash_one(&i.id));
             }
-            let total_record_count = found.len() as u32;
-            let items = found.into_iter().skip(start as usize).take(limit as usize).collect();
-            return Ok(ItemsResult { items, total_record_count });
+            return Ok(page_of(&found, start, limit));
         }
         let (start, limit) = (start.to_string(), limit.to_string());
-        q.extend([("fields", LIST_FIELDS), ("startIndex", start.as_str()), ("limit", limit.as_str())]);
+        q.extend([
+            ("enableTotalRecordCount", "true"),
+            ("fields", LIST_FIELDS),
+            ("startIndex", start.as_str()),
+            ("limit", limit.as_str()),
+        ]);
         self.get_json("/Items", &q)
+    }
+
+    /// All the titles of the `/Items` request `query`, in order. The first batch tells how
+    /// many there are, the others are then asked for a few at a time.
+    fn all_titles(
+        &self,
+        query: &[(&str, &str)],
+        fields: &str,
+        batch: u32,
+        max_bytes: u64,
+        stop: &AtomicBool,
+        sort_out: impl Fn(Vec<Item>) -> Vec<Item> + Sync,
+    ) -> Result<Vec<Item>> {
+        let limit = batch.to_string();
+        let ask = |start: u32| -> Result<ItemsResult> {
+            if stop.load(Ordering::Relaxed) {
+                return Err(given_up());
+            }
+            let first = if start == 0 { "true" } else { "false" };
+            let start = start.to_string();
+            let mut q = query.to_vec();
+            q.extend([
+                ("enableTotalRecordCount", first),
+                ("fields", fields),
+                ("startIndex", start.as_str()),
+                ("limit", limit.as_str()),
+            ]);
+            self.get_json_up_to(max_bytes, "/Items", &q)
+        };
+        let ItemsResult { items, total_record_count } = ask(0)?;
+        // (a server may give fewer titles at once than asked)
+        let starts: Vec<u32> = match items.len() {
+            0 => Vec::new(),
+            step => (step as u32..total_record_count).step_by(step).collect(),
+        };
+        let mut all = sort_out(items);
+        for page in parallel(BATCH_THREADS, &starts, stop, |start| ask(*start).map(|r| sort_out(r.items))) {
+            all.extend(page.ok_or_else(given_up)??);
+        }
+        // (a title added meanwhile shifts the next ones)
+        without_duplicates(&mut all);
+        Ok(all)
     }
 
     /// The HDR titles among all those of the `/Items` request `query`. That request has no HDR
     /// filter (checked in Jellyfin 10.10: `isHd` and `is4K` only, an unknown parameter is
-    /// ignored): the files of every title are looked at here, batch by batch.
-    fn hdr_titles(&self, query: &[(&str, &str)]) -> Result<Vec<Item>> {
-        let (mut found, mut seen) = (Vec::new(), 0);
-        let limit = HDR_BATCH.to_string();
-        loop {
-            let start = seen.to_string();
-            let mut q = query.to_vec();
-            q.extend([("fields", HDR_FIELDS), ("startIndex", start.as_str()), ("limit", limit.as_str())]);
-            let page: ItemsResult = self.get_json("/Items", &q)?;
-            seen += page.items.len() as u32;
-            let last = page.items.is_empty() || seen >= page.total_record_count;
-            // (as light as in any list once sorted out)
-            found.extend(page.items.into_iter().filter(Item::is_hdr).map(|i| Item { media_sources: Vec::new(), ..i }));
-            if last {
-                return Ok(found);
+    /// ignored): the files of every title are looked at here, batch by batch. Once this is
+    /// known, a mere list is asked for, as long as it holds no title never seen.
+    fn hdr_titles(&self, library: &str, query: &[(&str, &str)], stop: &AtomicBool) -> Result<Vec<Item>> {
+        let (generation, known) = {
+            let known = self.known();
+            (known.generation, known.hdr.get(library).cloned())
+        };
+        if let Some(known) = &known {
+            let mut all = self.all_titles(query, LIST_FIELDS, LIST_BATCH, 10 << 20, stop, |items| items)?;
+            if all.iter().all(|i| known.contains_key(&i.id)) {
+                all.retain(|i| known[&i.id]);
+                return Ok(all);
             }
         }
+        let seen = Mutex::new(known.map(Arc::unwrap_or_clone).unwrap_or_default());
+        let found = self.all_titles(query, HDR_FIELDS, HDR_BATCH, 64 << 20, stop, |items| {
+            lock(&seen).extend(items.iter().map(|i| (i.id.clone(), i.is_hdr())));
+            // (as light as in any list once sorted out)
+            items.into_iter().filter(Item::is_hdr).map(|i| Item { media_sources: Vec::new(), ..i }).collect()
+        })?;
+        let seen = Arc::new(seen.into_inner().unwrap_or_else(|e| e.into_inner()));
+        self.learn(generation, |known| {
+            known.hdr.insert(library.to_string(), seen);
+        });
+        Ok(found)
     }
 
     /// The titles `ids`, as a library lists them.
@@ -545,8 +767,16 @@ impl Client {
 
     /// Collections (sagas) the film `item_id` belongs to. Jellyfin has no request for that,
     /// and a collection is not an ancestor of its films (it only links to them): the
-    /// contents of each collection are looked through.
-    pub fn collections_of(&self, item_id: &str) -> Result<Vec<Item>> {
+    /// contents of each collection are looked through, once for all the films.
+    /// `stop`: gives up as soon as it is set; the next search goes on from there.
+    pub fn collections_of(&self, item_id: &str, stop: &AtomicBool) -> Result<Vec<Item>> {
+        let generation = {
+            let known = self.known();
+            if let Some(index) = &known.collections {
+                return Ok(index.get(item_id).cloned().unwrap_or_default());
+            }
+            known.generation
+        };
         let q = [
             ("userId", self.user()),
             ("includeItemTypes", "BoxSet"),
@@ -555,15 +785,40 @@ impl Client {
             ("fields", LIST_FIELDS),
         ];
         let all = self.get_json::<ItemsResult>("/Items", &q)?.items;
-        let holds = |collection: &Item| {
-            let q = [("userId", self.user()), ("parentId", collection.id.as_str())];
-            self.get_json::<ItemsResult>("/Items", &q).is_ok_and(|r| r.items.iter().any(|i| i.id == item_id))
-        };
-        let mut found = Vec::new();
-        for batch in all.chunks(COLLECTION_BATCH) {
-            std::thread::scope(|s| {
-                let asked: Vec<_> = batch.iter().map(|c| (c, s.spawn(|| holds(c)))).collect();
-                found.extend(asked.into_iter().filter_map(|(c, t)| t.join().unwrap_or(false).then(|| c.clone())));
+        let mut contents = self.known().contents.clone();
+        let missing: Vec<&Item> = all.iter().filter(|c| !contents.contains_key(&c.id)).collect();
+        let asked = parallel(COLLECTION_THREADS, &missing, stop, |collection| {
+            let q = [
+                ("userId", self.user()),
+                ("parentId", collection.id.as_str()),
+                ("enableImages", "false"),
+                ("enableUserData", "false"),
+                ("enableTotalRecordCount", "false"),
+            ];
+            let items = self.get_json::<ItemsResult>("/Items", &q).ok()?.items;
+            let ids: Vec<String> = items.into_iter().map(|i| i.id).collect();
+            self.learn(generation, |known| {
+                known.contents.insert(collection.id.clone(), ids.clone());
+            });
+            Some(ids)
+        });
+        if stop.load(Ordering::Relaxed) {
+            return Err(given_up());
+        }
+        let mut whole = true;
+        for (collection, ids) in missing.iter().zip(asked) {
+            match ids.flatten() {
+                Some(ids) => drop(contents.insert(collection.id.clone(), ids)),
+                // (asked for again next time)
+                None => whole = false,
+            }
+        }
+        let index = index_collections(&all, &contents);
+        let found = index.get(item_id).cloned().unwrap_or_default();
+        if whole {
+            self.learn(generation, |known| {
+                known.collections = Some(Arc::new(index));
+                known.contents.clear();
             });
         }
         Ok(found)
@@ -607,6 +862,19 @@ impl Client {
     /// Full record of an item (with its files and tracks).
     pub fn item(&self, id: &str) -> Result<Item> {
         self.get_json(&format!("/Items/{id}"), &[("userId", self.user()), ("fields", DETAIL_FIELDS)])
+    }
+
+    /// The files of a title, with little more (see `warm_up`).
+    pub fn files(&self, id: &str) -> Result<Option<Item>> {
+        let q = [
+            ("userId", self.user()),
+            ("ids", id),
+            ("fields", "MediaSources"),
+            ("enableImages", "false"),
+            ("enableUserData", "false"),
+            ("enableTotalRecordCount", "false"),
+        ];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.items.into_iter().next())
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<Item>> {
@@ -711,38 +979,29 @@ impl Client {
     /// Makes the server read, ahead of time, the areas of the file mpv will need to
     /// start: the beginning (header), the end (MKV index) and the resume position.
     /// The first read of a file on the server's disk takes 5 to 6 s (measured);
-    /// once these areas have been read, mpv starts in 0.1 to 0.4 s. The three areas are
+    /// once these areas have been read, mpv starts in 0.1 to 0.4 s. The areas are
     /// requested at the same time. Blocking: call in the background.
     /// `source`: version to read (see `Item::source`); `stop`: gives up as soon as it is set.
     pub fn warm_up(&self, item: &Item, source: Option<&str>, at: f64, stop: &AtomicBool) {
         let Some(src) = item.source(source) else { return };
         let Some(size) = src.size.filter(|s| *s > 0) else { return };
-        let dur = item.runtime_secs().unwrap_or(0.);
-        let pos = if dur > 0. { (size as f64 * (at / dur).clamp(0., 1.)) as u64 } else { 0 };
-        const M: u64 = 1 << 20;
-        // Around the resume point: the position in the file is estimated at the average
-        // bitrate, but the bitrate varies along the film; margin of about ±40 s of video.
-        let per_sec = if dur > 0. { (size as f64 / dur) as u64 } else { M };
-        let margin = (per_sec * 40).clamp(8 * M, 48 * M);
-        let zones = [
-            (0, (4 * M).min(size - 1)),
-            (size.saturating_sub(16 * M), size - 1),
-            (pos.saturating_sub(margin), (pos + margin).min(size - 1)),
-        ];
+        let zones = warm_zones(size, item.runtime_secs().unwrap_or(0.), at);
         let url = self.url(&format!("/Videos/{}/stream?static=true&mediaSourceId={}", item.id, src.id));
         let auth = self.auth_header();
         std::thread::scope(|s| {
             for (a, b) in zones {
                 let (url, auth) = (&url, &auth);
                 s.spawn(move || {
-                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    let stopped = || stop.load(Ordering::Relaxed);
                     if stopped() {
                         return;
                     }
                     let req =
                         self.0.agent.get(url).header("Authorization", auth).header("Range", format!("bytes={a}-{b}"));
                     if let Ok(mut resp) = req.call() {
-                        let mut reader = resp.body_mut().with_config().limit(128 << 20).reader();
+                        // (a server that ignores the range sends the whole file)
+                        let reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+                        let mut reader = std::io::Read::take(reader, b - a + 1);
                         let mut buf = vec![0; 256 << 10];
                         while !stopped() && std::io::Read::read(&mut reader, &mut buf).is_ok_and(|n| n > 0) {}
                     }
@@ -775,7 +1034,7 @@ impl Client {
                         return Err(e);
                     }
                     let until = std::time::Instant::now() + Duration::from_millis(100 << failures);
-                    while std::time::Instant::now() < until && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    while std::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -794,7 +1053,7 @@ impl Client {
         stop: &AtomicBool,
     ) -> std::result::Result<(), Interrupted> {
         use std::io::{Read, Seek, Write};
-        let stopped = || match stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let stopped = || match stop.load(Ordering::Relaxed) {
             true => Err(Interrupted::Fatal(tr("téléchargement annulé", "download canceled").into())),
             false => Ok(()),
         };
@@ -807,7 +1066,8 @@ impl Client {
             .header("Authorization", self.auth_header())
             .header("Accept-Encoding", "identity")
             .config()
-            .timeout_global(Some(DOWNLOAD_REQUEST))
+            .timeout_global(None)
+            .timeout_per_read(Some(DOWNLOAD_READ))
             .build();
         if *done > 0 {
             req = req.header("Range", format!("bytes={done}-"));
@@ -845,9 +1105,15 @@ impl Client {
         progress(*done, *total);
         let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
         let mut buf = vec![0; 256 << 10];
+        let mut heard = std::time::Instant::now();
         loop {
             stopped()?;
-            let n = reader.read(&mut buf).map_err(|e| Interrupted::Cut(e.to_string()))?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if is_read_timeout(&e) && heard.elapsed() < DOWNLOAD_IDLE => continue,
+                Err(e) => return Err(Interrupted::Cut(e.to_string())),
+            };
+            heard = std::time::Instant::now();
             if n == 0 {
                 break;
             }
@@ -1057,6 +1323,8 @@ pub(crate) fn authorization(s: &Session) -> String {
 mod tests {
     use super::*;
 
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+
     /// First line of the request `call` sends ("GET /path HTTP/1.1"), which a pretend
     /// server answers with `body`.
     fn request_line<R>(body: &'static str, call: impl FnOnce(&Client) -> Result<R>) -> (String, R) {
@@ -1217,8 +1485,112 @@ mod tests {
                 r#"{"Items":[{"Id":"no","Type":"BoxSet"},{"Id":"yes","Type":"BoxSet"}]}"#
             }
         });
-        assert_eq!(ids(&client.collections_of("film").unwrap()), ["yes"]);
+        assert_eq!(ids(&client.collections_of("film", &GO_ON).unwrap()), ["yes"]);
         assert_eq!(asked.lock().unwrap().len(), 3);
+        for param in ["enableImages=false", "enableUserData=false", "enableTotalRecordCount=false"] {
+            assert!(asked.lock().unwrap()[1..].iter().all(|t| t.contains(param)), "{param}");
+        }
+        // the other films need no other request, until the library changes
+        assert_eq!(ids(&client.collections_of("other", &GO_ON).unwrap()), ["no", "yes"]);
+        assert!(client.collections_of("alone", &GO_ON).unwrap().is_empty());
+        assert_eq!(asked.lock().unwrap().len(), 3);
+        client.forget_catalogue();
+        assert_eq!(ids(&client.collections_of("film", &GO_ON).unwrap()), ["yes"]);
+        assert_eq!(asked.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_search_of_collections_given_up_is_not_kept() {
+        let (client, asked) = server(|target| {
+            if target.contains("parentId") { r#"{"Items":[{"Id":"film"}]}"# } else { r#"{"Items":[{"Id":"c"}]}"# }
+        });
+        assert!(client.collections_of("film", &AtomicBool::new(true)).is_err());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(ids(&client.collections_of("film", &GO_ON).unwrap()), ["c"]);
+        // what was learnt before a change of the library is not kept after it
+        let before = client.known().generation;
+        client.forget_catalogue();
+        client.learn(before, |known| known.collections = Some(Arc::default()));
+        assert!(client.known().collections.is_none());
+    }
+
+    #[test]
+    fn the_next_pages_of_a_playlist_need_no_request() {
+        let (client, asked) = server(|_| r#"{"Items":[{"Id":"a"},{"Id":"b"},{"Id":"c"}]}"#);
+        let list = Item { id: "p".into(), kind: "Playlist".into(), ..Default::default() };
+        let page = |start| {
+            let r = client.library(&list, &LibraryQuery::default(), start, 1).unwrap();
+            (r.items[0].id.clone(), r.total_record_count, asked.lock().unwrap().len())
+        };
+        assert_eq!(page(0), ("a".into(), 3, 1));
+        assert_eq!(page(1), ("b".into(), 3, 1));
+        assert_eq!(page(2), ("c".into(), 3, 1));
+        assert_eq!(page(0), ("a".into(), 3, 2)); // opened again
+        client.forget_playlist();
+        assert_eq!(page(1), ("b".into(), 3, 3));
+    }
+
+    #[test]
+    fn work_shared_between_threads_keeps_its_order_and_stops() {
+        let items: Vec<usize> = (0..50).collect();
+        let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let double = |i: &usize| {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            running.fetch_sub(1, Ordering::SeqCst);
+            i * 2
+        };
+        let done: Vec<usize> = parallel(4, &items, &GO_ON, double).into_iter().flatten().collect();
+        assert_eq!(done, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert!(most.load(Ordering::SeqCst) <= 4);
+        let stop = AtomicBool::new(false);
+        let done = parallel(1, &items, &stop, |i| {
+            if *i == 9 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(done.iter().flatten().count(), 10);
+        assert!(parallel(4, &[] as &[u8], &GO_ON, |_| ()).is_empty());
+    }
+
+    #[test]
+    fn a_file_is_warmed_up_by_a_few_megabytes() {
+        const M: u64 = 1 << 20;
+        let total = |zones: &[(u64, u64)]| zones.iter().map(|(a, b)| b - a + 1).sum::<u64>();
+        // 50 GB, 2 h, resumed halfway
+        let size = 50_000 * M;
+        let zones = warm_zones(size, 7200., 3600.);
+        assert_eq!(zones, [(0, M - 1), (size / 2 - 8 * M, size / 2 + 8 * M), (size - 4 * M, size - 1)]);
+        assert!(total(&zones) < 22 * M);
+        // 1 GB: from the start, no resume point; then resumed
+        let size = 1000 * M;
+        assert_eq!(warm_zones(size, 3600., 0.), [(0, M - 1), (size - 2 * M, size - 1)]);
+        assert_eq!(warm_zones(size, 0., 100.).len(), 2); // duration not known
+        assert_eq!(total(&warm_zones(size, 3600., 1800.)), 11 * M + 1);
+        // close to an end: never read twice
+        assert_eq!(warm_zones(size, 3600., 1.).len(), 2);
+        assert_eq!(warm_zones(size, 3600., 9999.).len(), 2);
+        // tiny, empty
+        assert_eq!(warm_zones(1000, 60., 30.), [(0, 999)]);
+        assert!(warm_zones(0, 60., 30.).is_empty());
+    }
+
+    #[test]
+    fn an_error_page_is_only_read_at_its_start() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            BufReader::new(stream.try_clone().unwrap()).lines().find(|l| l.as_ref().is_ok_and(|l| l.is_empty()));
+            // announced huge, and the rest never comes
+            write!(stream, "HTTP/1.1 500 Oops\r\nContent-Length: 99999999\r\n\r\n{}", "é".repeat(4096)).unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let start = std::time::Instant::now();
+        let e = Client::new(Session { server, ..Default::default() }).views().unwrap_err();
+        assert!(e.contains("500") && e.ends_with(&"é".repeat(200)), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -1329,7 +1701,29 @@ mod tests {
         let mut found = client.library(&library, &query, 0, 120).unwrap().items;
         found.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(ids(&found), ["a", "d"]);
+        // the files were not asked for again, until the library changes
+        let heavy = || asked.lock().unwrap().iter().filter(|t| t.contains("MediaSources")).count();
+        assert_eq!(heavy(), 2);
+        client.forget_catalogue();
+        client.library(&library, &query, 0, 120).unwrap();
+        assert_eq!(heavy(), 4);
+        assert!(client.library_until(&library, &query, 0, 120, &AtomicBool::new(true)).is_err());
         assert!(!asked.lock().unwrap().iter().any(|t| t.contains("sortBy=Random")));
+    }
+
+    #[test]
+    fn a_title_never_seen_has_its_files_looked_at() {
+        let (client, asked) = server(|_| {
+            r#"{"TotalRecordCount":2,"Items":[{"Id":"old"},
+                {"Id":"new","MediaSources":[{"MediaStreams":[{"Type":"Video","VideoRangeType":"HDR10"}]}]}]}"#
+        });
+        let library = Item { id: "lib".into(), collection_type: Some("movies".into()), ..Default::default() };
+        let old = HashMap::from([("old".to_string(), false)]);
+        client.known().hdr.insert("lib".into(), Arc::new(old));
+        let query = LibraryQuery { only_hdr: true, ..Default::default() };
+        let titles = || ids(&client.library(&library, &query, 0, 120).unwrap().items).join(",");
+        assert_eq!((titles(), asked.lock().unwrap().len()), ("new".into(), 2));
+        assert_eq!((titles(), asked.lock().unwrap().len()), ("new".into(), 3));
     }
 
     #[test]

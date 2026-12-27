@@ -20,11 +20,9 @@ pub fn load(current: &Session) -> Vec<Session> {
 
 pub fn save(list: &[Session]) {
     let Some(f) = file() else { return };
-    let _ = std::fs::create_dir_all(f.parent().unwrap());
     let Ok(text) = serde_json::to_string_pretty(list) else { return };
-    use std::io::Write;
-    if let Ok(mut out) = crate::paths::create_private(&f) {
-        let _ = out.write_all(text.as_bytes());
+    if let Err(e) = crate::prefs::write_atomic(&f, text.as_bytes()) {
+        eprintln!("Accounts not saved: {e}");
     }
 }
 

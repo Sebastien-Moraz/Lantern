@@ -3,6 +3,7 @@
 
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, white};
 
+use super::login::error_box;
 use super::{PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, secondary, section_title};
 use crate::browse::{Browser, Page};
 use crate::i18n::{count, decimal, tr};
@@ -275,6 +276,7 @@ impl Browser {
         let info = self
             .item_text(title, subtitle, facts, item.community_rating, item)
             .child(actions)
+            .children(self.action_error.clone().map(error_box))
             .children(left_text(item).map(|t| {
                 div()
                     .flex()
@@ -439,7 +441,10 @@ impl Browser {
             .child(self.favorite_button(series, cx))
             .children(trailer_button(series));
 
-        let info = self.item_text(series.name.clone(), None, facts, series.community_rating, series).child(actions);
+        let info = self
+            .item_text(series.name.clone(), None, facts, series.community_rating, series)
+            .child(actions)
+            .children(self.action_error.clone().map(error_box));
 
         let tabs = div().flex().border_b_1().border_color(c(LINE)).mb_2().children(seasons.iter().enumerate().map(
             |(i, s)| {
