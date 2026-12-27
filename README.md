@@ -68,9 +68,16 @@ adb install -r target/android-dist/Lantern-tv.apk
 
 Le mode développeur et le débogage doivent être activés sur la TV.
 
-`scripts/build-android-ffmpeg.sh` est un travail en cours, pas utile pour l'instant : il prépare des
-bibliothèques ffmpeg pour envoyer le Dolby et le DTS directement à un ampli, mais l'application ne les
-utilise pas encore. Le son est donc toujours décodé par l'appareil.
+Pour activer le passthrough Dolby / DTS (envoi direct à un ampli ou une barre de son via HDMI) ainsi
+que les filtres audio ffmpeg (normalisation du volume, renfort des dialogues, mode nuit sans mixage
+stéréo), lance d'abord :
+
+```sh
+scripts/build-android-ffmpeg.sh
+scripts/build-android.sh
+```
+
+Sans cette première étape, l'APK fonctionne normalement mais le son reste décodé par l'appareil.
 
 ## Raccourcis clavier
 

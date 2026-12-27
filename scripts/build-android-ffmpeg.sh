@@ -88,7 +88,7 @@ build() {
         --disable-muxers --disable-encoders --disable-devices --disable-filters \
         --disable-v4l2-m2m \
         --enable-muxer=spdif \
-        --enable-filter=acompressor,alimiter,pan,loudnorm,aformat,volume \
+        --enable-filter=abuffer,abuffersink,aresample,acompressor,alimiter,pan,loudnorm,aformat,volume \
         >"$build/configure.log" 2>&1
     make -j"$(nproc)" >"$build/make.log" 2>&1
 
@@ -104,7 +104,7 @@ build() {
             <(llvm-nm -D --undefined-only "$out/$abi/libavformat.so" "$out/$abi/libavfilter.so" |
                 awk '$1 == "U" {print $2}' | grep -E '^(av|ff_|sws|swr)' | sort -u) \
             <(llvm-nm -D --defined-only "$published"/libav*.so "$published"/libsw*.so \
-                "$out/$abi/libavformat.so" "$out/$abi/libavfilter.so" | awk 'NF == 3 {print $3}' | sort -u)
+                "$out/$abi/libavformat.so" "$out/$abi/libavfilter.so" | awk 'NF == 3 {print $3}' | sed 's/@@/@/' | sort -u)
     )
     if [ -n "$missing" ]; then
         echo "Symbols missing from the published libraries ($abi):" $missing

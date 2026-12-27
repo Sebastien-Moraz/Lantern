@@ -30,6 +30,26 @@ if [ ! -d "$sdk/platforms/android-37.2" ] || [ ! -d "$sdk/build-tools/36.0.0" ];
     "$sdk/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-37.2" "build-tools;36.0.0" >/dev/null
 fi
 
+# Dolby / DTS passthrough and audio filters: optional, see scripts/build-android-ffmpeg.sh
+# (the same test as in android/app/build.gradle.kts)
+ffmpeg="$root/target/android-ffmpeg/jniLibs"
+custom=yes
+for abi in arm64-v8a armeabi-v7a; do
+    for lib in libavformat.so libavfilter.so; do
+        [ -f "$ffmpeg/$abi/$lib" ] || custom=no
+    done
+done
+if [ "$custom" = yes ]; then
+    echo "Custom ffmpeg: bundled (Dolby / DTS passthrough, audio filters), from $ffmpeg"
+    # ffmpeg converts between its filters with "aresample": without it none of them starts
+    for abi in arm64-v8a armeabi-v7a; do
+        grep -qa "Resample audio data" "$ffmpeg/$abi/libavfilter.so" ||
+            echo "Warning: libavfilter.so ($abi) has no aresample filter, the audio filters will not work" >&2
+    done
+else
+    echo "Custom ffmpeg: not bundled, no passthrough nor audio filters (optional: scripts/build-android-ffmpeg.sh)"
+fi
+
 cd "$root/android"
 echo "sdk.dir=$sdk" > local.properties
 ./gradlew :app:assembleRelease
