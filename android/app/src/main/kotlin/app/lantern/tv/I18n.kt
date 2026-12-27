@@ -62,6 +62,12 @@ fun episodeCount(n: Int): String = counted(n, "épisode", "épisodes", "episode"
 fun unwatchedCount(n: Int): String = counted(n, "non vu", "non vus", "unwatched", "unwatched")
 fun channelCount(n: String): String = tr("$n canaux", "$n channels")
 
+/** Title of the lines found by a search. */
+fun quotesLabel(): String = tr("Répliques", "Quotes")
+
+/** A line of a film between the quotation marks of the language. */
+fun quoted(line: String): String = tr("« $line »", "“$line”")
+
 /** Name of an audio or subtitle language. */
 fun langLabel(lang: Lang): String = when (lang) {
     Lang.French -> tr("Français", "French")

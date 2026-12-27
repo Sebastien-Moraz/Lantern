@@ -327,9 +327,9 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
         decode(call("GET", path, query.toList()))
 
     /** Off the main thread: a record with all its fields takes a moment to read on a TV box. */
-    private suspend inline fun <reified T> decode(text: String): T = withContext(Dispatchers.Default) {
+    private suspend inline fun <reified T> decode(text: String, json: Json = JSON): T = withContext(Dispatchers.Default) {
         try {
-            JSON.decodeFromString<T>(text)
+            json.decodeFromString<T>(text)
         } catch (e: Exception) {
             throw JellyfinException(tr("réponse illisible du serveur", "unreadable answer from the server"))
         }
@@ -638,6 +638,29 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
         "/Persons",
         "searchTerm" to term, "limit" to "$limit", "userId" to user,
     ).items.distinctBy { it.id }.map { Person(id = it.id, name = it.name, kind = it.kind, primaryImageTag = it.imageTags["Primary"]) }
+
+    /**
+     * What the Lantern plugin of the server offers; `null` without the plugin. Throws only when
+     * the server could not say (unreachable, starting): worth asking again later.
+     */
+    suspend fun lanternCapabilities(): LanternCapabilities? {
+        val text = try {
+            call("GET", "/Lantern/Capabilities")
+        } catch (e: JellyfinException) {
+            if (e.code == null || e.code >= 500) throw e
+            return null
+        }
+        return try {
+            decode<LanternCapabilities>(text, PLUGIN_JSON)
+        } catch (e: JellyfinException) {
+            null // (something else answers at this address)
+        }
+    }
+
+    /** Lines of the films and episodes holding `query` (only with the plugin). */
+    suspend fun searchQuotes(query: String, limit: Int): List<Quote> =
+        decode<QuotesResult>(call("GET", "/Lantern/Quotes", listOf("query" to query, "limit" to "$limit")), PLUGIN_JSON)
+            .items.filter { it.itemId.isNotEmpty() && it.text.isNotBlank() }.distinctBy { it.key }
 
     /** Titles close to `itemId`, films and series alike. */
     suspend fun similar(itemId: String, limit: Int): List<Item> = get<ItemsResult>(

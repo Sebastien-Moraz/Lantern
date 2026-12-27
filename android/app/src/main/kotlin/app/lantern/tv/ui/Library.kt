@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -77,8 +78,12 @@ import app.lantern.tv.genreLabel
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.LibraryQuery
 import app.lantern.tv.jellyfin.QueryFilters
+import app.lantern.tv.jellyfin.Quote
 import app.lantern.tv.jellyfin.Sort
 import app.lantern.tv.jellyfin.decadeLabel
+import app.lantern.tv.jellyfin.sameId
+import app.lantern.tv.quoted
+import app.lantern.tv.quotesLabel
 import app.lantern.tv.titleCount
 import app.lantern.tv.tr
 import kotlinx.coroutines.coroutineScope
@@ -651,17 +656,101 @@ private fun PeopleRow(screen: SearchScreen) {
     }
 }
 
+/** Row of the lines of films and episodes found by a search, above the titles. */
+@Composable
+private fun QuotesRow(screen: SearchScreen) {
+    Column(Modifier.padding(bottom = 6.dp)) {
+        SectionTitle(quotesLabel(), Modifier.padding(bottom = 12.dp))
+        MinimalScroll(top = 8.dp, bottom = 8.dp) {
+            LazyRow(state = screen.quoteRow, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                items(screen.quotes, key = { it.key }) { quote ->
+                    QuoteCard(quote, screen.quoteItems[quote.itemId], Modifier.screenFocus(screen, "quote|${quote.key}")) { App.openQuote(quote) }
+                }
+            }
+        }
+    }
+}
+
+/** Picture of the title (`item`, once known) with the time of the line, then the line and where it is from. */
+@Composable
+private fun QuoteCard(quote: Quote, item: Item?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    val url = remember(item) { item?.let { App.client.landscapeUrl(it) } }
+    // (not enlarged: the row would cut the edges of the first card)
+    Focusable(onClick, modifier, shape, scale = 1f, clipContent = false) { focused ->
+        Row(
+            Modifier.width(QUOTE_W).background(if (focused) S3 else S1, shape).padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(QUOTE_IMAGE_W, QUOTE_IMAGE_W * 9 / 16)) {
+                CardImage(url)
+                Box(
+                    Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                        .background(Color(0xCC000000), RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Txt(quote.timecode, size = 11.sp, weight = FontWeight.Bold, maxLines = 1)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Txt(quoted(quote.line), size = 14.sp, weight = FontWeight.SemiBold, maxLines = 2, lineHeight = 18.sp)
+                Txt(quote.title, size = 12.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
+                quote.seriesName?.let { Txt(it, size = 12.sp, color = if (focused) T2 else T3, maxLines = 1) }
+            }
+        }
+    }
+}
+
+private val QUOTE_W = 380.dp
+private val QUOTE_IMAGE_W = 152.dp
+
+/** Lines asked for by a search. */
+private const val QUOTES = 16
+
+/**
+ * The lines holding `term`, then the pictures of their titles. An extra of the page: without
+ * the plugin, or when it fails, there is nothing to see. `again`: same text as the last time.
+ */
+private suspend fun searchQuotes(screen: SearchScreen, term: String, again: Boolean) {
+    val client = App.client
+    val quotes = try {
+        if (App.hasQuotes()) client.searchQuotes(term, QUOTES) else emptyList()
+    } catch (e: JellyfinException) {
+        // (those of the previous text would pass for this one's)
+        if (again) screen.quotes else emptyList()
+    }
+    screen.quotes = quotes
+    if (quotes.isEmpty()) return
+    if (!again) {
+        screen.quoteRow.requestScrollToItem(0)
+        // (the grid holds on to its first poster: the row above it would stay hidden. Not
+        // once the user has gone down to the results: they would move under the focus)
+        if (screen.focusKey == "field") screen.grid.requestScrollToItem(0)
+    }
+    val ids = quotes.map { it.itemId }.distinct()
+    val items = try {
+        client.items(ids)
+    } catch (e: JellyfinException) {
+        return // (the lines are there, without their pictures)
+    }
+    screen.quoteItems = ids.mapNotNull { id -> items.firstOrNull { sameId(it.id, id) }?.let { id to it } }.toMap()
+}
+
 @Composable
 fun Search(screen: SearchScreen) {
     var failure by remember { mutableStateOf<String?>(null) }
     var retry by remember { mutableIntStateOf(0) }
     val field = remember { FocusRequester() }
+    // (asked while the user types: the first search does not wait for the answer)
+    LaunchedEffect(Unit) { App.hasQuotes() }
     // the search starts once typing pauses
     LaunchedEffect(screen.term, retry) {
         val term = screen.term.trim()
         if (term.length < 2) {
             screen.results = emptyList()
             screen.people = emptyList()
+            screen.quotes = emptyList()
+            screen.quoteItems = emptyMap()
             screen.searched = ""
             screen.searching = false
             failure = null
@@ -673,7 +762,7 @@ fun Search(screen: SearchScreen) {
         // (page shown again: same text, it keeps its scroll position)
         val again = screen.searched == term
         screen.searched = term
-        // titles and people, each shown as soon as it arrives
+        // titles, people and lines, each shown as soon as it arrives
         coroutineScope {
             launch {
                 attempt({
@@ -695,6 +784,7 @@ fun Search(screen: SearchScreen) {
                     if (!again) screen.grid.requestScrollToItem(0)
                 }
             }
+            launch { searchQuotes(screen, term, again) }
         }
         screen.searching = false
     }
@@ -729,11 +819,12 @@ fun Search(screen: SearchScreen) {
             }
             when {
                 // (the results appear while typing: the focus stays in the field)
-                screen.results.isNotEmpty() || screen.people.isNotEmpty() ->
+                screen.results.isNotEmpty() || screen.people.isNotEmpty() || screen.quotes.isNotEmpty() ->
                     PosterGrid(screen, screen.grid, screen.results, takesFocus = false, withKind = true) {
                         // (titles or people only: the other request failed)
                         if (failure != null) fullLine("failure") { Box(Modifier.padding(bottom = 16.dp)) { retryButton() } }
                         if (screen.people.isNotEmpty()) fullLine("people") { PeopleRow(screen) }
+                        if (screen.quotes.isNotEmpty()) fullLine("quotes") { QuotesRow(screen) }
                     }
                 screen.searching -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
                 failure != null -> Box(Modifier.fillMaxSize().padding(top = 40.dp), Alignment.TopCenter) { retryButton() }

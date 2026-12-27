@@ -20,6 +20,7 @@ import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.jellyfin.PendingStop
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
+import app.lantern.tv.jellyfin.Quote
 import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Session
 import app.lantern.tv.jellyfin.SyncPlayGroup
@@ -35,8 +36,10 @@ import app.lantern.tv.jellyfin.withPending
 import app.lantern.tv.jellyfin.withoutAccount
 import app.lantern.tv.player.Sound
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -149,6 +152,13 @@ class SearchScreen : Screen() {
     var term by mutableStateOf("")
     var results by mutableStateOf<List<Item>>(emptyList())
     var people by mutableStateOf<List<app.lantern.tv.jellyfin.Person>>(emptyList())
+
+    /** Lines of the films and episodes (always empty without the Lantern plugin). */
+    var quotes by mutableStateOf<List<Quote>>(emptyList())
+
+    /** The titles these lines are from, by id: their pictures. */
+    var quoteItems by mutableStateOf<Map<String, Item>>(emptyMap())
+    val quoteRow = LazyListState()
 
     /** Text the results are for: another one brings the page back to its top. */
     var searched = ""
@@ -472,6 +482,7 @@ object App {
         client = c
         views = emptyList()
         carry = null
+        quotesProbe = null
         save(c.session)
         // (the home page of the new account fills the TV's row again)
         if (changed) scope.launch { WatchNext.clear(context) }
@@ -480,6 +491,30 @@ object App {
             stack += HomeScreen()
         }
     }
+
+    /** Whether the server can search the lines; `null` when it could not say. */
+    private var quotesProbe: Deferred<Boolean?>? = null
+
+    /**
+     * Can the server search the lines of its films (Lantern plugin)? Asked once per session,
+     * again only if the server could not be reached. (main thread)
+     */
+    suspend fun hasQuotes(): Boolean {
+        val c = client
+        val probe = quotesProbe ?: scope.async {
+            try {
+                c.lanternCapabilities()?.quotes == true
+            } catch (e: JellyfinException) {
+                null
+            }
+        }.also { quotesProbe = it }
+        val answer = probe.await()
+        if (answer == null && quotesProbe === probe) quotesProbe = null
+        return answer == true
+    }
+
+    /** Plays the title of a line, from just before it is said. */
+    fun openQuote(quote: Quote) = open(PlayerScreen(quote.itemId, quote.playFrom))
 
     private fun save(session: Session) {
         accounts = accounts.withAccount(session)
