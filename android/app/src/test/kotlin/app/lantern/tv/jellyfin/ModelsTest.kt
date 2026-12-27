@@ -24,6 +24,18 @@ class ModelsTest {
     }
 
     @Test
+    fun `the favorite mark is read, and changed without touching the rest`() {
+        val item = JSON.decodeFromString<Item>("""{"Id":"f","UserData":{"Played":true,"IsFavorite":true}}""")
+        assertTrue(item.favorite)
+        val removed = item.withFavorite(false)
+        assertFalse(removed.favorite)
+        assertTrue(removed.played)
+        // an item that came without user data
+        assertFalse(Item().favorite)
+        assertTrue(Item().withFavorite(true).favorite)
+    }
+
+    @Test
     fun `the cast has actors first, then directors, each person once`() {
         val item = Item(
             people = listOf(

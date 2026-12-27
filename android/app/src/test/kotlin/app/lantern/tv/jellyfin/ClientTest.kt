@@ -108,6 +108,38 @@ class ClientTest {
     }
 
     @Test
+    fun `favorites are set and removed`() = runBlocking {
+        for ((favorite, method) in listOf(true to "POST", false to "DELETE")) {
+            answer("{}")
+            client.setFavorite("i", favorite)
+            val request = server.takeRequest()
+            assertEquals(method, request.method)
+            assertEquals("/UserFavoriteItems/i?userId=user1", request.target)
+        }
+    }
+
+    @Test
+    fun `favorite films and series are listed`() = runBlocking {
+        answer("""{"Items":[{"Id":"a","UserData":{"IsFavorite":true}}]}""")
+        assertTrue(client.favorites(16).single().favorite)
+        val url = server.takeRequest().url
+        assertEquals("/Items", url.encodedPath)
+        val expected = mapOf("isFavorite" to "true", "includeItemTypes" to "Movie,Series", "recursive" to "true", "limit" to "16")
+        for ((name, value) in expected) assertEquals(value, url.queryParameter(name))
+    }
+
+    @Test
+    fun `a library is filtered on favorites only when asked`() = runBlocking {
+        for ((favorites, sent) in listOf(true to "true", false to null)) {
+            answer("""{"Items":[]}""")
+            client.library(Item(id = "lib"), 0, 10, LibraryQuery(favorites = favorites))
+            val url = server.takeRequest().url
+            assertEquals("lib", url.queryParameter("parentId"))
+            assertEquals(sent, url.queryParameter("isFavorite"))
+        }
+    }
+
+    @Test
     fun `search covers films, series and episodes`() = runBlocking {
         answer("""{"Items":[]}""")
         client.search("lost", 60)

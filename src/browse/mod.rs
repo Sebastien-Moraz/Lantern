@@ -93,6 +93,7 @@ struct Home {
     views: Vec<Item>,
     resume: Vec<Item>,
     next_up: Vec<Item>,
+    favorites: Vec<Item>,
     /// Recently added, per library.
     latest: Vec<(Item, Vec<Item>)>,
     /// Number of titles per library (sidebar navigation).
@@ -158,6 +159,8 @@ pub struct Browser {
     images: ImageCache,
     /// Items (or picked versions) whose file has already been "warmed up" on the server (`warm`).
     warmed: std::collections::HashSet<String>,
+    /// Items whose favorite mark is on its way to the server (`set_favorite`).
+    favoriting: std::collections::HashSet<String>,
     /// The warm-up under way and what stops it.
     warming: Option<(String, Arc<AtomicBool>)>,
     /// Hovered card (warm-up after a short delay).
@@ -305,6 +308,7 @@ impl Browser {
             live_pending: false,
             drag_over: false,
             warmed: Default::default(),
+            favoriting: Default::default(),
             warming: None,
             hovered: None,
             _subs: subs,
@@ -546,6 +550,7 @@ impl Browser {
         self.nav_gen += 1;
         self.retry_at = None;
         self.live_pending = false;
+        self.favoriting.clear();
         self.images.cancel_pending();
         self.images.set_client(Some(client.clone()));
         self.live = Some(crate::jellyfin::live::Live::start(client.session()));
@@ -654,6 +659,7 @@ impl Browser {
                 std::thread::scope(|s| {
                     let resume = s.spawn(|| c.resume(20));
                     let next_up = s.spawn(|| c.next_up(20));
+                    let favorites = s.spawn(|| c.favorites(20));
                     let views = c.views()?;
                     let (latest, counts) = std::thread::scope(|s| {
                         let c = &c;
@@ -673,7 +679,8 @@ impl Browser {
                     });
                     let resume = resume.join().map_err(|_| "requête interrompue")??;
                     let next_up = next_up.join().ok().and_then(|r| r.ok()).unwrap_or_default();
-                    Ok(Home { views, resume, next_up, latest, counts, loaded: true, error: None })
+                    let favorites = favorites.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+                    Ok(Home { views, resume, next_up, favorites, latest, counts, loaded: true, error: None })
                 })
             },
             move |this, r, cx| match r {
@@ -722,12 +729,7 @@ impl Browser {
         }
         self.refreshed_at = std::time::Instant::now();
         self.load_home_with(true, cx);
-        // the grids, even under another page: only what they show is loaded again
-        for page in &mut self.stack {
-            if let Page::Library { items, stale, .. } = page {
-                *stale = (0..items.len().div_ceil(PAGE as usize)).collect();
-            }
-        }
+        self.mark_grids_stale();
         cx.notify();
         match self.stack.last() {
             Some(Page::Library { items, .. }) if items.is_empty() => self.reload_library(cx),
@@ -816,6 +818,16 @@ impl Browser {
         self.stack.push(page);
         self.reset_page_scroll();
         cx.notify();
+    }
+
+    /// The grids, even under another page, date from before a change of the catalogue: only
+    /// what they show is loaded again.
+    fn mark_grids_stale(&mut self) {
+        for page in &mut self.stack {
+            if let Page::Library { items, stale, .. } = page {
+                *stale = (0..items.len().div_ceil(PAGE as usize)).collect();
+            }
+        }
     }
 
     /// Previous page. Returns `false` if we were already on the home.
@@ -1261,6 +1273,43 @@ impl Browser {
                 this.load_home(cx);
             },
         );
+    }
+
+    /// Adds an item to the favorites, or removes it: shown at once, undone if the server
+    /// refuses.
+    fn set_favorite(&mut self, id: String, favorite: bool, cx: &mut Context<Self>) {
+        // one request at a time per item: two could reach the server in the wrong order
+        if !self.favoriting.insert(id.clone()) {
+            return;
+        }
+        self.show_favorite(&id, favorite);
+        cx.notify();
+        let item_id = id.clone();
+        self.fetch(
+            false,
+            cx,
+            move |c| c.set_favorite(&item_id, favorite),
+            move |this, r, cx| {
+                this.favoriting.remove(&id);
+                // (also when it worked: a refresh under way may have brought the old mark back)
+                this.show_favorite(&id, if r.is_ok() { favorite } else { !favorite });
+                if r.is_ok() {
+                    this.mark_grids_stale();
+                    this.load_home_with(true, cx);
+                }
+            },
+        );
+    }
+
+    /// Favorite mark of an item, on the pages open on it.
+    fn show_favorite(&mut self, id: &str, favorite: bool) {
+        for page in &mut self.stack {
+            if let Page::Detail { item, .. } | Page::Series { series: item, .. } = page
+                && item.id == id
+            {
+                item.user_data.get_or_insert_default().is_favorite = favorite;
+            }
+        }
     }
 
     // ------------------------------------------------------------ sidebar navigation

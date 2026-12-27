@@ -422,6 +422,9 @@ impl Item {
     pub fn played(&self) -> bool {
         self.user_data.as_ref().is_some_and(|u| u.played)
     }
+    pub fn favorite(&self) -> bool {
+        self.user_data.as_ref().is_some_and(|u| u.is_favorite)
+    }
     /// Progress 0..1 if playback has started.
     pub fn progress(&self) -> Option<f32> {
         let pct = self.user_data.as_ref()?.played_percentage?;
@@ -479,6 +482,7 @@ pub struct LibraryQuery {
     /// Opposite of the natural direction (name: A→Z; date and year: most recent first).
     pub reversed: bool,
     pub unplayed_only: bool,
+    pub favorites_only: bool,
     pub genre: Option<String>,
 }
 

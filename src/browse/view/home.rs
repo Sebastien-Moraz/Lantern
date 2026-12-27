@@ -1,5 +1,5 @@
 //! Home: "Resume" header (the last started item), then the Resume,
-//! Next Up and Recently Added rows. Skeletons while loading.
+//! Next Up, Favorites and Recently Added rows. Skeletons while loading.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, white};
 
@@ -35,6 +35,8 @@ impl Browser {
         rows.extend(self.row("resume", "Reprendre".into(), &self.home.resume, true, None, visible, cx));
         let visible = on_screen(true, &self.home.next_up);
         rows.extend(self.row("nextup", "À suivre".into(), &self.home.next_up, true, None, visible, cx));
+        let visible = on_screen(false, &self.home.favorites);
+        rows.extend(self.row("favorites", "Favoris".into(), &self.home.favorites, false, None, visible, cx));
         for (lib, items) in &self.home.latest {
             let key = format!("latest-{}", lib.id);
             let visible = on_screen(false, items);

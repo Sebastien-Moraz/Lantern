@@ -17,6 +17,7 @@ pub enum Icon {
     Film,
     Tv,
     Star,
+    Heart,
     Folder,
     Play,
     Pause,
@@ -72,6 +73,7 @@ impl Icon {
             }
             Icon::Tv => r##"<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>"##,
             Icon::Star => r##"<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.5 9.7l5.9-.8z"/>"##,
+            Icon::Heart => r##"<path d="M12 19.5l-7-6.8a4.4 4.4 0 0 1 6.2-6.2l.8.8.8-.8a4.4 4.4 0 0 1 6.2 6.2z"/>"##,
             Icon::Folder => {
                 r##"<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"##
             }
@@ -149,6 +151,7 @@ impl Icon {
         Icon::Film,
         Icon::Tv,
         Icon::Star,
+        Icon::Heart,
         Icon::Folder,
         Icon::Play,
         Icon::Pause,

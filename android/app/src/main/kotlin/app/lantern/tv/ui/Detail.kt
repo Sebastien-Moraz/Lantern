@@ -328,6 +328,28 @@ private fun facts(screen: DetailScreen, item: Item): List<String> = buildList {
     }
 }
 
+/**
+ * Adds the item of the page to the favorites, or removes it: shown at once, undone if the
+ * server refuses. Sent from the app's scope: leaving the page at once does not lose it.
+ */
+private fun toggleFavorite(screen: DetailScreen, item: Item) {
+    // one request at a time: two could reach the server in the wrong order
+    if (screen.favoriting) return
+    screen.favoriting = true
+    val favorite = !item.favorite
+    screen.item = item.withFavorite(favorite)
+    App.scope.launch {
+        try {
+            attempt({ screen.item = screen.item?.withFavorite(!favorite) }) {
+                App.client.setFavorite(item.id, favorite)
+                catalogueVersion++
+            }
+        } finally {
+            screen.favoriting = false
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Actions(screen: DetailScreen, item: Item) {
@@ -392,6 +414,12 @@ private fun Actions(screen: DetailScreen, item: Item) {
                 icon = Icon.Check,
             )
         }
+        PillButton(
+            if (item.favorite) "Retirer des favoris" else "Favori",
+            { toggleFavorite(screen, item) },
+            Modifier.screenFocus(screen, "favorite"),
+            icon = Icon.Heart,
+        )
         item.trailerUrl(french = App.prefs.audio == Lang.French)?.let { url ->
             PillButton("Bande-annonce", { openTrailer(context, url) }, Modifier.screenFocus(screen, "trailer"), icon = Icon.Film)
         }

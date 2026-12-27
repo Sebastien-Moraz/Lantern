@@ -317,7 +317,7 @@ fun Library(screen: LibraryScreen) {
     }
 }
 
-/** Sort (name, date added, year, direction), unwatched only, then the genres. */
+/** Sort (name, date added, year, direction), unwatched only, favorites only, then the genres. */
 @Composable
 private fun Toolbar(screen: LibraryScreen) {
     val q = screen.query
@@ -345,6 +345,7 @@ private fun Toolbar(screen: LibraryScreen) {
             Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
             Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(22.dp).background(LINE))
             Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
+            Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, Modifier.screenFocus(screen, "favorites"), icon = Icon.Heart)
         }
         if (screen.genres.isNotEmpty()) {
             MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(

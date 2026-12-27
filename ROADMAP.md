@@ -4,7 +4,6 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 
 ## 1. Fonctionnalités Jellyfin (ordinateur & Android TV)
 
-- **Favoris** : bouton favori sur les fiches (le champ `is_favorite` est déjà désérialisé), filtre « Favoris » en bibliothèque et/ou section dédiée.
 - **Choix de version (`MediaSources` multiples)** : permettre de sélectionner une version lorsqu'un film possède plusieurs fichiers (ex. 4K / 1080p, Director's Cut / Theatrical) au lieu de prendre systématiquement `media_sources.first()`.
 - **Sagas / Collections liées et Playlists** : affichage de la collection sur la fiche d'un film, accès et gestion des playlists (actuellement masquées de la navigation).
 - **Recherche et filtres avancés** :

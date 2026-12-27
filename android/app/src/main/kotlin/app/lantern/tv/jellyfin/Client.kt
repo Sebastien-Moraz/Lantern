@@ -245,6 +245,13 @@ class Client(val session: Session) {
         "userId" to user, "parentId" to libraryId, "limit" to "$limit", "fields" to HOME_FIELDS,
     )
 
+    /** The user's favorite films and series, by name. */
+    suspend fun favorites(limit: Int): List<Item> = get<ItemsResult>(
+        "/Items",
+        "userId" to user, "isFavorite" to "true", "includeItemTypes" to "Movie,Series", "recursive" to "true",
+        "sortBy" to "SortName", "sortOrder" to "Ascending", "limit" to "$limit", "fields" to HOME_FIELDS,
+    ).items
+
     /** Item types listed in a library. */
     private fun libraryTypes(library: Item) = when (library.collectionType) {
         "movies" -> "Movie"
@@ -268,6 +275,7 @@ class Client(val session: Session) {
             "fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
         )
         if (query.unplayed) params += "isPlayed" to "false"
+        if (query.favorites) params += "isFavorite" to "true"
         query.genre?.let { genre ->
             // genre rebuilt from tags: any of its tags (Jellyfin reads "|" as "or")
             val tags = TAG_GENRES[genre]?.takeIf { types == "Series" }
@@ -348,6 +356,11 @@ class Client(val session: Session) {
 
     suspend fun setPlayed(itemId: String, played: Boolean) {
         call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user))
+    }
+
+    /** Adds an item to the user's favorites, or removes it. */
+    suspend fun setFavorite(itemId: String, favorite: Boolean) {
+        call(if (favorite) "POST" else "DELETE", "/UserFavoriteItems/$itemId", listOf("userId" to user))
     }
 
     // ------------------------------------------------------------ images

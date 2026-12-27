@@ -84,6 +84,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var item by mutableStateOf<Item?>(null)
     /** Version picked by hand (id of its `MediaSource`); `null`: the first one. */
     var sourceId by mutableStateOf<String?>(null)
+    /** The favorite mark is on its way to the server. */
+    var favoriting = false
     var error by mutableStateOf<String?>(null)
     var seasons by mutableStateOf<List<Item>>(emptyList())
     var season by mutableStateOf<String?>(null)

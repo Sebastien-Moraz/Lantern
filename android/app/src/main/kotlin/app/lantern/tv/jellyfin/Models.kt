@@ -32,6 +32,7 @@ data class UserData(
     val playedPercentage: Double? = null,
     val played: Boolean = false,
     val unplayedItemCount: Int? = null,
+    val isFavorite: Boolean = false,
 )
 
 @Serializable
@@ -290,6 +291,10 @@ data class Item(
     /** Resume position in seconds (0 if nothing to resume). */
     val resumeSecs: Double get() = (userData?.playbackPositionTicks ?: 0) / TICKS_PER_SEC
     val played: Boolean get() = userData?.played == true
+    val favorite: Boolean get() = userData?.isFavorite == true
+
+    /** The same item, marked as a favorite or not. */
+    fun withFavorite(favorite: Boolean) = copy(userData = (userData ?: UserData()).copy(isFavorite = favorite))
 
     /** Progress 0..1 if playback has started. */
     val progress: Float? get() = userData?.playedPercentage?.takeIf { it > 0 }?.let { (it / 100).toFloat() }
@@ -341,6 +346,7 @@ data class LibraryQuery(
     val sort: Sort = Sort.Name,
     val reversed: Boolean = false,
     val unplayed: Boolean = false,
+    val favorites: Boolean = false,
     val genre: String? = null,
 )
 

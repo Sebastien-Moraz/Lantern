@@ -183,6 +183,13 @@ impl Browser {
             }))
     }
 
+    fn favorite_button(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (id, favorite) = (item.id.clone(), item.favorite());
+        let label = if favorite { "Retirer des favoris" } else { "Favori" };
+        button("favorite", Btn::Ghost, Some(Icon::Heart), label)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(id.clone(), !favorite, cx)))
+    }
+
     // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -242,6 +249,7 @@ impl Browser {
                 button("played", Btn::Ghost, Some(Icon::Check), if played { "Marquer non vu" } else { "Marquer vu" })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
             )
+            .child(self.favorite_button(item, cx))
             .children(trailer_button(item));
 
         let info = self
@@ -376,6 +384,7 @@ impl Browser {
         let actions = div()
             .mt_1()
             .flex()
+            .flex_wrap()
             .gap(px(10.))
             .children(next.zip(resume_label).map(|(n, label)| {
                 let at = at(&n);
@@ -391,6 +400,7 @@ impl Browser {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(s.id.clone(), !season_played, cx)))
             }))
+            .child(self.favorite_button(series, cx))
             .children(trailer_button(series));
 
         let info = self.item_text(series.name.clone(), None, facts, series.community_rating, series).child(actions);

@@ -243,6 +243,13 @@ impl Client {
         Self::check(&mut resp, path)
     }
 
+    /// DELETE with no response expected; `what` names it in an error.
+    fn delete(&self, path: &str, what: &str) -> Result<()> {
+        let req = self.0.agent.delete(self.url(path)).header("Authorization", self.auth_header());
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        Self::check(&mut resp, what)
+    }
+
     /// Raw bytes (images).
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let mut req = self.0.agent.get(url);
@@ -321,6 +328,22 @@ impl Client {
         self.get_json("/Items/Latest", &q)
     }
 
+    /// The user's favorite films and series, by name.
+    pub fn favorites(&self, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [
+            ("userId", self.user()),
+            ("isFavorite", "true"),
+            ("includeItemTypes", "Movie,Series"),
+            ("recursive", "true"),
+            ("sortBy", "SortName"),
+            ("sortOrder", "Ascending"),
+            ("limit", &limit),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
+    }
+
     /// Contents of a library: films or series, sorted by name.
     pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
         let (sort_by, natural_ascending) = match query.sort {
@@ -344,6 +367,9 @@ impl Client {
         ];
         if query.unplayed_only {
             q.push(("isPlayed", "false"));
+        }
+        if query.favorites_only {
+            q.push(("isFavorite", "true"));
         }
         let tags;
         if let Some(g) = query.genre.as_deref() {
@@ -477,18 +503,13 @@ impl Client {
 
     pub fn set_played(&self, item_id: &str, played: bool) -> Result<()> {
         let path = format!("/UserPlayedItems/{item_id}?userId={}", self.user());
-        if played {
-            self.post(&path, None)
-        } else {
-            let mut resp = self
-                .0
-                .agent
-                .delete(self.url(&path))
-                .header("Authorization", self.auth_header())
-                .call()
-                .map_err(|e| e.to_string())?;
-            Self::check(&mut resp, "non vu")
-        }
+        if played { self.post(&path, None) } else { self.delete(&path, "non vu") }
+    }
+
+    /// Adds an item to the user's favorites, or removes it.
+    pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
+        let path = format!("/UserFavoriteItems/{item_id}?userId={}", self.user());
+        if favorite { self.post(&path, None) } else { self.delete(&path, "favori") }
     }
 
     /// The signed-in user, as the server knows it now.
@@ -730,6 +751,59 @@ pub(crate) fn authorization(s: &Session) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// First line of the request `call` sends ("GET /path HTTP/1.1"), which a pretend
+    /// server answers with `body`.
+    fn request_line<R>(body: &'static str, call: impl FnOnce(&Client) -> Result<R>) -> (String, R) {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let session = Session {
+            server: format!("http://{}", server.local_addr().unwrap()),
+            user_id: "user1".into(),
+            ..Default::default()
+        };
+        let answered = std::thread::spawn(move || {
+            let mut stream = server.accept().unwrap().0;
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map(|l| l.unwrap());
+            let first = lines.next().unwrap();
+            lines.find(|l| l.is_empty()); // (end of the headers)
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .unwrap();
+            first
+        });
+        let r = call(&Client::new(session)).unwrap();
+        (answered.join().unwrap(), r)
+    }
+
+    #[test]
+    fn favorites_are_set_and_removed() {
+        let (line, _) = request_line("{}", |c| c.set_favorite("i", true));
+        assert_eq!(line, "POST /UserFavoriteItems/i?userId=user1 HTTP/1.1");
+        let (line, _) = request_line("{}", |c| c.set_favorite("i", false));
+        assert_eq!(line, "DELETE /UserFavoriteItems/i?userId=user1 HTTP/1.1");
+    }
+
+    #[test]
+    fn favorite_films_and_series_are_listed() {
+        let body = r#"{"Items":[{"Id":"a","UserData":{"IsFavorite":true}},{"Id":"b"}]}"#;
+        let (line, items) = request_line(body, |c| c.favorites(20));
+        for param in ["isFavorite=true", "recursive=true", "limit=20", "userId=user1"] {
+            assert!(line.contains(param), "{line}");
+        }
+        assert!(line.contains("includeItemTypes=Movie,Series") || line.contains("includeItemTypes=Movie%2CSeries"));
+        assert_eq!(items.iter().map(|i| i.favorite()).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn a_library_is_filtered_on_favorites_only_when_asked() {
+        let lib = Item { id: "lib".into(), ..Default::default() };
+        for favorites_only in [true, false] {
+            let query = LibraryQuery { favorites_only, ..Default::default() };
+            let (line, _) = request_line(r#"{"Items":[]}"#, |c| c.library(&lib, &query, 0, 10));
+            assert!(line.contains("parentId=lib"), "{line}");
+            assert_eq!(line.contains("isFavorite=true"), favorites_only, "{line}");
+        }
+    }
 
     #[test]
     fn the_avatar_is_on_the_accounts_server_with_its_tag() {

@@ -1,5 +1,5 @@
-// Home page: the side navigation, then rows of cards ("Reprendre", "À suivre", latest
-// additions). The upper part of the screen describes the card that has the focus, over
+// Home page: the side navigation, then rows of cards ("Reprendre", "À suivre", favorites,
+// latest additions). The upper part of the screen describes the card that has the focus, over
 // its backdrop.
 package app.lantern.tv.ui
 
@@ -70,11 +70,13 @@ private suspend fun loadHome(): HomeData = coroutineScope {
     val views = async { client.views() }
     val resume = async { client.resume(12) }
     val nextUp = async { client.nextUp(12) }
+    val favorites = async { client.favorites(16) }
     val libraries = views.await().filter { it.collectionType in setOf("movies", "tvshows") }
     val latest = libraries.map { lib -> lib to async { client.latest(lib.id, 16) } }
     val rows = buildList {
         add(HomeRow("resume", "Reprendre", resume.await(), landscape = true))
         add(HomeRow("nextup", "À suivre", nextUp.await(), landscape = true))
+        add(HomeRow("favorites", "Favoris", favorites.await(), landscape = false))
         for ((lib, items) in latest) {
             add(HomeRow("latest-${lib.id}", "Ajouts récents — ${lib.name}", items.await(), landscape = false))
         }
@@ -230,6 +232,7 @@ private fun Backdrop(item: Item?) {
 private fun overline(row: HomeRow): String = when {
     row.key == "resume" -> "Reprendre"
     row.key == "nextup" -> "À suivre"
+    row.key == "favorites" -> "Favori"
     else -> "Ajout récent · " + row.title.substringAfter("— ")
 }
 

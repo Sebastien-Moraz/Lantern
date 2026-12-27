@@ -1,5 +1,5 @@
 //! Library: title and number of titles, sort (name, date added, year, direction),
-//! filters (unwatched, genres), poster grid loaded as you scroll.
+//! filters (unwatched, favorites, genres), poster grid loaded as you scroll.
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
 
@@ -72,6 +72,9 @@ impl Browser {
             .child(div().w(px(1.)).h(px(24.)).mx_2().bg(c(LINE)))
             .child(chip("f-unplayed", Some(Icon::Eye), "Non vus", query.unplayed_only).on_click(
                 cx.listener(|this, _, _, cx| this.set_library_query(|q| q.unplayed_only = !q.unplayed_only, cx)),
+            ))
+            .child(chip("f-favorites", Some(Icon::Heart), "Favoris", query.favorites_only).on_click(
+                cx.listener(|this, _, _, cx| this.set_library_query(|q| q.favorites_only = !q.favorites_only, cx)),
             ))
             .children(genres.iter().map(|g| {
                 let on = query.genre.as_deref() == Some(g.as_str());
