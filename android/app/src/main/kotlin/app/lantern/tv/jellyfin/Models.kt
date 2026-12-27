@@ -285,6 +285,12 @@ data class Item(
         return (dubbed.takeIf { french } ?: links.firstOrNull())?.url
     }
 
+    /** Is one of the versions in HDR (HDR10, HLG, Dolby Vision…)? Needs the `MediaSources` field. */
+    val isHdr: Boolean
+        get() = mediaSources.any { source ->
+            source.mediaStreams.any { it.kind == "Video" && it.videoRangeType !in setOf(null, "", "SDR", "Unknown") }
+        }
+
     val isPlayable: Boolean get() = kind in setOf("Movie", "Episode", "Video", "MusicVideo")
     val runtimeSecs: Double? get() = runTimeTicks?.let { it / TICKS_PER_SEC }
 
@@ -316,9 +322,38 @@ data class Item(
         }
 }
 
-/** Genres and tags present in a library. */
+/** Genres, tags and production years present in a library. */
 @Serializable
-data class QueryFilters(val genres: List<String> = emptyList(), val tags: List<String> = emptyList())
+data class QueryFilters(
+    val genres: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
+    val years: List<Int> = emptyList(),
+) {
+    /** Decades with at least one title, the latest first. */
+    val decades: List<Int> get() = years.map(::decadeOf).distinct().sortedDescending()
+
+    /** Years of `decade` with at least one title, the latest first. */
+    fun yearsOf(decade: Int): List<Int> = years.filter { decadeOf(it) == decade }.distinct().sortedDescending()
+}
+
+/** First decade offered on its own: the films before it share one choice, `BEFORE_DECADES`. */
+private const val FIRST_DECADE = 1980
+
+/** The "decade" of everything older than `FIRST_DECADE`. */
+const val BEFORE_DECADES = 0
+
+/** No film is older than that (years are sent one by one to the server). */
+private const val FIRST_FILM = 1870
+
+/** Decade of `year`, by its first year. */
+private fun decadeOf(year: Int): Int = if (year < FIRST_DECADE) BEFORE_DECADES else year / 10 * 10
+
+/** All the years of a decade. */
+private fun decadeYears(decade: Int): IntRange =
+    if (decade == BEFORE_DECADES) FIRST_FILM until FIRST_DECADE else decade..decade + 9
+
+/** "Années 2010", "Avant 1980". */
+fun decadeLabel(decade: Int): String = if (decade == BEFORE_DECADES) "Avant $FIRST_DECADE" else "Années $decade"
 
 /**
  * Genres the server does not have for series, rebuilt from their tags (same table as the
@@ -342,13 +377,15 @@ val TAG_GENRES: Map<String, List<String>> = linkedMapOf(
 /** `Random`: a new order at each request, see `LibraryQuery.pageSize`. */
 enum class Sort { Name, DateAdded, Year, Rating, Runtime, Random }
 
-/** Titles asked for at once in random order: in practice, the whole library. */
-private const val RANDOM_LIMIT = 10_000
+/** Titles asked for at once when they cannot come page by page: in practice, the whole library. */
+private const val WHOLE_LIBRARY = 10_000
 
 /**
  * Sort and filters of a library. `reversed`: opposite of the natural direction (name A→Z, the
  * others: newest, best rated or longest first). `genres`: titles of any of them (empty: all).
- * `shuffle`: changes each time a new random order is wanted.
+ * `onlyHdr`: sorted out here, not by the server (see `Client.hdrTitles`). `minRating`: lowest
+ * community rating, out of 10. `decade`: its first year, or `BEFORE_DECADES`; `year`: a single
+ * year of it. `shuffle`: changes each time a new random order is wanted.
  */
 data class LibraryQuery(
     val sort: Sort = Sort.Name,
@@ -356,15 +393,40 @@ data class LibraryQuery(
     val unplayed: Boolean = false,
     val favorites: Boolean = false,
     val only4k: Boolean = false,
+    val onlyHdr: Boolean = false,
+    val minRating: Int? = null,
+    val decade: Int? = null,
+    val year: Int? = null,
     val genres: Set<String> = emptySet(),
     val shuffle: Int = 0,
 ) {
     /**
-     * Number of titles to ask for at once, `page` in general. The server shuffles again at each
-     * request: pages in random order would repeat some titles and miss others, so everything
-     * comes in one go.
+     * Do the titles come all at once, rather than page by page? In random order, the server
+     * shuffles again at each request: pages would repeat some titles and miss others. The HDR
+     * titles are only known once the whole library has been looked through.
      */
-    fun pageSize(page: Int): Int = if (sort == Sort.Random) RANDOM_LIMIT else page
+    val inOneGo: Boolean get() = sort == Sort.Random || onlyHdr
+
+    /** Number of titles to ask for at once, `page` in general. */
+    fun pageSize(page: Int): Int = if (inOneGo) WHOLE_LIBRARY else page
+
+    /** Number of filters in use (each genre counts, a year goes with its decade). */
+    val activeFilterCount: Int
+        get() = listOf(unplayed, favorites, only4k, onlyHdr, minRating != null, decade != null || year != null).count { it } + genres.size
+
+    /** Without any filter; the sort stays. */
+    fun withoutFilters() = LibraryQuery(sort = sort, reversed = reversed, shuffle = shuffle)
+
+    /** On a decade, any year of it (`null`: all of them). */
+    fun withDecade(decade: Int?) = copy(decade = decade, year = null)
+
+    /** Production years wanted (empty: all). */
+    val years: List<Int>
+        get() = when {
+            year != null -> listOf(year)
+            decade != null -> decadeYears(decade).toList()
+            else -> emptyList()
+        }
 
     /** With `genre` added to the filter, or removed from it. */
     fun toggleGenre(genre: String) = copy(genres = if (genre in genres) genres - genre else genres + genre)

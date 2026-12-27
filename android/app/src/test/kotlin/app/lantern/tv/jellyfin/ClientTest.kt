@@ -157,7 +157,7 @@ class ClientTest {
         val page = client.library(playlist, 1, 5)
         assertEquals(listOf("a", "b"), page.items.map { it.id })
         assertEquals(3, page.totalRecordCount)
-        assertTrue(client.libraryGenres(playlist).isEmpty())
+        assertTrue(client.libraryFilters(playlist).genres.isEmpty())
         assertTrue(server.takeRequest().target.startsWith("/Playlists/p/Items?userId=user1&"))
         assertEquals(1, server.requestCount)
     }
@@ -217,12 +217,44 @@ class ClientTest {
     @Test
     fun `filters are only sent when chosen`() = runBlocking {
         val none = asked("movies", LibraryQuery())
-        for (name in listOf("is4K", "genres", "tags", "isPlayed")) assertNull(none.queryParameter(name))
+        for (name in listOf("is4K", "genres", "tags", "isPlayed", "years", "minCommunityRating")) assertNull(none.queryParameter(name))
+        assertEquals("PrimaryImageAspectRatio,ChildCount", none.queryParameter("fields"))
         // (Romance is rebuilt from tags for series only)
-        val url = asked("movies", LibraryQuery(only4k = true, genres = setOf("Drame", "Romance")))
+        val url = asked("movies", LibraryQuery(only4k = true, minRating = 7, decade = 2020, genres = setOf("Drame", "Romance")))
         assertEquals("true", url.queryParameter("is4K"))
+        assertEquals("7", url.queryParameter("minCommunityRating"))
+        assertEquals("2020,2021,2022,2023,2024,2025,2026,2027,2028,2029", url.queryParameter("years"))
         assertEquals("Drame|Romance", url.queryParameter("genres"))
         assertNull(url.queryParameter("tags"))
+    }
+
+    @Test
+    fun `HDR titles are sorted out of the whole library`() = runBlocking {
+        fun film(id: String, range: String) =
+            """{"Id":"$id","MediaSources":[{"MediaStreams":[{"Type":"Video","VideoRangeType":"$range"}]}]}"""
+        fun batches() {
+            answer("""{"TotalRecordCount":4,"Items":[${film("a", "HDR10")},${film("b", "SDR")},{"Id":"c"}]}""")
+            answer("""{"TotalRecordCount":4,"Items":[${film("d", "DOVI")}]}""")
+        }
+        batches()
+        val page = client.library(library("movies"), 0, 120, LibraryQuery(onlyHdr = true))
+        assertEquals(listOf(Item("a"), Item("d")), page.items)
+        assertEquals(2, page.totalRecordCount)
+        val urls = List(2) { server.takeRequest().url }
+        assertEquals(listOf("0", "3"), urls.map { it.queryParameter("startIndex") })
+        assertTrue(urls.all { "MediaSources" in it.queryParameter("fields")!! })
+        // random order: never shuffled by the server between two batches
+        batches()
+        val shuffled = client.library(library("movies"), 0, 120, LibraryQuery(Sort.Random, onlyHdr = true))
+        assertEquals(setOf("a", "d"), shuffled.items.map { it.id }.toSet())
+        repeat(2) { assertEquals("SortName", server.takeRequest().url.queryParameter("sortBy")) }
+    }
+
+    @Test
+    fun `the years of a library are read`() = runBlocking {
+        answer("""{"Genres":["Drame"],"Years":[1999,2010]}""")
+        assertEquals(QueryFilters(listOf("Drame"), years = listOf(1999, 2010)), client.libraryFilters(library("movies")))
+        assertEquals("/Items/Filters", server.takeRequest().url.encodedPath)
     }
 
     @Test

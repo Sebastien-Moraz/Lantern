@@ -213,5 +213,52 @@ class ModelsTest {
     fun `random order is asked for in one go`() {
         assertEquals(120, LibraryQuery(Sort.Rating).pageSize(120))
         assertEquals(10_000, LibraryQuery(Sort.Random).pageSize(120))
+        assertEquals(10_000, LibraryQuery(onlyHdr = true).pageSize(120))
+    }
+
+    @Test
+    fun `active filters are counted then cleared`() {
+        val sorted = LibraryQuery(Sort.Year, reversed = true)
+        assertEquals(0, sorted.activeFilterCount)
+        val query = sorted.copy(
+            unplayed = true, favorites = true, only4k = true, onlyHdr = true,
+            minRating = 7, decade = 2010, year = 2014, genres = setOf("Drame", "Action"),
+        )
+        assertEquals(8, query.activeFilterCount)
+        assertEquals(sorted, query.withoutFilters())
+    }
+
+    @Test
+    fun `a decade stands for its years`() {
+        assertTrue(LibraryQuery().years.isEmpty())
+        val query = LibraryQuery().withDecade(2020)
+        assertEquals((2020..2029).toList(), query.years)
+        assertEquals(listOf(2023), query.copy(year = 2023).years)
+        val old = query.copy(year = 2023).withDecade(BEFORE_DECADES).years
+        assertTrue(1895 in old && 1979 in old && 1980 !in old)
+    }
+
+    @Test
+    fun `only decades with titles are offered`() {
+        val filters = JSON.decodeFromString<QueryFilters>("""{"Genres":["Drame"],"Years":[1927,1979,1980,1999,2010,2014,2023]}""")
+        assertEquals(listOf("Drame"), filters.genres)
+        assertEquals(listOf(2020, 2010, 1990, 1980, BEFORE_DECADES), filters.decades)
+        assertEquals(listOf(2014, 2010), filters.yearsOf(2010))
+        assertEquals(listOf(1979, 1927), filters.yearsOf(BEFORE_DECADES))
+        assertEquals(listOf("Années 1990", "Avant 1980"), listOf(decadeLabel(1990), decadeLabel(BEFORE_DECADES)))
+        assertTrue(QueryFilters().decades.isEmpty())
+    }
+
+    @Test
+    fun `HDR is read from the video of any version`() {
+        fun hdr(vararg ranges: String?) = Item(
+            mediaSources = ranges.map {
+                MediaSource(mediaStreams = listOf(MediaStream(kind = "Audio", videoRangeType = "HDR10"), MediaStream(kind = "Video", videoRangeType = it)))
+            },
+        ).isHdr
+        for (range in listOf("HDR10", "HDR10Plus", "HLG", "DOVI", "DOVIWithSDR")) assertTrue(range, hdr(range))
+        assertTrue(hdr("SDR", "HDR10"))
+        for (range in listOf(null, "", "SDR", "Unknown")) assertFalse("$range", hdr(range))
+        assertFalse(hdr())
     }
 }

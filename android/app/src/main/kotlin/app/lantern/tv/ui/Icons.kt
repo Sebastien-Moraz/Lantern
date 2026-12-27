@@ -62,6 +62,7 @@ enum class Icon(private vararg val strokes: IconStroke) {
     Volume(IconStroke("M4 9.5v5h3.5l4.5 4v-13l-4.5 4z"), IconStroke("M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11")),
     Hd(rect(3f, 6f, 18f, 12f, 2.5f), IconStroke("M7 9.5v5M10.5 9.5v5M7 12h3.5M13.5 9.5v5h1.5a2.5 2.5 0 0 0 0-5z")),
     Sort(IconStroke("M7 5v14M3.5 15.5L7 19l3.5-3.5M17 19V5M13.5 8.5L17 5l3.5 3.5")),
+    Filter(IconStroke("M4 5.5h16l-6.2 7.3v5.4l-3.6 1.8v-7.2z")),
     Warning(IconStroke("M12 4l9 15.5H3z"), IconStroke("M12 10v4.5M12 17.2v.3")),
     ChevronRight(IconStroke("M9.5 6l6 6-6 6")),
 

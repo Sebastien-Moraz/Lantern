@@ -40,6 +40,12 @@ private val CLIENT_VERSION get() = app.lantern.tv.BuildConfig.VERSION_NAME
 /** Fields requested for lists (posters, progress): without the overviews. */
 private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 
+/** For the HDR filter: the files too, far heavier. */
+private const val HDR_FIELDS = "$LIST_FIELDS,MediaSources"
+
+/** Titles asked for at once with `HDR_FIELDS`. */
+private const val HDR_BATCH = 200
+
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
 private const val DETAIL_FIELDS =
@@ -296,7 +302,8 @@ class Client(val session: Session) {
             Sort.Year -> "ProductionYear,PremiereDate,SortName" to false
             Sort.Rating -> "CommunityRating,SortName" to false
             Sort.Runtime -> "Runtime,SortName" to false
-            Sort.Random -> "Random" to true
+            // (HDR titles come in batches: shuffled once they are all there)
+            Sort.Random -> (if (query.onlyHdr) "SortName" else "Random") to true
         }
         val ascending = naturalAscending != query.reversed
         val types = libraryTypes(library)
@@ -304,17 +311,42 @@ class Client(val session: Session) {
             "userId" to user, "parentId" to library.id, "includeItemTypes" to types,
             // a collection links to its titles: they are its children, not its descendants
             "recursive" to "${library.kind != "BoxSet"}", "sortBy" to sortBy, "sortOrder" to if (ascending) "Ascending" else "Descending",
-            "fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
+            "enableTotalRecordCount" to "true",
         )
         if (query.unplayed) params += "isPlayed" to "false"
         if (query.favorites) params += "isFavorite" to "true"
         if (query.only4k) params += "is4K" to "true"
+        query.minRating?.let { params += "minCommunityRating" to "$it" }
+        if (query.years.isNotEmpty()) params += "years" to query.years.joinToString(",")
         // Any of the genres (Jellyfin reads "|" as "or"), any of their tags for those rebuilt from
         // tags. (With both kinds, the server wants one of the genres and one of the tags.)
         val (fromTags, genres) = query.genres.partition { types == "Series" && it in TAG_GENRES }
         if (genres.isNotEmpty()) params += "genres" to genres.joinToString("|")
         if (fromTags.isNotEmpty()) params += "tags" to fromTags.flatMap { TAG_GENRES.getValue(it) }.joinToString("|")
+        if (query.onlyHdr) {
+            val found = hdrTitles(params).let { if (query.sort == Sort.Random) it.shuffled() else it }
+            return ItemsResult(items = found.drop(start).take(limit), totalRecordCount = found.size)
+        }
+        params += listOf("fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit")
         return get("/Items", *params.toTypedArray())
+    }
+
+    /**
+     * The HDR titles among all those of the `/Items` request `query`. That request has no HDR
+     * filter (checked in Jellyfin 10.10: `isHd` and `is4K` only, an unknown parameter is
+     * ignored): the files of every title are looked at here, batch by batch.
+     */
+    private suspend fun hdrTitles(query: List<Pair<String, String>>): List<Item> {
+        val found = mutableListOf<Item>()
+        var seen = 0
+        while (true) {
+            val batch = query + listOf("fields" to HDR_FIELDS, "startIndex" to "$seen", "limit" to "$HDR_BATCH")
+            val page = get<ItemsResult>("/Items", *batch.toTypedArray())
+            seen += page.items.size
+            // (as light as in any list once sorted out)
+            page.items.filter { it.isHdr }.mapTo(found) { it.copy(mediaSources = emptyList()) }
+            if (page.items.isEmpty() || seen >= page.totalRecordCount) return found
+        }
     }
 
     /** The titles `ids`, as a library lists them. */
@@ -323,9 +355,9 @@ class Client(val session: Session) {
         "userId" to user, "ids" to ids.joinToString(","), "fields" to LIST_FIELDS,
     ).items
 
-    /** Genres of a library, with those the series only have as tags (Romance, Isekai…). */
-    suspend fun libraryGenres(library: Item): List<String> {
-        if (library.kind == "Playlist") return emptyList() // (no filters on a playlist)
+    /** Genres and years of a library, with the genres the series only have as tags (Romance, Isekai…). */
+    suspend fun libraryFilters(library: Item): QueryFilters {
+        if (library.kind == "Playlist") return QueryFilters() // (no filters on a playlist)
         val types = libraryTypes(library)
         val filters = get<QueryFilters>("/Items/Filters", "userId" to user, "parentId" to library.id, "includeItemTypes" to types)
         val genres = filters.genres.toMutableList()
@@ -336,7 +368,8 @@ class Client(val session: Session) {
             }
         }
         // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
-        return genres.sortedBy { java.text.Normalizer.normalize(it.lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
+        val sorted = genres.sortedBy { java.text.Normalizer.normalize(it.lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
+        return filters.copy(genres = sorted)
     }
 
     /**

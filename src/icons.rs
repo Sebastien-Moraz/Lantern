@@ -44,6 +44,7 @@ pub enum Icon {
     File,
     Drop,
     Sort,
+    Filter,
     Stats,
     Eye,
     Retry,
@@ -126,6 +127,7 @@ impl Icon {
             }
             Icon::Drop => r##"<path d="M12 4v10M7.5 10l4.5 4.5 4.5-4.5M4.5 18.5h15"/>"##,
             Icon::Sort => r##"<path d="M7 5v14M3.5 15.5L7 19l3.5-3.5M17 19V5M13.5 8.5L17 5l3.5 3.5"/>"##,
+            Icon::Filter => r##"<path d="M4 5.5h16l-6.2 7.3v5.4l-3.6 1.8v-7.2z"/>"##,
             Icon::Stats => r##"<path d="M3 12h4l2.5-6 4 12 2.5-6h5"/>"##,
             Icon::Eye => {
                 r##"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>"##
@@ -186,6 +188,7 @@ impl Icon {
         Icon::File,
         Icon::Drop,
         Icon::Sort,
+        Icon::Filter,
         Icon::Stats,
         Icon::Eye,
         Icon::Retry,

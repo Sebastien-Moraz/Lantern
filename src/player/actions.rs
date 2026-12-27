@@ -221,6 +221,8 @@ impl Player {
         if self.show_help {
             self.show_help = false;
             cx.notify();
+        } else if self.st.idle && self.browser.update(cx, |b, cx| b.close_filters(cx)) {
+            // (the filters panel of a library was open)
         } else if self.st.idle && !window.is_fullscreen() {
             // catalogue: previous page
             self.browser.update(cx, |b, cx| b.back(cx));

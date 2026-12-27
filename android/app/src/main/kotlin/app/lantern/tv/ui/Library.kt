@@ -2,14 +2,19 @@
 // desktop), and the search page. Both keep the side navigation on their left.
 package app.lantern.tv.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -21,6 +26,9 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
@@ -36,8 +44,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -58,7 +69,9 @@ import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.LibraryQuery
+import app.lantern.tv.jellyfin.QueryFilters
 import app.lantern.tv.jellyfin.Sort
+import app.lantern.tv.jellyfin.decadeLabel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
@@ -224,7 +237,7 @@ fun Library(screen: LibraryScreen) {
         if (screen.query != query) return
         screen.loading = true
         try {
-            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, PAGE), query)
+            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, query.pageSize(PAGE)), query)
             if (screen.query != query) return
             screen.stale.clear()
             screen.total = page.totalRecordCount
@@ -248,8 +261,9 @@ fun Library(screen: LibraryScreen) {
                 var done = false
                 attempt {
                     val query = screen.query
-                    if (query.sort == Sort.Random) {
-                        // (the same request would shuffle the titles again)
+                    if (query.inOneGo) {
+                        // (the same request would shuffle the titles again, or look through the
+                        // whole library for the HDR ones)
                         val ids = screen.items.drop(block * PAGE).take(PAGE).map { it.id }
                         if (ids.isNotEmpty()) replaceTitles(screen.items, App.client.items(ids))
                         done = true
@@ -295,7 +309,7 @@ fun Library(screen: LibraryScreen) {
 
     LaunchedEffect(screen) {
         if (App.views.any { it.id == screen.library.id }) App.rememberLibrary(screen.library.id)
-        if (screen.genres.isEmpty()) attempt { screen.genres = App.client.libraryGenres(screen.library) }
+        if (screen.filters == null) attempt { screen.filters = App.client.libraryFilters(screen.library) }
         // next page when the end of the loaded posters comes close
         snapshotFlow { screen.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { last -> if (last >= screen.items.size - 28) loadMore() }
@@ -323,16 +337,138 @@ fun Library(screen: LibraryScreen) {
             Box(Modifier.fillMaxSize().padding(start = RAIL_W, top = 200.dp)) {
                 when {
                     screen.error != null -> Notice("Chargement impossible : ${screen.error}", error = true)
-                    screen.total == 0 && screen.query != LibraryQuery() -> Notice("Aucun titre ne correspond à ces filtres.")
+                    screen.total == 0 && screen.query.activeFilterCount > 0 -> Notice("Aucun titre ne correspond à ces filtres.")
                     screen.total == 0 -> Notice("Cette bibliothèque est vide.")
                     else -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
+                }
+            }
+        }
+        if (screen.filtersOpen) {
+            // (not while the screen waits under the player)
+            BackHandler(enabled = App.stack.lastOrNull() === screen) { closeFilters(screen) }
+            FiltersPanel(screen)
+        }
+    }
+}
+
+/** Key of the filters button (see `screenFocus`), and what replaces it while the panel is open. */
+private const val FILTERS_KEY = "filters"
+private const val FILTERS_OPEN_KEY = "filters|open"
+
+private fun openFilters(screen: LibraryScreen) {
+    // (nothing of the page takes the focus back from the panel, even when posters are reloaded)
+    screen.focusKey = FILTERS_OPEN_KEY
+    screen.filtersOpen = true
+}
+
+private fun closeFilters(screen: LibraryScreen) {
+    // the focus goes back to the button (see `screenFocus`)
+    screen.focusKey = FILTERS_KEY
+    screen.restoring = true
+    screen.filtersOpen = false
+}
+
+/** Minimum ratings offered. */
+private val RATINGS = listOf(6, 7, 8)
+
+/** Section of the filters panel: title, then its chips. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FilterSection(title: String, chips: @Composable () -> Unit) {
+    Column(Modifier.padding(top = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Overline(title, T3)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { chips() }
+    }
+}
+
+/**
+ * Panel on the right with every filter, in sections. They apply at once, over the grid; the
+ * back key or "Fermer" closes it.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FiltersPanel(screen: LibraryScreen) {
+    val q = screen.query
+    val filters = screen.filters ?: QueryFilters()
+    val focus = remember { FocusRequester() }
+    // (again when the screen comes back from under the player)
+    LaunchedEffect(screen.returns) {
+        if (App.stack.lastOrNull() === screen) runCatching { focus.requestFocus() }
+    }
+
+    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.4f to Color.Transparent, 1f to Color(0x99000000)))) {
+        Column(
+            Modifier
+                .align(Alignment.CenterEnd)
+                .padding(24.dp)
+                .width(430.dp)
+                .fillMaxHeight()
+                .background(S1.copy(alpha = 0.97f), RoundedCornerShape(14.dp))
+                .border(1.dp, LINE, RoundedCornerShape(14.dp))
+                // the focus stays in the panel: the page behind it is out of reach
+                .focusProperties { onExit = { cancelFocusChange() } }
+                .focusGroup(),
+        ) {
+            Row(
+                Modifier.padding(start = 22.dp, end = 22.dp, top = 18.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Txt("Filtres", Modifier.weight(1f), size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+                // (always there: it would lose the focus by vanishing once pressed)
+                Chip("Réinitialiser les filtres", false, { screen.query = screen.query.withoutFilters() }, icon = Icon.Retry)
+                Chip("Fermer", false, { closeFilters(screen) })
+            }
+            MinimalScroll(top = 48.dp, bottom = 28.dp) {
+                Column(
+                    Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
+                ) {
+                    FilterSection("État & Qualité") {
+                        Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.focusRequester(focus), icon = Icon.Eye)
+                        Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, icon = Icon.Heart)
+                        if (App.client.hasResolutionFilter(screen.library)) {
+                            Chip("4K", q.only4k, { screen.query = q.copy(only4k = !q.only4k) })
+                            Chip("HDR", q.onlyHdr, { screen.query = q.copy(onlyHdr = !q.onlyHdr) })
+                        }
+                    }
+                    FilterSection("Note minimale") {
+                        Chip("Toutes", q.minRating == null, { screen.query = q.copy(minRating = null) })
+                        for (rating in RATINGS) Chip("$rating+", q.minRating == rating, { screen.query = q.copy(minRating = rating) })
+                    }
+                    if (filters.years.isNotEmpty()) {
+                        FilterSection("Décennie") {
+                            Chip("Toutes", q.decade == null, { screen.query = q.withDecade(null) })
+                            for (decade in filters.decades) {
+                                Chip(decadeLabel(decade), q.decade == decade, { screen.query = q.withDecade(decade) })
+                            }
+                        }
+                        // the years of the chosen decade, to narrow it down (pressed again: all of it)
+                        val years = q.decade?.let(filters::yearsOf).orEmpty()
+                        if (years.size > 1) {
+                            FlowRow(
+                                Modifier.padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                for (year in years) {
+                                    Chip("$year", q.year == year, { screen.query = q.copy(year = year.takeIf { q.year != year }) })
+                                }
+                            }
+                        }
+                    }
+                    if (filters.genres.isNotEmpty()) {
+                        FilterSection("Genres") {
+                            for (genre in filters.genres) Chip(genre, genre in q.genres, { screen.query = q.toggleGenre(genre) })
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-/** Sort and its direction, then the filters: unwatched only, favorites, 4K only, genres. */
+/** Sort and its direction, then the button of the filters, with the number of those in use. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Toolbar(screen: LibraryScreen) {
     // a playlist keeps its own order: nothing to sort nor to filter (the line stays, the
@@ -345,51 +481,40 @@ private fun Toolbar(screen: LibraryScreen) {
     } else {
         Modifier.screenFocus(screen, "sort|Name")
     }
-    Column(Modifier.padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Txt("Trier par", Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
-            for ((sort, label) in SORTS) {
-                Chip(
-                    label,
-                    q.sort == sort,
-                    // (random order: another click shuffles again)
-                    { screen.query = q.copy(sort = sort, reversed = false, shuffle = if (sort == Sort.Random) q.shuffle + 1 else 0) },
-                    if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort"),
-                )
-            }
-            val direction = when (q.sort) {
-                Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
-                Sort.DateAdded, Sort.Year -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
-                Sort.Rating -> if (q.reversed) "Moins bons d'abord" else "Meilleurs d'abord"
-                Sort.Runtime -> if (q.reversed) "Courts d'abord" else "Longs d'abord"
-                Sort.Random -> null
-            }
-            if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
+    // (on two lines when the direction is a long one)
+    FlowRow(
+        Modifier.padding(bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Txt("Trier par", Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
+        for ((sort, label) in SORTS) {
+            Chip(
+                label,
+                q.sort == sort,
+                // (random order: another click shuffles again)
+                { screen.query = q.copy(sort = sort, reversed = false, shuffle = if (sort == Sort.Random) q.shuffle + 1 else 0) },
+                if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort"),
+            )
         }
-        MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            item(key = "|unplayed") {
-                Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.screenFocus(screen, "unplayed"), icon = Icon.Eye)
-            }
-            item(key = "|favorites") {
-                Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, Modifier.screenFocus(screen, "favorites"), icon = Icon.Heart)
-            }
-            if (App.client.hasResolutionFilter(screen.library)) item(key = "|4k") {
-                Chip("4K", q.only4k, { screen.query = q.copy(only4k = !q.only4k) }, Modifier.screenFocus(screen, "4k"))
-            }
-            if (screen.genres.isNotEmpty()) {
-                item(key = "|line") { Box(Modifier.padding(horizontal = 6.dp).width(1.dp).height(22.dp).background(LINE)) }
-                item(key = "|all") {
-                    Chip("Tous les genres", q.genres.isEmpty(), { screen.query = q.copy(genres = emptySet()) }, Modifier.screenFocus(screen, "genre|"))
-                }
-                items(screen.genres, key = { it }) { genre ->
-                    Chip(genre, genre in q.genres, { screen.query = q.toggleGenre(genre) }, Modifier.screenFocus(screen, "genre|$genre"))
-                }
-            }
-        } }
+        val direction = when (q.sort) {
+            Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
+            Sort.DateAdded, Sort.Year -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
+            Sort.Rating -> if (q.reversed) "Moins bons d'abord" else "Meilleurs d'abord"
+            Sort.Runtime -> if (q.reversed) "Courts d'abord" else "Longs d'abord"
+            Sort.Random -> null
+        }
+        if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
+        Chip(
+            "Filtres",
+            false,
+            { openFilters(screen) },
+            // (`version`: takes the focus back when the panel closes)
+            Modifier.screenFocus(screen, FILTERS_KEY, version = screen.filtersOpen),
+            icon = Icon.Filter,
+            badge = q.activeFilterCount,
+        )
     }
 }
 

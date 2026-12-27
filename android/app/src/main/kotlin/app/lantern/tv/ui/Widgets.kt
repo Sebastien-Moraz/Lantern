@@ -289,7 +289,7 @@ fun PillButton(
 
 /** Filter chip ("Non vus", genres): accent when on, white when focused. */
 @Composable
-fun Chip(text: String, on: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, icon: Icon? = null) {
+fun Chip(text: String, on: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, icon: Icon? = null, badge: Int = 0) {
     val shape = RoundedCornerShape(50)
     Focusable(onClick, modifier, shape, scale = 1.06f) { focused ->
         val (bg, fg) = when {
@@ -308,6 +308,12 @@ fun Chip(text: String, on: Boolean, onClick: () -> Unit, modifier: Modifier = Mo
         ) {
             if (icon != null) IconView(icon, 15.dp, fg)
             Txt(text, size = 13.sp, color = fg, weight = FontWeight.SemiBold, maxLines = 1)
+            // (a number in the accent, 0: none)
+            if (badge > 0) {
+                Box(Modifier.height(20.dp).widthIn(min = 20.dp).background(ACCENT, shape).padding(horizontal = 6.dp), Alignment.Center) {
+                    Txt("$badge", size = 11.sp, color = ON_ACCENT, weight = FontWeight.ExtraBold, maxLines = 1)
+                }
+            }
         }
     }
 }

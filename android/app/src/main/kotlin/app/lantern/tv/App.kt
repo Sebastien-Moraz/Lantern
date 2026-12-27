@@ -76,8 +76,11 @@ class LibraryScreen(val library: Item) : Screen() {
     /** Query of the posters loaded: they are loaded again from the start when `query` differs. */
     var loadedQuery: app.lantern.tv.jellyfin.LibraryQuery? = null
 
-    /** Genres offered as filters (loaded with the first page). */
-    var genres by mutableStateOf<List<String>>(emptyList())
+    /** Genres and years offered as filters (loaded with the first page). */
+    var filters by mutableStateOf<app.lantern.tv.jellyfin.QueryFilters?>(null)
+
+    /** The filters panel is open. */
+    var filtersOpen by mutableStateOf(false)
 }
 
 class DetailScreen(val itemId: String) : Screen() {

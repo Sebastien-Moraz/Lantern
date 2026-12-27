@@ -29,6 +29,10 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Fields requested for lists (posters, progress): without the overviews, which the
 /// grids do not show (a library of 1,000 films weighs far less).
 const LIST_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount";
+/// For the HDR filter: the files too, far heavier.
+const HDR_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,MediaSources";
+/// Titles asked for at once with `HDR_FIELDS`.
+const HDR_BATCH: u32 = 200;
 /// For "Resume" and "Next up" (the first item serves as the home page's header).
 const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
 /// Episodes show their overview in the list.
@@ -237,7 +241,9 @@ impl Client {
         }
         let mut resp = req.call().map_err(|e| format!("{path} : {e}"))?;
         Self::check(&mut resp, path)?;
-        resp.body_mut().read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
+        // (10 MB by default: too little for the files of many films)
+        let body = resp.body_mut().with_config().limit(64 << 20);
+        body.read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
     }
 
     fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
@@ -378,10 +384,11 @@ impl Client {
             Sort::Year => ("ProductionYear,PremiereDate,SortName", false),
             Sort::Rating => ("CommunityRating,SortName", false),
             Sort::Runtime => ("Runtime,SortName", false),
+            // (HDR titles come in batches: shuffled once they are all there)
+            Sort::Random if query.only_hdr => ("SortName", true),
             Sort::Random => ("Random", true),
         };
         let ascending = natural_ascending != query.reversed;
-        let (start, limit) = (start.to_string(), limit.to_string());
         let mut q = vec![
             ("userId", self.user()),
             ("parentId", library.id.as_str()),
@@ -390,9 +397,6 @@ impl Client {
             ("recursive", if library.kind == "BoxSet" { "false" } else { "true" }),
             ("sortBy", sort_by),
             ("sortOrder", if ascending { "Ascending" } else { "Descending" }),
-            ("fields", LIST_FIELDS),
-            ("startIndex", &start),
-            ("limit", &limit),
             ("enableTotalRecordCount", "true"),
         ];
         if query.unplayed_only {
@@ -403,6 +407,14 @@ impl Client {
         }
         if query.only_4k {
             q.push(("is4K", "true"));
+        }
+        let min_rating = query.min_rating.map(|r| r.to_string());
+        if let Some(rating) = &min_rating {
+            q.push(("minCommunityRating", rating));
+        }
+        let years = query.years().iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+        if !years.is_empty() {
+            q.push(("years", &years));
         }
         // Any of the genres (Jellyfin reads "|" as "or"), any of their tags for those rebuilt
         // from tags. (With both kinds, the server wants one of the genres and one of the tags.)
@@ -420,7 +432,41 @@ impl Client {
         if !tags.is_empty() {
             q.push(("tags", &tags));
         }
+        if query.only_hdr {
+            let mut found = self.hdr_titles(&q)?;
+            if query.sort == Sort::Random {
+                use std::hash::BuildHasher;
+                let seed = std::collections::hash_map::RandomState::new();
+                found.sort_by_cached_key(|i| seed.hash_one(&i.id));
+            }
+            let total_record_count = found.len() as u32;
+            let items = found.into_iter().skip(start as usize).take(limit as usize).collect();
+            return Ok(ItemsResult { items, total_record_count });
+        }
+        let (start, limit) = (start.to_string(), limit.to_string());
+        q.extend([("fields", LIST_FIELDS), ("startIndex", start.as_str()), ("limit", limit.as_str())]);
         self.get_json("/Items", &q)
+    }
+
+    /// The HDR titles among all those of the `/Items` request `query`. That request has no HDR
+    /// filter (checked in Jellyfin 10.10: `isHd` and `is4K` only, an unknown parameter is
+    /// ignored): the files of every title are looked at here, batch by batch.
+    fn hdr_titles(&self, query: &[(&str, &str)]) -> Result<Vec<Item>> {
+        let (mut found, mut seen) = (Vec::new(), 0);
+        let limit = HDR_BATCH.to_string();
+        loop {
+            let start = seen.to_string();
+            let mut q = query.to_vec();
+            q.extend([("fields", HDR_FIELDS), ("startIndex", start.as_str()), ("limit", limit.as_str())]);
+            let page: ItemsResult = self.get_json("/Items", &q)?;
+            seen += page.items.len() as u32;
+            let last = page.items.is_empty() || seen >= page.total_record_count;
+            // (as light as in any list once sorted out)
+            found.extend(page.items.into_iter().filter(Item::is_hdr).map(|i| Item { media_sources: Vec::new(), ..i }));
+            if last {
+                return Ok(found);
+            }
+        }
     }
 
     /// The titles `ids`, as a library lists them.
@@ -443,15 +489,15 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.total_record_count)
     }
 
-    /// Genres present in a library (filter chips). For series, adds the genres
+    /// Genres and years present in a library (filters offered). For series, adds the genres
     /// rebuilt from tags (see [`TAG_GENRES`]) that at least one series carries.
-    pub fn library_genres(&self, library: &Item) -> Result<Vec<String>> {
+    pub fn library_filters(&self, library: &Item) -> Result<QueryFilters> {
         if library.kind == "Playlist" {
-            return Ok(Vec::new()); // (no filters on a playlist)
+            return Ok(QueryFilters::default()); // (no filters on a playlist)
         }
         let types = library_types(library);
         let q = [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", types)];
-        let QueryFilters { mut genres, tags } = self.get_json("/Items/Filters", &q)?;
+        let QueryFilters { mut genres, tags, years } = self.get_json("/Items/Filters", &q)?;
         if types == "Series" {
             for (name, wanted) in TAG_GENRES {
                 let present = tags.iter().any(|t| wanted.iter().any(|w| t.eq_ignore_ascii_case(w)));
@@ -462,7 +508,7 @@ impl Client {
             // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
             genres.sort_by_key(|g| g.to_lowercase().replace(['é', 'è', 'ê'], "e"));
         }
-        Ok(genres)
+        Ok(QueryFilters { genres, tags, years })
     }
 
     /// Collections (sagas) the film `item_id` belongs to. Jellyfin has no request for that,
@@ -955,7 +1001,7 @@ mod tests {
         let list = Item { id: "p".into(), kind: "Playlist".into(), ..Default::default() };
         let page = client.library(&list, &LibraryQuery::default(), 1, 5).unwrap();
         assert_eq!((ids(&page.items), page.total_record_count), (vec!["a", "b"], 3));
-        assert!(client.library_genres(&list).unwrap().is_empty());
+        assert!(client.library_filters(&list).unwrap().genres.is_empty());
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].starts_with("/Playlists/p/Items?userId=u&"), "{}", asked[0]);
@@ -1047,13 +1093,50 @@ mod tests {
     #[test]
     fn filters_are_only_sent_when_chosen() {
         let params = library_params("movies", LibraryQuery::default());
-        assert!(!params.iter().any(|p| ["is4K", "genres", "tags", "isPlayed"].iter().any(|k| p.starts_with(k))));
+        let filters = ["is4K", "genres", "tags", "isPlayed", "years", "minCommunityRating"];
+        assert!(!params.iter().any(|p| filters.iter().any(|k| p.starts_with(k))));
+        assert_has(&params, &["fields=PrimaryImageAspectRatio,ChildCount", "startIndex=0", "limit=120"]);
         let query = LibraryQuery {
             only_4k: true,
             genres: vec!["Drame".into(), "Romance".into()], // (not from tags for films)
+            min_rating: Some(7),
+            decade: Some(2020),
             ..Default::default()
         };
-        assert_has(&library_params("movies", query), &["is4K=true", "genres=Drame|Romance"]);
+        let years = "years=2020,2021,2022,2023,2024,2025,2026,2027,2028,2029";
+        let wanted = ["is4K=true", "genres=Drame|Romance", "minCommunityRating=7", years];
+        assert_has(&library_params("movies", query), &wanted);
+    }
+
+    #[test]
+    fn hdr_titles_are_sorted_out_of_the_whole_library() {
+        let (client, asked) = server(|target| {
+            if target.contains("startIndex=0&") {
+                r#"{"TotalRecordCount":4,"Items":[
+                    {"Id":"a","MediaSources":[{"MediaStreams":[{"Type":"Video","VideoRangeType":"HDR10"}]}]},
+                    {"Id":"b","MediaSources":[{"MediaStreams":[{"Type":"Video","VideoRangeType":"SDR"}]}]},
+                    {"Id":"c"}]}"#
+            } else {
+                r#"{"TotalRecordCount":4,"Items":[
+                    {"Id":"d","MediaSources":[{"MediaStreams":[{"Type":"Video","VideoRangeType":"DOVI"}]}]}]}"#
+            }
+        });
+        let library = Item { id: "lib".into(), collection_type: Some("movies".into()), ..Default::default() };
+        let query = LibraryQuery { only_hdr: true, ..Default::default() };
+        let page = client.library(&library, &query, 0, 120).unwrap();
+        assert_eq!((ids(&page.items), page.total_record_count), (vec!["a", "d"], 2));
+        assert!(page.items[0].media_sources.is_empty());
+        {
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2);
+            assert!(asked[0].contains("MediaSources") && asked[1].contains("startIndex=3"), "{asked:?}");
+        }
+        // random order: never shuffled by the server between two batches
+        let query = LibraryQuery { sort: Sort::Random, ..query };
+        let mut found = client.library(&library, &query, 0, 120).unwrap().items;
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(ids(&found), ["a", "d"]);
+        assert!(!asked.lock().unwrap().iter().any(|t| t.contains("sortBy=Random")));
     }
 
     #[test]

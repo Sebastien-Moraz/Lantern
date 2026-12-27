@@ -10,7 +10,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
-use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, Session, Sort, normalize_server};
+use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, Sort, normalize_server};
 use crate::keys::{self, Capture, Shortcut};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
@@ -138,7 +138,10 @@ enum Page {
         total: u32,
         loading: bool,
         query: LibraryQuery,
-        genres: Vec<String>,
+        /// What the library can be filtered on.
+        filters: QueryFilters,
+        /// The filters panel is open.
+        filters_open: bool,
         /// Blocks of `PAGE` titles loaded before the last change of the catalogue: each is
         /// loaded again once it is on screen (see `refresh_shown`).
         stale: std::collections::BTreeSet<usize>,
@@ -880,6 +883,7 @@ impl Browser {
     }
 
     fn push(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.close_filters(cx);
         self.images.cancel_pending();
         self.nav_gen += 1;
         self.stack.push(page);
@@ -927,7 +931,8 @@ impl Browser {
                 total: 0,
                 loading: true,
                 query: LibraryQuery::default(),
-                genres: Vec::new(),
+                filters: QueryFilters::default(),
+                filters_open: false,
                 stale: Default::default(),
             },
             cx,
@@ -936,13 +941,38 @@ impl Browser {
         self.fetch(
             true,
             cx,
-            move |c| c.library_genres(&id),
+            move |c| c.library_filters(&id),
             |this, r, _| {
-                if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
-                    *genres = g;
+                if let (Ok(f), Some(Page::Library { filters, .. })) = (r, this.stack.last_mut()) {
+                    *filters = f;
                 }
             },
         );
+    }
+
+    /// Opens the filters panel of the displayed library, or closes it.
+    fn toggle_filters(&mut self, cx: &mut Context<Self>) {
+        if let Some(Page::Library { filters_open, .. }) = self.stack.last_mut() {
+            *filters_open = !*filters_open;
+            cx.notify();
+        }
+    }
+
+    /// Closes the filters panel. Returns `false` if it was not open.
+    pub fn close_filters(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(Page::Library { filters_open, .. }) = self.stack.last_mut() else { return false };
+        cx.notify();
+        std::mem::take(filters_open)
+    }
+
+    /// Changes the filters of the displayed library: it is reloaded only if they do change.
+    fn set_filters(&mut self, change: impl FnOnce(&mut LibraryQuery), cx: &mut Context<Self>) {
+        let Some(Page::Library { query, .. }) = self.stack.last() else { return };
+        let mut new = query.clone();
+        change(&mut new);
+        if new != *query {
+            self.set_library_query(|q| *q = new, cx);
+        }
     }
 
     /// Changes the sort or filters of the displayed library and reloads it.
@@ -984,8 +1014,9 @@ impl Browser {
 
     /// The titles `shown` are on screen: those loaded before the last change of the
     /// catalogue are loaded again, in place. If titles were added, removed or moved, the
-    /// whole grid is (`reload_library`). In random order, the titles are asked for one by
-    /// one instead: the same request would shuffle them again.
+    /// whole grid is (`reload_library`). Those that came in one go are asked for one by one
+    /// instead: the same request would shuffle them again (random order), or look through
+    /// the whole library (HDR).
     fn refresh_shown(&mut self, shown: std::ops::Range<usize>, cx: &mut Context<Self>) {
         let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
         if shown.is_empty() || stale.is_empty() {
@@ -993,7 +1024,7 @@ impl Browser {
         }
         let page = PAGE as usize;
         let blocks: Vec<usize> = (shown.start / page..=(shown.end - 1) / page).filter(|b| stale.remove(b)).collect();
-        if query.sort == Sort::Random {
+        if query.in_one_go() {
             let ids: Vec<Vec<String>> = blocks
                 .iter()
                 .filter_map(|b| items.chunks(page).nth(*b))
@@ -1031,12 +1062,12 @@ impl Browser {
         }
     }
 
-    /// Loads again every title of the grid loaded so far, and the genres.
+    /// Loads again every title of the grid loaded so far, and the filters offered.
     fn reload_library(&mut self, cx: &mut Context<Self>) {
         let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
         stale.clear();
         let n = (items.len() as u32).max(query.page_size(PAGE));
-        let (lib, query, genres_lib) = (lib.clone(), query.clone(), lib.clone());
+        let (lib, query, filters_lib) = (lib.clone(), query.clone(), lib.clone());
         self.fetch(
             true,
             cx,
@@ -1057,10 +1088,10 @@ impl Browser {
         self.fetch(
             true,
             cx,
-            move |c| c.library_genres(&genres_lib),
+            move |c| c.library_filters(&filters_lib),
             |this, r, _| {
-                if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
-                    *genres = g;
+                if let (Ok(f), Some(Page::Library { filters, .. })) = (r, this.stack.last_mut()) {
+                    *filters = f;
                 }
             },
         );

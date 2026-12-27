@@ -1,16 +1,20 @@
 //! Library: title and number of titles, sort (name, date added, year, rating, duration,
 //! random; direction),
-//! filters (unwatched, favorites, 4K, genres), poster grid loaded as you scroll.
+//! filters in a panel opened by a single button (state, quality, rating, decade, genres),
+//! poster grid loaded as you scroll.
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, uniform_list};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, anchored, deferred, div, prelude::*, px,
+    uniform_list,
+};
 
 use super::shell::thousands;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
 use crate::browse::{Browser, Page};
 use crate::icons::Icon;
-use crate::jellyfin::{Item, Sort, has_resolution_filter};
-use crate::ui::theme::{LINE, S2, T2, c};
-use crate::ui::widgets::{chip, icon_button, segment, segmented};
+use crate::jellyfin::{Item, LibraryQuery, Sort, decade_label, has_resolution_filter};
+use crate::ui::theme::{LINE, S1, S2, S3, T1, T2, T3, c};
+use crate::ui::widgets::{Btn, button, chip, count_badge, icon, icon_button, overline, segment, segmented};
 
 /// Columns and poster width for an available width (fluid columns,
 /// 148 px minimum).
@@ -18,6 +22,22 @@ pub(super) fn grid_columns(width: f32) -> (usize, f32) {
     let cols = (((width + GAP) / (POSTER_W + GAP)).floor() as usize).max(1);
     let card = (width - GAP * (cols - 1) as f32) / cols as f32;
     (cols, card)
+}
+
+/// Minimum ratings offered.
+const RATINGS: [u32; 3] = [6, 7, 8];
+
+/// Width of the filters panel.
+const FILTERS_W: f32 = 460.;
+
+/// Section of the filters panel: title, then its chips.
+fn filter_section(title: &str, chips: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(overline(title, c(T3)))
+        .child(div().flex().flex_wrap().gap_2().children(chips))
 }
 
 /// Rows loaded ahead of time above and below the screen.
@@ -30,7 +50,7 @@ pub(super) fn grid_row_height(card: f32) -> f32 {
 
 impl Browser {
     pub(super) fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Library { lib, items, total, loading, query, genres, .. }) = self.stack.last() else {
+        let Some(Page::Library { lib, items, total, loading, query, filters_open, .. }) = self.stack.last() else {
             return div().into_any_element();
         };
         let width = self.content_width(window);
@@ -79,25 +99,7 @@ impl Browser {
                     ),
                 )
             })
-            .child(div().w(px(1.)).h(px(24.)).mx_2().bg(c(LINE)))
-            .child(chip("f-unplayed", Some(Icon::Eye), "Non vus", query.unplayed_only).on_click(
-                cx.listener(|this, _, _, cx| this.set_library_query(|q| q.unplayed_only = !q.unplayed_only, cx)),
-            ))
-            .child(chip("f-favorites", Some(Icon::Heart), "Favoris", query.favorites_only).on_click(
-                cx.listener(|this, _, _, cx| this.set_library_query(|q| q.favorites_only = !q.favorites_only, cx)),
-            ))
-            .when(has_resolution_filter(lib), |d| {
-                d.child(
-                    chip("f-4k", None, "4K", query.only_4k)
-                        .on_click(cx.listener(|this, _, _, cx| this.set_library_query(|q| q.only_4k = !q.only_4k, cx))),
-                )
-            })
-            .children(genres.iter().map(|g| {
-                let on = query.genres.contains(g);
-                let genre = g.clone();
-                chip(SharedString::from(format!("g-{g}")), None, g.clone(), on)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_library_query(|q| q.toggle_genre(&genre), cx)))
-            }));
+            .child(self.filter_button(window, cx));
 
         // a playlist keeps its own order: nothing to sort nor to filter
         let toolbar = (lib.kind != "Playlist").then_some(toolbar);
@@ -198,6 +200,163 @@ impl Browser {
             div().flex_1().min_h_0().relative().child(grid).children(self.scrollbar(&handle, cx)).into_any_element()
         };
 
-        div().size_full().flex().flex_col().child(header).child(body).into_any_element()
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            // under the open panel: a click anywhere else only closes it
+            .when(*filters_open, |d| {
+                d.child(div().absolute().top_0().left_0().size_full().occlude().on_any_mouse_down(cx.listener(
+                    |this, _, _, cx| {
+                        this.close_filters(cx);
+                    },
+                )))
+            })
+            .into_any_element()
+    }
+
+    /// The button of the filters, with the number of those in use; its panel hangs under it.
+    fn filter_button(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Some(Page::Library { query, filters_open, .. }) = self.stack.last() else { return div() };
+        let (count, open) = (query.active_filter_count() as u32, *filters_open);
+        let panel = open.then(|| {
+            // (kept inside the window when the button is close to its edge)
+            let anchor = anchored().snap_to_window_with_margin(px(12.)).child(self.filters_panel(window, cx));
+            div().absolute().top(px(44.)).left_0().child(deferred(anchor))
+        });
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id("filters")
+                    .h(px(36.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .bg(c(if open { S3 } else { S2 }))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(if open || count > 0 { T1 } else { T2 }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(S3)).text_color(c(T1)))
+                    .child(icon(Icon::Filter, 18.))
+                    .child("Filtres")
+                    .when(count > 0, |d| d.child(count_badge(count)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_filters(cx))),
+            )
+            .children(panel)
+    }
+
+    /// The filters, in sections. They apply at once, the panel stays open.
+    fn filters_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(Page::Library { lib, query, filters, .. }) = self.stack.last() else {
+            return div().into_any_element();
+        };
+        let choice = |id: String, icon: Option<Icon>, label: String, on: bool, change: fn(&mut LibraryQuery)| {
+            chip(SharedString::from(id), icon, label, on)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filters(change, cx)))
+        };
+
+        let mut state = vec![
+            choice("f-unplayed".into(), Some(Icon::Eye), "Non vus".into(), query.unplayed_only, |q| {
+                q.unplayed_only = !q.unplayed_only
+            }),
+            choice("f-favorites".into(), Some(Icon::Heart), "Favoris".into(), query.favorites_only, |q| {
+                q.favorites_only = !q.favorites_only
+            }),
+        ];
+        if has_resolution_filter(lib) {
+            state.push(choice("f-4k".into(), None, "4K".into(), query.only_4k, |q| q.only_4k = !q.only_4k));
+            state.push(choice("f-hdr".into(), None, "HDR".into(), query.only_hdr, |q| q.only_hdr = !q.only_hdr));
+        }
+
+        let ratings = [None].into_iter().chain(RATINGS.map(Some)).map(|rating| {
+            let label = rating.map_or("Toutes".to_string(), |r| format!("{r}+"));
+            chip(SharedString::from(format!("f-rating-{label}")), None, label, query.min_rating == rating)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.min_rating = rating, cx)))
+        });
+
+        let decades = [None].into_iter().chain(filters.decades().into_iter().map(Some)).map(|decade| {
+            let label = decade.map_or("Toutes".to_string(), decade_label);
+            chip(SharedString::from(format!("f-decade-{label}")), None, label, query.decade == decade)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.set_decade(decade), cx)))
+        });
+
+        // the years of the chosen decade, to narrow it down (another click: the whole decade again)
+        let years = query.decade.map(|d| filters.years_of(d)).filter(|years| years.len() > 1).map(|years| {
+            years.into_iter().map(|year| {
+                chip(SharedString::from(format!("f-year-{year}")), None, year.to_string(), query.year == Some(year))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_filters(|q| q.year = (q.year != Some(year)).then_some(year), cx)
+                    }))
+            })
+        });
+
+        let genres = filters.genres.iter().map(|g| {
+            let genre = g.clone();
+            chip(SharedString::from(format!("g-{g}")), None, g.clone(), query.genres.contains(g))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.toggle_genre(&genre), cx)))
+        });
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px_5()
+            .py_3()
+            .border_b_1()
+            .border_color(c(LINE))
+            .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Filtres"))
+            .when(query.active_filter_count() > 0, |d| {
+                d.child(
+                    button("f-reset", Btn::Ghost, Some(Icon::Retry), "Réinitialiser les filtres")
+                        .on_click(cx.listener(|this, _, _, cx| this.set_filters(LibraryQuery::clear_filters, cx))),
+                )
+            })
+            .child(button("f-close", Btn::Ghost, None, "Fermer").on_click(cx.listener(|this, _, _, cx| {
+                this.close_filters(cx);
+            })));
+
+        let height = (window.viewport_size().height / px(1.) - 24.).clamp(200., 600.);
+        div()
+            .id("filters-panel")
+            .occlude()
+            .w(px(FILTERS_W))
+            .max_h(px(height))
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(c(S1))
+            .border_1()
+            .border_color(c(LINE))
+            .shadow_lg()
+            .child(header)
+            .child(
+                div()
+                    .id("filters-sections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(filter_section("État & Qualité", state))
+                    .child(filter_section("Note minimale", ratings))
+                    .when(!filters.years.is_empty(), |d| {
+                        d.child(
+                            filter_section("Décennie", decades)
+                                .children(years.map(|years| div().flex().flex_wrap().gap_2().children(years))),
+                        )
+                    })
+                    .when(!filters.genres.is_empty(), |d| d.child(filter_section("Genres", genres))),
+            )
+            .into_any_element()
     }
 }

@@ -427,6 +427,14 @@ impl Item {
     pub fn runtime_secs(&self) -> Option<f64> {
         self.run_time_ticks.map(|t| t as f64 / TICKS_PER_SEC)
     }
+    /// Is one of the versions in HDR (HDR10, HLG, Dolby Vision…)? Needs the `MediaSources` field.
+    pub fn is_hdr(&self) -> bool {
+        self.media_sources
+            .iter()
+            .flat_map(|s| &s.media_streams)
+            .filter(|s| s.kind == "Video")
+            .any(|s| s.video_range_type.as_deref().is_some_and(|r| !["", "SDR", "Unknown"].contains(&r)))
+    }
     /// Resume position in seconds (0 if nothing to resume).
     pub fn resume_secs(&self) -> f64 {
         self.user_data.as_ref().map_or(0., |u| u.playback_position_ticks as f64 / TICKS_PER_SEC)
@@ -454,6 +462,44 @@ impl Item {
 pub struct QueryFilters {
     pub genres: Vec<String>,
     pub tags: Vec<String>,
+    pub years: Vec<i32>,
+}
+
+/// First decade offered on its own: the films before it share one choice, [`BEFORE_DECADES`].
+const FIRST_DECADE: i32 = 1980;
+/// The "decade" of everything older than [`FIRST_DECADE`].
+pub const BEFORE_DECADES: i32 = 0;
+/// No film is older than that (years are sent one by one to the server).
+const FIRST_FILM: i32 = 1870;
+
+/// Decade of `year`, by its first year.
+fn decade_of(year: i32) -> i32 {
+    if year < FIRST_DECADE { BEFORE_DECADES } else { year / 10 * 10 }
+}
+
+/// All the years of a decade.
+fn decade_years(decade: i32) -> std::ops::RangeInclusive<i32> {
+    if decade == BEFORE_DECADES { FIRST_FILM..=FIRST_DECADE - 1 } else { decade..=decade + 9 }
+}
+
+/// "Années 2010", "Avant 1980".
+pub fn decade_label(decade: i32) -> String {
+    if decade == BEFORE_DECADES { format!("Avant {FIRST_DECADE}") } else { format!("Années {decade}") }
+}
+
+impl QueryFilters {
+    /// Decades with at least one title, the latest first.
+    pub fn decades(&self) -> Vec<i32> {
+        let decades: std::collections::BTreeSet<i32> = self.years.iter().map(|y| decade_of(*y)).collect();
+        decades.into_iter().rev().collect()
+    }
+
+    /// Years of `decade` with at least one title, the latest first.
+    pub fn years_of(&self, decade: i32) -> Vec<i32> {
+        let years: std::collections::BTreeSet<i32> =
+            self.years.iter().copied().filter(|y| decade_of(*y) == decade).collect();
+        years.into_iter().rev().collect()
+    }
 }
 
 /// Genres TMDB does not offer for series (it has no "Romance", for instance), rebuilt
@@ -491,8 +537,8 @@ pub enum Sort {
     Random,
 }
 
-/// Titles asked for at once in random order: in practice, the whole library.
-const RANDOM_LIMIT: u32 = 10_000;
+/// Titles asked for at once when they cannot come page by page: in practice, the whole library.
+const WHOLE_LIBRARY: u32 = 10_000;
 
 /// Library query: sort, direction, filters.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -504,16 +550,62 @@ pub struct LibraryQuery {
     pub unplayed_only: bool,
     pub favorites_only: bool,
     pub only_4k: bool,
+    /// Sorted out here, not by the server: see `Client::hdr_titles`.
+    pub only_hdr: bool,
+    /// Lowest community rating, out of 10.
+    pub min_rating: Option<u32>,
+    /// First year of a decade, or [`BEFORE_DECADES`].
+    pub decade: Option<i32>,
+    /// A single year of the decade.
+    pub year: Option<i32>,
     /// Titles of any of these genres (empty: all).
     pub genres: Vec<String>,
 }
 
 impl LibraryQuery {
-    /// Number of titles to ask for at once, `page` in general. The server shuffles again at
-    /// each request: pages in random order would repeat some titles and miss others, so
-    /// everything comes in one go.
+    /// Do the titles come all at once, rather than page by page? In random order, the server
+    /// shuffles again at each request: pages would repeat some titles and miss others. The
+    /// HDR titles are only known once the whole library has been looked through.
+    pub fn in_one_go(&self) -> bool {
+        self.sort == Sort::Random || self.only_hdr
+    }
+
+    /// Number of titles to ask for at once, `page` in general.
     pub fn page_size(&self, page: u32) -> u32 {
-        if self.sort == Sort::Random { RANDOM_LIMIT } else { page }
+        if self.in_one_go() { WHOLE_LIBRARY } else { page }
+    }
+
+    /// Number of filters in use (each genre counts, a year goes with its decade).
+    pub fn active_filter_count(&self) -> usize {
+        let on = [
+            self.unplayed_only,
+            self.favorites_only,
+            self.only_4k,
+            self.only_hdr,
+            self.min_rating.is_some(),
+            self.decade.is_some() || self.year.is_some(),
+        ];
+        on.into_iter().filter(|on| *on).count() + self.genres.len()
+    }
+
+    /// Removes every filter; the sort stays.
+    pub fn clear_filters(&mut self) {
+        *self = Self { sort: self.sort, reversed: self.reversed, ..Default::default() };
+    }
+
+    /// Chooses a decade, any year of it (`None`: all of them).
+    pub fn set_decade(&mut self, decade: Option<i32>) {
+        self.decade = decade;
+        self.year = None;
+    }
+
+    /// Production years wanted (empty: all).
+    pub fn years(&self) -> Vec<i32> {
+        match (self.year, self.decade) {
+            (Some(year), _) => vec![year],
+            (None, Some(decade)) => decade_years(decade).collect(),
+            (None, None) => Vec::new(),
+        }
     }
 
     /// Adds `genre` to the filter, or removes it.
@@ -636,7 +728,77 @@ mod tests {
     fn random_order_is_asked_for_in_one_go() {
         let query = |sort| LibraryQuery { sort, ..Default::default() };
         assert_eq!(query(Sort::Rating).page_size(120), 120);
-        assert_eq!(query(Sort::Random).page_size(120), RANDOM_LIMIT);
+        assert_eq!(query(Sort::Random).page_size(120), WHOLE_LIBRARY);
+        assert_eq!(LibraryQuery { only_hdr: true, ..Default::default() }.page_size(120), WHOLE_LIBRARY);
+    }
+
+    #[test]
+    fn active_filters_are_counted_then_cleared() {
+        let sorted = LibraryQuery { sort: Sort::Year, reversed: true, ..Default::default() };
+        assert_eq!(sorted.active_filter_count(), 0);
+        let mut query = LibraryQuery {
+            unplayed_only: true,
+            favorites_only: true,
+            only_4k: true,
+            only_hdr: true,
+            min_rating: Some(7),
+            decade: Some(2010),
+            year: Some(2014),
+            genres: vec!["Drame".into(), "Action".into()],
+            ..sorted.clone()
+        };
+        assert_eq!(query.active_filter_count(), 8);
+        query.clear_filters();
+        assert_eq!(query, sorted);
+    }
+
+    #[test]
+    fn a_decade_stands_for_its_years() {
+        let mut query = LibraryQuery::default();
+        assert!(query.years().is_empty());
+        query.set_decade(Some(2020));
+        assert_eq!(query.years(), (2020..=2029).collect::<Vec<_>>());
+        query.year = Some(2023);
+        assert_eq!(query.years(), [2023]);
+        query.set_decade(Some(BEFORE_DECADES));
+        let years = query.years();
+        assert!(years.contains(&1895) && years.contains(&1979) && !years.contains(&1980));
+    }
+
+    #[test]
+    fn only_decades_with_titles_are_offered() {
+        let filters: QueryFilters =
+            serde_json::from_str(r#"{"Genres":["Drame"],"Years":[1927,1979,1980,1999,2010,2014,2023]}"#).unwrap();
+        assert_eq!(filters.genres, ["Drame"]);
+        assert_eq!(filters.decades(), [2020, 2010, 1990, 1980, BEFORE_DECADES]);
+        assert_eq!(filters.years_of(2010), [2014, 2010]);
+        assert_eq!(filters.years_of(BEFORE_DECADES), [1979, 1927]);
+        assert_eq!([decade_label(1990), decade_label(BEFORE_DECADES)], ["Années 1990", "Avant 1980"]);
+        assert!(QueryFilters::default().decades().is_empty());
+    }
+
+    #[test]
+    fn hdr_is_read_from_the_video_of_any_version() {
+        let hdr = |ranges: &[Option<&str>]| {
+            let source = |range: &Option<&str>| {
+                let stream = |kind: &str, range: Option<&str>| MediaStream {
+                    kind: kind.into(),
+                    video_range_type: range.map(String::from),
+                    ..Default::default()
+                };
+                let media_streams = vec![stream("Audio", Some("HDR10")), stream("Video", *range)];
+                MediaSource { media_streams, ..Default::default() }
+            };
+            Item { media_sources: ranges.iter().map(source).collect(), ..Default::default() }.is_hdr()
+        };
+        for range in ["HDR10", "HDR10Plus", "HLG", "DOVI", "DOVIWithSDR"] {
+            assert!(hdr(&[Some(range)]), "{range}");
+        }
+        assert!(hdr(&[Some("SDR"), Some("HDR10")]));
+        for range in [None, Some(""), Some("SDR"), Some("Unknown")] {
+            assert!(!hdr(&[range]), "{range:?}");
+        }
+        assert!(!hdr(&[]));
     }
 
     #[test]
