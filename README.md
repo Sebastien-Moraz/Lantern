@@ -82,6 +82,8 @@ scripts/build-android.sh
 ```
 
 Sans cette première étape, l'APK fonctionne normalement mais le son reste décodé par l'appareil.
+Même avec les bibliothèques FFmpeg embarquées, le passthrough HDMI est désactivé par défaut (à activer
+dans *Réglages → Son* si le volume est géré par la TV ou l'ampli).
 
 ### Paquets (AppImage, Flatpak, installateur Windows)
 
@@ -104,6 +106,9 @@ Sans cette première étape, l'APK fonctionne normalement mais le son reste déc
 | `Page préc.` `Page suiv.`, `[` `]` | Chapitre précédent / suivant |
 | `I` | Statistiques de lecture |
 | `?`, `F1` | Aide des raccourcis clavier |
+| `<` `>` | Ralentir / accélérer la lecture (fixe) |
+| `0`–`9` | Aller à 0–90 % de la vidéo (fixe) |
+| `Échap` | Fermer le menu, quitter le plein écran ou revenir en arrière (fixe) |
 | `Retour arrière`, `Ctrl+W` | Fermer la vidéo |
 | `Q`, `Ctrl+Q` | Quitter |
 
@@ -118,18 +123,21 @@ Les tests Android ont besoin du SDK : lance d'abord `scripts/build-android.sh`.
 
 ## Où sont les données
 
-Sous Linux, les comptes, les préférences et les fichiers récents sont dans `~/.local/state/lantern/`.
+Sous Linux, les comptes, les préférences et les fichiers récents sont dans `~/.local/state/lantern/`,
+le cache d'images dans `~/.cache/lantern/` et les téléchargements hors-ligne dans
+`~/.local/share/lantern/offline/` (sous Windows : `%APPDATA%\Lantern` et `%LOCALAPPDATA%\Lantern`).
 `jellyfin.json` et `accounts.json` contiennent les jetons de connexion : ne les partage pas.
 
 ## Organisation du code
 
 | Dossier | Contenu |
 |---|---|
-| `src/browse` | Catalogue, fiches, comptes et préférences |
-| `src/jellyfin` | Échanges avec le serveur, images, comptes |
+| `src/browse` | Catalogue, fiches, comptes, SyncPlay, hors-ligne et préférences |
+| `src/jellyfin` | Échanges avec le serveur, images, comptes, SyncPlay |
 | `src/player`, `src/mpv` | Lecteur et liaison avec libmpv |
 | `android/` | Application Android TV |
 | `shaders/` | Shaders intégrés au programme |
+| `packaging/`, `scripts/` | Empaquetage (AppImage, Flatpak, Windows) et scripts de compilation |
 | `patches/` | Copies modifiées de GPUI, blade-graphics et xattr |
 
 ## Crédits
