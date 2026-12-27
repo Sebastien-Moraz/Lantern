@@ -1,6 +1,8 @@
 //! Catalogue cards: 16:9 thumbnail (Resume, Next Up), 2:3 poster (rows,
 //! grids), and horizontal scrolling row with its arrows.
 
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, linear_color_stop, linear_gradient,
     point, prelude::*, px, white,
@@ -86,16 +88,12 @@ fn image_progress(fraction: Option<f32>) -> Option<Div> {
 impl Browser {
     /// 16:9 thumbnail: a click starts (or resumes) playback.
     /// `visible`: the card is on screen (or nearly); otherwise its image is not loaded.
-    pub(super) fn thumb_card(
-        &self,
-        item: &Item,
-        key: &str,
-        width: f32,
-        visible: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let target = item.clone();
-        let resume = if crate::prefs::get().resume { item.resume_secs() } else { 0. };
+    fn thumb_card(&self, item: &Item, key: &str, width: f32, visible: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        // (one copy, shared by what the mouse does)
+        let target = Arc::new(item.clone());
+        let hovered = target.clone();
+        let titled = target.clone();
+        let resume = if crate::prefs::resume() { item.resume_secs() } else { 0. };
         let group: SharedString = format!("{key}-{}", item.id).into();
         // "38 % · reste 1 h 59" if started, otherwise "S01E06 · Title" / year
         let sub = left_text(item).unwrap_or_else(|| subtitle(item, false));
@@ -105,11 +103,8 @@ impl Browser {
             .flex_none()
             .w(px(width))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.play(target.clone(), resume, cx)))
-            .on_hover(cx.listener({
-                let item = item.clone();
-                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.play(Item::clone(&target), resume, cx)))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| this.hover_card(&hovered, *h, cx)))
             .child(
                 div()
                     .relative()
@@ -134,22 +129,23 @@ impl Browser {
                             .group_hover(group.clone(), |s| s.border_color(white().opacity(0.9))),
                     ),
             )
-            .child(self.thumb_title(item, &group, cx))
+            .child(self.thumb_title(titled, &group, cx))
             .child(div().text_size(px(12.)).text_color(discreet()).truncate().child(sub))
     }
 
     /// Title under a thumbnail: a click on it opens the page of the series (for an
     /// episode) or of the film, instead of playing.
-    fn thumb_title(&self, item: &Item, group: &SharedString, cx: &mut Context<Self>) -> Div {
+    fn thumb_title(&self, item: Arc<Item>, group: &SharedString, cx: &mut Context<Self>) -> Div {
         let title = div().mt_2().font_weight(FontWeight::SEMIBOLD).truncate();
-        let series = match (item.kind.as_str(), &item.series_id) {
+        let text = card_title(&item);
+        let page = move || match (item.kind.as_str(), &item.series_id) {
             ("Episode", Some(id)) => Item {
                 id: id.clone(),
                 name: item.series_name.clone().unwrap_or_default(),
                 kind: "Series".into(),
                 ..Default::default()
             },
-            _ => item.clone(),
+            _ => Item::clone(&item),
         };
         // the link is only as wide as its text: the rest of the line still plays
         title.flex().child(
@@ -161,9 +157,9 @@ impl Browser {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // not the card's click (which plays)
                     cx.stop_propagation();
-                    this.open(series.clone(), cx);
+                    this.open(page(), cx);
                 }))
-                .child(card_title(item)),
+                .child(text),
         )
     }
 
@@ -177,7 +173,8 @@ impl Browser {
         visible: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let target = item.clone();
+        let target = Arc::new(item.clone());
+        let hovered = target.clone();
         let group: SharedString = format!("{key}-{}", item.id).into();
         let image = visible.then(|| self.picture(item, Shape::Poster)).flatten();
         let unplayed = item.user_data.as_ref().and_then(|u| u.unplayed_item_count).filter(|n| *n > 0);
@@ -188,11 +185,8 @@ impl Browser {
             .flex_none()
             .w(px(width))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open(target.clone(), cx)))
-            .on_hover(cx.listener({
-                let item = item.clone();
-                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open(Item::clone(&target), cx)))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| this.hover_card(&hovered, *h, cx)))
             .child(
                 div()
                     .relative()
@@ -245,7 +239,7 @@ impl Browser {
 
     /// Scrolling row: title, "See all" (optional), arrows, cards.
     /// `on_screen`: the row is on screen (or nearly). Only the visible cards (plus
-    /// a margin of one screen on each side) load their image: a row of 20 cards
+    /// a margin of one screen on each side) are built and load their image: a row of 20 cards
     /// shows only 4 to 8 of them, and each decoded image takes up RAM and video memory.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn row(
@@ -278,7 +272,10 @@ impl Browser {
             .iter()
             .enumerate()
             .map(|(n, i)| {
-                if thumbs {
+                // (the first one always is: it gives the row its height)
+                if n > 0 && !shown(n) {
+                    div().flex_none().w(px(pitch - GAP)).into_any_element()
+                } else if thumbs {
                     self.thumb_card(i, key, THUMB_W, shown(n), cx).into_any_element()
                 } else {
                     self.poster_card(i, key, POSTER_W, false, shown(n), cx).into_any_element()

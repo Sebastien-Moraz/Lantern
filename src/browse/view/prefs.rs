@@ -609,7 +609,7 @@ impl Browser {
         );
         // the other accounts of this computer
         let server = server.children(self.other_accounts().enumerate().map(|(i, account)| {
-            let target = account.clone();
+            let (target, forgotten) = (account.clone(), account.clone());
             div()
                 .px(px(22.))
                 .py(px(14.))
@@ -622,6 +622,10 @@ impl Browser {
                 .child(
                     button(("prefs-account", i), Btn::Secondary, None, tr("Utiliser ce compte", "Use this account"))
                         .on_click(cx.listener(move |this, _, _, cx| this.switch_account(target.clone(), cx))),
+                )
+                .child(
+                    button(("prefs-forget", i), Btn::Ghost, None, tr("Oublier", "Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.forget_account(&forgotten, cx))),
                 )
         }));
 

@@ -6,7 +6,11 @@
 //! written to `<id>.part`, renamed once complete. No token is ever written there.
 //!
 //! What is watched from here is always recorded on disk first, marked `dirty` until the
-//! server knows: `sync` sends it once the server can be reached again.
+//! server knows: `sync` sends it once the server can be reached again. (A mark set by hand
+//! is shown at once and written just after, see `record_played`.)
+//!
+//! Two locks: `Inner::disk` for whoever changes the index, held during the writing, and the
+//! one of the state, which the interface takes at every rendering: never held for the disk.
 //!
 //! The functions doing requests (`sync`) are blocking; the downloads have their own threads.
 
@@ -32,7 +36,7 @@ const SYNC_BATCH: usize = 100;
 const POSTER_WIDTH: u32 = 400;
 
 /// Which file of which account.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Key {
     pub server: String,
     pub user_id: String,
@@ -99,6 +103,13 @@ impl Download {
             item_id: self.item.id.clone(),
             source_id: self.source_id.clone(),
         }
+    }
+
+    fn is(&self, key: &Key) -> bool {
+        self.item.id == key.item_id
+            && self.source_id == key.source_id
+            && self.user_id == key.user_id
+            && self.server == key.server
     }
 
     fn of(&self, session: &Session) -> bool {
@@ -179,10 +190,73 @@ struct State {
     running: usize,
     /// Title being played: its progress is not to be sent by `sync`.
     playing: Option<String>,
+    /// Marks already in `downloads`, still to be written in the index.
+    pending: Vec<Mark>,
+    /// Being deleted (`delete_soon`): no longer shown.
+    deleting: HashSet<Key>,
+    /// Their file is gone from the disk (see `check_files`).
+    missing: HashSet<Key>,
+}
+
+impl State {
+    fn active_of(&self, session: &Session) -> Vec<Arc<Active>> {
+        let of = |a: &&Arc<Active>| a.key.server == session.server && a.key.user_id == session.user_id;
+        self.active.iter().filter(of).cloned().collect()
+    }
+
+    /// Downloads of the account that are to be shown.
+    fn shown<'a>(&'a self, session: &'a Session) -> impl Iterator<Item = &'a Download> {
+        self.downloads.iter().filter(move |d| d.of(session) && self.is_shown(d))
+    }
+
+    fn is_shown(&self, d: &Download) -> bool {
+        !d.deleted && (self.deleting.is_empty() || !self.deleting.contains(&d.key()))
+    }
+
+    /// Is this download there, as far as is known, file included?
+    fn holds(&self, key: &Key) -> bool {
+        !self.missing.contains(key) && self.downloads.iter().any(|d| d.is(key) && self.is_shown(d))
+    }
+}
+
+/// How far a title was watched, to be put in the list.
+#[derive(Clone)]
+struct Mark {
+    session: (String, String),
+    item_id: String,
+    progress: Progress,
+}
+
+impl Mark {
+    fn concerns(&self, d: &Download) -> bool {
+        d.server == self.session.0 && d.user_id == self.session.1 && d.item.id == self.item_id
+    }
+
+    fn apply(&self, list: &mut [Download]) {
+        for d in list.iter_mut().filter(|d| self.concerns(d)) {
+            (d.local_position_ticks, d.local_played, d.watched_at) =
+                (self.progress.position_ticks, self.progress.played, self.progress.watched_at);
+            d.dirty = true;
+        }
+    }
+}
+
+/// What the page of the downloads shows for an account.
+#[derive(Default)]
+pub struct Snapshot {
+    /// Under way (or failed), in the order they were asked for.
+    pub active: Vec<Arc<Active>>,
+    /// On this computer, the latest first; whether the file is still there.
+    pub done: Vec<(Download, bool)>,
+    /// Space taken on the disk: by the downloads of the account, by those of the others.
+    pub mine: u64,
+    pub others: u64,
 }
 
 struct Inner {
     dir: PathBuf,
+    /// Held while the index is changed on disk; always taken before the state.
+    disk: Mutex<()>,
     state: Mutex<State>,
     /// A download may have its turn, or was given up while waiting for it.
     turn: Condvar,
@@ -343,7 +417,7 @@ impl Offline {
             }
         };
         let state = Mutex::new(State { downloads, ..Default::default() });
-        Self(Arc::new(Inner { dir, state, turn: Condvar::new() }))
+        Self(Arc::new(Inner { dir, disk: Mutex::new(()), state, turn: Condvar::new() }))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -351,37 +425,73 @@ impl Offline {
     }
 
     /// Changes the list, on disk first (read again: another window may have changed it).
-    fn change<R>(&self, state: &mut State, change: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R, String> {
+    /// Not to be called with the state locked, nor by the interface.
+    fn change<R>(&self, change: impl FnOnce(&mut Vec<Download>) -> R) -> Result<R, String> {
+        let _disk = lock(&self.0.disk);
         let mut downloads = match read_index(&self.0.dir) {
             Ok(list) => list,
             // (written over what could not be read, the list would lose what it holds)
             Err(Unread::Disk(e)) => return Err(list_error(e)),
-            Err(Unread::Missing | Unread::Invalid) => state.downloads.clone(),
+            Err(Unread::Missing | Unread::Invalid) => self.state().downloads.clone(),
         };
+        // (what was marked before comes first)
+        let pending = self.state().pending.clone();
+        pending.iter().for_each(|m| m.apply(&mut downloads));
         let r = change(&mut downloads);
         write_index(&self.0.dir, &downloads)?;
+        let mut state = self.state();
+        // (only taken out here, `disk` being held: those are still the first ones)
+        state.pending.drain(..pending.len());
+        // marked during the writing: their turn comes next
+        state.pending.iter().for_each(|m| m.apply(&mut downloads));
         state.downloads = downloads;
         Ok(r)
     }
 
+    /// Writes the marks not in the index yet.
+    fn flush(&self) {
+        if self.state().pending.is_empty() {
+            return;
+        }
+        if let Err(e) = self.change(|_| ()) {
+            eprintln!("Offline progress not saved: {e}");
+        }
+    }
+
+    /// Looks for the files on the disk: a download whose file was deleted by something else
+    /// is no longer offered as being there. `true` if something changed. Blocking.
+    pub fn check_files(&self) -> bool {
+        let files: Vec<PathBuf> = self.state().downloads.iter().map(|d| d.file_path.clone()).collect();
+        let gone: HashSet<PathBuf> = files.into_iter().filter(|f| !f.is_file()).collect();
+        let mut state = self.state();
+        // (one that finished meanwhile was not looked at: it is there)
+        let missing = state.downloads.iter().filter(|d| gone.contains(&d.file_path)).map(Download::key).collect();
+        let changed = state.missing != missing;
+        state.missing = missing;
+        changed
+    }
+
     // ------------------------------------------------------------ what is there
 
-    /// Downloads of the account, the latest first.
-    pub fn list(&self, session: &Session) -> Vec<Download> {
+    /// Everything the page of the downloads shows.
+    pub fn snapshot(&self, session: &Session) -> Snapshot {
         let state = self.state();
-        let mut list: Vec<_> = state.downloads.iter().filter(|d| d.of(session) && !d.deleted).cloned().collect();
-        list.sort_by_key(|d| std::cmp::Reverse(d.downloaded_at));
-        list
+        let size = |d: &Download| d.size_bytes;
+        let all: u64 = state.downloads.iter().filter(|d| state.is_shown(d)).map(size).sum();
+        let mine = state.shown(session).map(size).sum();
+        let there = |d: &Download| state.missing.is_empty() || !state.missing.contains(&d.key());
+        let mut done: Vec<_> = state.shown(session).map(|d| (d.clone(), there(d))).collect();
+        done.sort_by_key(|(d, _)| std::cmp::Reverse(d.downloaded_at));
+        Snapshot { active: state.active_of(session), done, mine, others: all - mine }
     }
 
     pub fn count(&self, session: &Session) -> usize {
-        self.state().downloads.iter().filter(|d| d.of(session) && !d.deleted).count()
+        self.state().shown(session).count()
     }
 
     /// Downloads of the account under way (or failed), in the order they were asked for.
     pub fn active(&self, session: &Session) -> Vec<Arc<Active>> {
-        let of = |a: &&Arc<Active>| a.key.server == session.server && a.key.user_id == session.user_id;
-        self.state().active.iter().filter(of).cloned().collect()
+        self.state().active_of(session)
     }
 
     pub fn active_one(&self, key: &Key) -> Option<Arc<Active>> {
@@ -395,24 +505,23 @@ impl Offline {
 
     /// The download of a title: the version `source`, any without it.
     pub fn find(&self, session: &Session, item_id: &str, source: Option<&str>) -> Option<Download> {
-        let wanted = |d: &&Download| {
-            d.of(session) && !d.deleted && d.item.id == item_id && source.is_none_or(|s| s == d.source_id)
-        };
-        self.state().downloads.iter().find(wanted).cloned()
+        let wanted = |d: &&Download| d.item.id == item_id && source.is_none_or(|s| s == d.source_id);
+        self.state().shown(session).find(wanted).cloned()
     }
 
     /// Version of the title that was downloaded, if there is one.
     pub fn version(&self, session: &Session, item_id: &str) -> Option<String> {
-        self.find(session, item_id, None).map(|d| d.source_id)
+        self.state().shown(session).find(|d| d.item.id == item_id).map(|d| d.source_id.clone())
     }
 
-    /// Space taken on the disk: by the downloads of the account, by those of the others.
-    pub fn disk_usage(&self, session: &Session) -> (u64, u64) {
-        let state = self.state();
-        let sum = |mine: bool| {
-            state.downloads.iter().filter(|d| !d.deleted && d.of(session) == mine).map(|d| d.size_bytes).sum()
-        };
-        (sum(true), sum(false))
+    /// Poster kept with the download of a title.
+    pub fn poster(&self, session: &Session, item_id: &str) -> Option<PathBuf> {
+        self.state().shown(session).find(|d| d.item.id == item_id)?.poster_path.clone()
+    }
+
+    /// Is this version there? (Its file is not looked for on the disk here: see `check_files`.)
+    pub fn has(&self, key: &Key) -> bool {
+        self.state().holds(key)
     }
 
     /// The downloaded episode that directly follows `episode` in its series.
@@ -422,22 +531,18 @@ impl Offline {
         let at = |season, number| {
             let state = self.state();
             let follows = |d: &&Download| {
-                d.of(session)
-                    && !d.deleted
-                    && d.item.series_id.as_ref() == Some(series)
+                d.item.series_id.as_ref() == Some(series)
                     && d.item.parent_index_number == Some(season)
                     && d.item.index_number == Some(number)
             };
-            state.downloads.iter().find(follows).map(Download::watched_item)
+            state.shown(session).find(follows).map(Download::watched_item)
         };
         at(season, number + 1).or_else(|| {
             // the next season only after the last episode, which only the server knows: not
             // if a later episode of this one is there
             let state = self.state();
-            let later = state.downloads.iter().any(|d| {
-                d.of(session)
-                    && !d.deleted
-                    && d.item.series_id.as_ref() == Some(series)
+            let later = state.shown(session).any(|d| {
+                d.item.series_id.as_ref() == Some(series)
                     && d.item.parent_index_number == Some(season)
                     && d.item.index_number > Some(number)
             });
@@ -464,7 +569,8 @@ impl Offline {
         {
             let mut state = self.state();
             let running = state.active.iter().any(|a| a.key == key && a.error().is_none());
-            if running || state.downloads.iter().any(|d| !d.deleted && d.key() == key) {
+            // (one whose file is gone is downloaded again)
+            if running || state.holds(&key) {
                 return;
             }
             state.active.retain(|a| a.key != key); // (the failed one)
@@ -498,6 +604,18 @@ impl Offline {
 
     /// The app ends, and the threads with it: nothing unfinished stays behind.
     pub fn shutdown(&self) {
+        self.give_up_downloads();
+        // asked for, perhaps not done yet
+        let left: Vec<Key> = self.state().deleting.iter().cloned().collect();
+        for key in left {
+            if let Err(e) = self.delete(&key) {
+                eprintln!("Download not deleted: {e}");
+            }
+        }
+        self.flush();
+    }
+
+    fn give_up_downloads(&self) {
         let mut state = self.state();
         for a in state.active.drain(..) {
             a.cancel.store(true, Ordering::Relaxed);
@@ -618,8 +736,6 @@ impl Offline {
             item: without_secrets(item),
             ..Default::default()
         };
-        // from here on, nothing can be cancelled halfway: `cancel` needs the state too
-        let mut state = self.state();
         if active.cancelled() {
             return Err(tr("téléchargement annulé", "download canceled").into());
         }
@@ -630,7 +746,7 @@ impl Offline {
         std::fs::rename(&part, &download.file_path)
             .map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
         written.files.push(download.file_path.clone());
-        self.change(&mut state, |list| {
+        let old = self.change(|list| {
             // watched here before, and deleted since: the server still has to be told
             let known = list.iter().find(|d| d.dirty && d.of(client.session()) && d.item.id == *item_id);
             if let Some(d) = known {
@@ -638,18 +754,41 @@ impl Offline {
                 (download.local_position_ticks, download.local_played, download.watched_at) =
                     (d.local_position_ticks, d.local_played, d.watched_at);
             }
-            list.retain(|d| d.key() != active.key);
+            let old: Vec<Download> = list.extract_if(.., |d| d.is(&active.key)).collect();
             list.push(download);
+            old
         })?;
         written.keep = true;
+        // what is left of the one it replaces (its file was gone): nothing else knows them
+        for f in old.iter().flat_map(Download::files).filter(|f| !written.files.contains(f)) {
+            let _ = std::fs::remove_file(f);
+        }
+        let mut state = self.state();
+        state.missing.remove(&active.key);
+        if active.cancelled() {
+            // given up while it was put in the list
+            drop(state);
+            self.delete(&active.key)?;
+            return Err(tr("téléchargement annulé", "download canceled").into());
+        }
         state.active.retain(|a| a.key != active.key);
         Ok(())
     }
 
-    /// Deletes a download and all its files.
+    /// The download is no longer shown, before `delete` is called in the background.
+    pub fn delete_soon(&self, key: &Key) {
+        self.state().deleting.insert(key.clone());
+    }
+
+    /// Deletes a download and all its files. If that fails, it is shown again. Blocking.
     pub fn delete(&self, key: &Key) -> Result<(), String> {
-        let mut state = self.state();
-        let Some(d) = state.downloads.iter().find(|d| d.key() == *key).cloned() else { return Ok(()) };
+        let result = self.delete_files(key);
+        self.state().deleting.remove(key);
+        result
+    }
+
+    fn delete_files(&self, key: &Key) -> Result<(), String> {
+        let Some(d) = self.state().downloads.iter().find(|d| d.is(key)).cloned() else { return Ok(()) };
         for f in d.files() {
             match std::fs::remove_file(f) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -658,8 +797,9 @@ impl Offline {
                 _ => {}
             }
         }
-        self.change(&mut state, |list| {
-            for d in list.iter_mut().filter(|d| d.key() == *key) {
+        self.change(|list| {
+            // (by its file too: it may have been downloaded again meanwhile)
+            for d in list.iter_mut().filter(|o| o.is(key) && o.file_path == d.file_path) {
                 d.deleted = true;
             }
             list.retain(|d| !d.deleted || d.dirty);
@@ -684,28 +824,38 @@ impl Offline {
         self.set_progress(session, item_id, ticks, played)
     }
 
-    /// Marks a downloaded title as watched or not, from the start.
+    /// Marks a downloaded title as watched or not, from the start. Shown at once, written on
+    /// disk just after, by another thread (`shutdown` waits for it).
     pub fn record_played(&self, session: &Session, item_id: &str, played: bool) -> Option<Progress> {
-        self.set_progress(session, item_id, 0, played)
+        let mark = self.mark(session, item_id, 0, played)?;
+        {
+            let mut state = self.state();
+            mark.apply(&mut state.downloads);
+            state.pending.push(mark.clone());
+        }
+        let this = self.clone();
+        if std::thread::Builder::new().name("offline-index".into()).spawn(move || this.flush()).is_err() {
+            self.flush();
+        }
+        Some(mark.progress)
+    }
+
+    /// The mark to put on a title, if it is among the downloads.
+    fn mark(&self, session: &Session, item_id: &str, ticks: i64, played: bool) -> Option<Mark> {
+        let mark = Mark {
+            session: (session.server.clone(), session.user_id.clone()),
+            item_id: item_id.into(),
+            progress: Progress { position_ticks: ticks, played, watched_at: now() },
+        };
+        self.state().downloads.iter().any(|d| mark.concerns(d)).then_some(mark)
     }
 
     fn set_progress(&self, session: &Session, item_id: &str, ticks: i64, played: bool) -> Option<Progress> {
-        let mut state = self.state();
-        let concerned = |d: &Download| d.of(session) && d.item.id == item_id;
-        if !state.downloads.iter().any(concerned) {
-            return None;
-        }
-        let progress = Progress { position_ticks: ticks, played, watched_at: now() };
-        let r = self.change(&mut state, |list| {
-            for d in list.iter_mut().filter(|d| concerned(d)) {
-                (d.local_position_ticks, d.local_played, d.watched_at) = (ticks, played, progress.watched_at);
-                d.dirty = true;
-            }
-        });
-        if let Err(e) = r {
+        let mark = self.mark(session, item_id, ticks, played)?;
+        if let Err(e) = self.change(|list| mark.apply(list)) {
             eprintln!("Offline progress not saved: {e}");
         }
-        Some(progress)
+        Some(mark.progress)
     }
 
     /// The server knows `progress`; what was watched since still has to be sent.
@@ -715,17 +865,16 @@ impl Offline {
 
     /// `progress` is settled with the server, whose own state replaces it if it is given.
     fn settle(&self, session: &Session, item_id: &str, progress: &Progress, server: Option<(i64, bool)>) {
-        let mut state = self.state();
         let concerned = |d: &Download| {
             d.of(session)
                 && d.item.id == item_id
                 && d.progress() == *progress
                 && (d.dirty || server.is_some_and(|s| s != (d.local_position_ticks, d.local_played)))
         };
-        if !state.downloads.iter().any(concerned) {
+        if !self.state().downloads.iter().any(concerned) {
             return;
         }
-        let r = self.change(&mut state, |list| {
+        let r = self.change(|list| {
             for d in list.iter_mut().filter(|d| concerned(d)) {
                 d.dirty = false;
                 if let Some((ticks, played)) = server {
@@ -993,7 +1142,7 @@ mod tests {
             ..Default::default()
         };
         let key = d.key();
-        offline.change(&mut offline.state(), |list| list.push(d)).unwrap();
+        offline.change(|list| list.push(d)).unwrap();
         key
     }
 
@@ -1129,12 +1278,12 @@ mod tests {
         std::fs::create_dir(folder.0.join("index.json")).unwrap();
         let offline = Offline::open(folder.0.clone());
         assert_eq!(folder.files(), ["index.json"]);
-        assert!(offline.change(&mut offline.state(), |list| list.clear()).is_err());
+        assert!(offline.change(|list| list.clear()).is_err());
         // back again: nothing was lost
         std::fs::remove_dir(folder.0.join("index.json")).unwrap();
         let kept = Download { item: film_item(), source_id: "v1".into(), ..Default::default() };
         write_index(&folder.0, &[kept]).unwrap();
-        offline.change(&mut offline.state(), |_| ()).unwrap();
+        offline.change(|_| ()).unwrap();
         assert_eq!(offline.state().downloads.len(), 1);
         assert_eq!(folder.files(), ["index.json"]);
     }
@@ -1194,11 +1343,102 @@ mod tests {
         let key = add(&offline, &a, film_item(), 1000);
         add(&offline, &a, Item { id: "other".into(), ..Default::default() }, 200);
         add(&offline, &b, Item { id: "theirs".into(), ..Default::default() }, 30);
-        assert_eq!(offline.disk_usage(&a), (1200, 30));
+        let usage = || (offline.snapshot(&a).mine, offline.snapshot(&a).others);
+        assert_eq!(usage(), (1200, 30));
         offline.delete(&key).unwrap();
-        assert_eq!(offline.disk_usage(&a), (200, 30));
+        assert_eq!(usage(), (200, 30));
         assert!(!folder.files().iter().any(|f| f.starts_with("film")));
         assert_eq!(Offline::open(folder.0.clone()).count(&a), 1);
+    }
+
+    #[test]
+    fn a_mark_set_by_hand_is_shown_at_once_and_written_just_after() {
+        let folder = Folder::new("mark");
+        let offline = Offline::open(folder.0.clone());
+        let a = account("a");
+        add(&offline, &a, film_item(), 1);
+        let on_disk = || read_index(&folder.0).ok().unwrap()[0].local_played;
+        {
+            // the index is being written by someone else: nothing waits for it
+            let _disk = lock(&offline.0.disk);
+            assert!(offline.record_played(&a, "film", true).is_some());
+            assert!(offline.record_played(&a, "unknown", true).is_none());
+            let d = &offline.snapshot(&a).done[0].0;
+            assert!(d.local_played && d.dirty);
+            assert!(!on_disk());
+        }
+        wait_until(on_disk);
+        // the last one wins, and the end of the app waits for it
+        offline.record_played(&a, "film", true).unwrap();
+        let last = offline.record_played(&a, "film", false).unwrap();
+        offline.shutdown();
+        assert!(!on_disk() && offline.state().pending.is_empty());
+        offline.mark_synced(&a, "film", &last);
+        assert!(!Offline::open(folder.0.clone()).has_unsent(&a));
+    }
+
+    #[test]
+    fn a_change_does_not_lose_the_marks_still_to_be_written() {
+        let folder = Folder::new("pending");
+        let offline = Offline::open(folder.0.clone());
+        let a = account("a");
+        add(&offline, &a, film_item(), 1);
+        let mark = |played| offline.mark(&a, "film", 0, played).unwrap();
+        // (made before the state is locked: `mark` looks at it too)
+        let (first, second) = (mark(true), mark(false));
+        offline.state().pending.push(first);
+        // another one comes while the index is being written
+        offline
+            .change(|list| {
+                assert!(list[0].local_played);
+                offline.state().pending.push(second);
+            })
+            .unwrap();
+        assert!(read_index(&folder.0).ok().unwrap()[0].local_played);
+        assert!(!offline.find(&a, "film", None).unwrap().local_played);
+        assert_eq!(offline.state().pending.len(), 1);
+        offline.flush();
+        assert!(!read_index(&folder.0).ok().unwrap()[0].local_played);
+    }
+
+    #[test]
+    fn a_download_being_deleted_is_hidden_and_the_end_of_the_app_finishes_it() {
+        let folder = Folder::new("delete-soon");
+        let offline = Offline::open(folder.0.clone());
+        let a = account("a");
+        let key = add(&offline, &a, film_item(), 10);
+        offline.delete_soon(&key);
+        assert!(!offline.has(&key) && offline.version(&a, "film").is_none() && offline.poster(&a, "film").is_none());
+        let seen = offline.snapshot(&a);
+        assert!(seen.done.is_empty() && seen.mine == 0);
+        assert_eq!(offline.count(&a), 0);
+        assert!(folder.files().contains(&"film.mkv".to_string()));
+        offline.shutdown();
+        assert_eq!(folder.files(), ["index.json"]);
+        assert!(offline.state().deleting.is_empty());
+    }
+
+    #[test]
+    fn a_file_deleted_by_something_else_can_be_downloaded_again() {
+        let folder = Folder::new("gone");
+        let (_, client) = Server::default().start();
+        let offline = Offline::open(folder.0.clone());
+        let session = client.session().clone();
+        let key = add(&offline, &session, film_item(), 10);
+        assert!(!offline.check_files());
+        assert!(offline.has(&key) && offline.snapshot(&session).done[0].1);
+        std::fs::remove_file(folder.0.join("film.mkv")).unwrap();
+        assert!(offline.check_files());
+        assert!(!offline.has(&key) && !offline.snapshot(&session).done[0].1);
+
+        offline.start(&client, &film_item(), "v1");
+        wait_until(|| !offline.busy());
+        assert!(offline.has(&key));
+        let done = offline.snapshot(&session).done;
+        assert_eq!((done.len(), done[0].1), (1, true));
+        assert!(done[0].0.file_path.is_file());
+        // nothing is left of the old one: the film, its poster, its subtitle, the index
+        assert_eq!(folder.files().len(), 4, "{:?}", folder.files());
     }
 
     #[test]

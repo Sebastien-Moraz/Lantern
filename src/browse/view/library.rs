@@ -3,14 +3,17 @@
 //! filters in a panel opened by a single button (state, quality, rating, decade, genres),
 //! poster grid loaded as you scroll.
 
+use std::ops::Range;
+
 use gpui::{
     AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, anchored, deferred, div, prelude::*, px,
     uniform_list,
 };
 
 use super::login::error_box;
+use super::rows::{Rows, rows};
 use super::shell::thousands;
-use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
+use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, loading_line, page_title, secondary, skeleton};
 use crate::browse::{Browser, Page};
 use crate::i18n::tr;
 use crate::icons::Icon;
@@ -60,6 +63,39 @@ fn load_failure(error: &str, cx: &mut Context<Browser>) -> Div {
 }
 
 impl Browser {
+    /// Grid of posters inside a page that scrolls as a whole: only the rows on screen are built.
+    /// `items`: the titles, in the page displayed.
+    pub(super) fn poster_grid(
+        &self,
+        key: &'static str,
+        count: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+        items: fn(&Page) -> &[Item],
+    ) -> Rows {
+        let (cols, card) = grid_columns(width);
+        let row_h = grid_row_height(card) - ROW_GAP;
+        rows(key, count.div_ceil(cols), row_h, ROW_GAP, cx, move |this, range, cx| {
+            let Some(page) = this.stack.last() else { return Vec::new() };
+            let titles = |rows: Range<usize>| {
+                let all = items(page);
+                &all[(rows.start * cols).min(all.len())..(rows.end * cols).min(all.len())]
+            };
+            let around = [range.end..range.end + PREFETCH_ROWS, range.start.saturating_sub(PREFETCH_ROWS)..range.start];
+            let shown = titles(range)
+                .chunks(cols)
+                .map(|row| {
+                    let cards: Vec<_> = row.iter().map(|i| this.poster_card(i, key, card, true, true, cx)).collect();
+                    div().h(px(row_h)).flex().gap(px(GAP)).children(cards).into_any_element()
+                })
+                .collect();
+            for i in around.into_iter().flat_map(titles) {
+                this.prefetch_picture(i, super::Shape::Poster);
+            }
+            shown
+        })
+    }
+
     pub(super) fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Library { lib, items, total, loading, load_error, query, filters_open, .. }) = self.stack.last()
         else {
@@ -172,7 +208,7 @@ impl Browser {
             let grid = uniform_list(
                 "library-grid",
                 rows,
-                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                cx.processor(move |this, range: Range<usize>, _, cx| {
                     let Some(Page::Library { items, total, loading, load_error, exhausted, .. }) = this.stack.last()
                     else {
                         return Vec::new();
@@ -191,12 +227,12 @@ impl Browser {
                     let start = range.start;
                     let first = (start * cols).min(items.len());
                     let last = (range.end * cols).min(items.len());
-                    let items: Vec<Item> = items[first..last].to_vec();
+                    let shown = &items[first..last];
                     let (before, after) =
                         (start.saturating_sub(PREFETCH_ROWS)..start, range.end..range.end + PREFETCH_ROWS);
                     let rows: Vec<_> = range
                         .map(|r| {
-                            let cards: Vec<_> = items
+                            let cards: Vec<_> = shown
                                 .iter()
                                 .skip((r - start) * cols)
                                 .take(cols)
@@ -207,12 +243,10 @@ impl Browser {
                         .collect();
                     // Rows next to the screen are loaded ahead of time, requested after
                     // the visible ones: a free thread takes a request as soon as it arrives.
-                    if let Some(Page::Library { items, .. }) = this.stack.last() {
-                        for rows in [after, before] {
-                            let (a, b) = ((rows.start * cols).min(items.len()), (rows.end * cols).min(items.len()));
-                            for i in &items[a..b] {
-                                this.prefetch_picture(i, super::Shape::Poster);
-                            }
+                    for rows in [after, before] {
+                        let (a, b) = ((rows.start * cols).min(items.len()), (rows.end * cols).min(items.len()));
+                        for i in &items[a..b] {
+                            this.prefetch_picture(i, super::Shape::Poster);
                         }
                     }
                     rows
@@ -283,7 +317,7 @@ impl Browser {
 
     /// The filters, in sections. They apply at once, the panel stays open.
     fn filters_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Library { lib, query, filters, .. }) = self.stack.last() else {
+        let Some(Page::Library { lib, query, filters, filters_loading, .. }) = self.stack.last() else {
             return div().into_any_element();
         };
         let choice = |id: String, icon: Option<Icon>, label: String, on: bool, change: fn(&mut LibraryQuery)| {
@@ -389,7 +423,10 @@ impl Browser {
                                 .children(years.map(|years| div().flex().flex_wrap().gap_2().children(years))),
                         )
                     })
-                    .when(!filters.genres.is_empty(), |d| d.child(filter_section("Genres", genres))),
+                    .when(!filters.genres.is_empty(), |d| d.child(filter_section("Genres", genres)))
+                    .when(*filters_loading && filters.years.is_empty() && filters.genres.is_empty(), |d| {
+                        d.child(loading_line("filters-loading"))
+                    }),
             )
             .into_any_element()
     }

@@ -938,7 +938,7 @@ impl Client {
     /// Adds an item to the user's favorites, or removes it.
     pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
         let path = format!("/UserFavoriteItems/{item_id}?userId={}", self.user());
-        if favorite { self.post(&path, None) } else { self.delete(&path, "favori") }
+        if favorite { self.post(&path, None) } else { self.delete(&path, tr("favori", "favorite")) }
     }
 
     /// The signed-in user, as the server knows it now.

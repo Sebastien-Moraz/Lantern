@@ -9,7 +9,7 @@
 //!
 //! Disk cache: at most `DISK_MAX` bytes; beyond that, the least recently displayed
 //! images are deleted, as well as those not displayed for `DISK_MAX_AGE`.
-//! Cleanup runs at launch, then after every `DISK_PRUNE_EVERY` downloads.
+//! Cleanup runs at launch, then after every `DISK_PRUNE_EVERY` downloads, on a thread of its own.
 //!
 //! Images evicted from the memory cache must be released by the interface
 //! (`cx.drop_image`): see `take_evicted`.
@@ -24,9 +24,12 @@ use super::Client;
 
 /// Maximum memory for decoded images: each one is kept in RAM *and* as a GPU texture.
 /// A 200 px wide poster weighs ≈ 0.25 MB, a 1920 px backdrop ≈ 8 MB; so we count
-/// in bytes. 96 MB cover several screens of grid; beyond that, the least recently
-/// displayed images are read again from the disk cache.
-const CAPACITY_BYTES: usize = 96 << 20;
+/// in bytes. 192 MB cover several screens of grid, even at twice the scale; beyond that,
+/// the least recently displayed images are read again from the disk cache.
+const CAPACITY_BYTES: usize = 192 << 20;
+/// Longest side of a decoded image: the server resizes its own, but a file of this computer
+/// (or a server that ignores the size asked for) may be far larger than any screen needs.
+const MAX_SIDE: u32 = 2560;
 /// A failed image is requested again after this delay (transient network error).
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 /// Downloads mostly wait for the server (which resizes each image on its first
@@ -39,6 +42,9 @@ const PLACEHOLDER_MAX: usize = 600;
 const DISK_MAX: u64 = 300 << 20;
 const DISK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 24 * 3600);
 const DISK_PRUNE_EVERY: u32 = 200;
+/// The date of last display of a file is only brought up to date once it is this old: not a
+/// write on the disk for every image shown.
+const TOUCH_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 enum Entry {
     Loading,
@@ -56,6 +62,9 @@ enum Entry {
     Failed(std::time::Instant),
 }
 
+/// Decoded previews by BlurHash. `None`: invalid, not to be decoded again.
+type Placeholders = HashMap<String, Option<Arc<RenderImage>>>;
+
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
@@ -72,8 +81,8 @@ struct State {
     /// Images requested by the screen while they were not ready (blurred preview shown).
     awaited: std::collections::HashSet<String>,
     /// Decoded blurred previews, by size (the same BlurHash may be shown as a poster and as a
-    /// thumbnail), then by BlurHash.
-    placeholders: HashMap<(u32, u32), HashMap<String, Arc<RenderImage>>>,
+    /// thumbnail).
+    placeholders: HashMap<(u32, u32), Placeholders>,
     evicted: Vec<Arc<RenderImage>>,
     /// Downloads since the last disk cache cleanup.
     downloads: u32,
@@ -83,6 +92,8 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     client: Mutex<Option<Client>>,
+    /// Asks the cleanup thread for a pass.
+    prune: std::sync::mpsc::SyncSender<()>,
     on_ready: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -119,7 +130,7 @@ impl State {
     /// Gives all the blurred previews up.
     fn drop_placeholders(&mut self) {
         let old = std::mem::take(&mut self.placeholders);
-        self.evicted.extend(old.into_values().flat_map(HashMap::into_values));
+        self.evicted.extend(old.into_values().flat_map(HashMap::into_values).flatten());
     }
 
     /// Forgets every image, those being downloaded included.
@@ -141,25 +152,35 @@ impl State {
         if self.bytes <= CAPACITY_BYTES {
             return;
         }
-        let mut ready: Vec<(u64, String)> = self
+        let mut ready: Vec<(u64, usize)> = self
             .entries
-            .iter()
-            .filter_map(|(url, e)| match e {
-                Entry::Ready { used, .. } if *used != keep => Some((*used, url.clone())),
+            .values()
+            .filter_map(|e| match e {
+                Entry::Ready { used, bytes, .. } if *used != keep => Some((*used, *bytes)),
                 _ => None,
             })
             .collect();
         ready.sort_unstable();
-        for (_, url) in ready {
+        // everything last displayed up to this moment goes
+        let mut until = None;
+        for (used, bytes) in ready {
             // we go back down to 90%: not a full sort for every new image
             if self.bytes <= CAPACITY_BYTES / 10 * 9 {
                 break;
             }
-            if let Some(Entry::Ready { image, bytes, .. }) = self.entries.remove(&url) {
-                self.bytes -= bytes;
-                self.evicted.push(image);
-            }
+            self.bytes -= bytes;
+            until = Some(used);
         }
+        let Some(until) = until else { return };
+        let evicted = &mut self.evicted;
+        self.entries.retain(|_, e| match e {
+            // (each moment is that of a single image)
+            Entry::Ready { used, image, .. } if *used <= until && *used != keep => {
+                evicted.push(image.clone());
+                false
+            }
+            _ => true,
+        });
     }
 }
 
@@ -169,13 +190,22 @@ pub struct ImageCache(Arc<Shared>);
 impl ImageCache {
     /// `on_ready` is called (from a background thread) when an image is ready.
     pub fn new(on_ready: impl Fn() + Send + Sync + 'static) -> Self {
+        // (one pass waiting is enough, whoever asks for it)
+        let (prune, asked) = std::sync::mpsc::sync_channel(1);
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             wake: Condvar::new(),
             client: Mutex::new(None),
+            prune,
             on_ready: Box::new(on_ready),
         });
-        let _ = std::thread::Builder::new().name("images-prune".into()).spawn(prune_disk);
+        let _ = std::thread::Builder::new().name("images-prune".into()).spawn(move || {
+            lower_priority();
+            prune_disk();
+            while asked.recv().is_ok() {
+                prune_disk();
+            }
+        });
         for i in 0..WORKERS {
             let s = shared.clone();
             let _ = std::thread::Builder::new().name(format!("images-{i}")).spawn(move || worker(s));
@@ -234,18 +264,18 @@ impl ImageCache {
     }
 
     /// Blurred preview of an image (see `blurhash`), with the same proportions as `aspect`
-    /// (width / height). Decoded once, then kept.
+    /// (width / height). Decoded once, then kept (an invalid one is not tried again either).
     pub fn placeholder(&self, hash: &str, aspect: f32) -> Option<Arc<RenderImage>> {
         let size @ (w, h) = placeholder_size(aspect);
         if let Some(p) = self.0.state.lock().unwrap().placeholders.get(&size).and_then(|p| p.get(hash)) {
-            return Some(p.clone());
+            return p.clone();
         }
-        let image = Arc::new(super::blurhash::decode(hash, w, h)?);
+        let image = super::blurhash::decode(hash, w, h).map(Arc::new);
         // (locked only now: the threads loading the images do not wait for the decoding)
         let mut st = self.0.state.lock().unwrap();
         let old = st.placeholders.entry(size).or_default().insert(hash.to_string(), image.clone());
-        st.evicted.extend(old);
-        Some(image)
+        st.evicted.extend(old.flatten());
+        image
     }
 
     /// Images removed from the cache, to release with `cx.drop_image`.
@@ -389,10 +419,7 @@ fn fetch(client: &Client, request: &str, url: &str, shared: &Shared) -> Option<V
     if let Some(p) = &path
         && let Ok(bytes) = std::fs::read(p)
     {
-        // modification date = last display (for the cleanup)
-        if let Ok(f) = std::fs::File::options().write(true).open(p) {
-            let _ = f.set_modified(std::time::SystemTime::now());
-        }
+        touch(p);
         return Some(bytes);
     }
     let bytes = client.get_bytes(url).ok()?;
@@ -414,9 +441,30 @@ fn fetch(client: &Client, request: &str, url: &str, shared: &Shared) -> Option<V
         st.downloads % DISK_PRUNE_EVERY == 0
     };
     if prune {
-        prune_disk();
+        let _ = shared.prune.try_send(());
     }
     Some(bytes)
+}
+
+/// Modification date = last display, to a day (for the cleanup).
+fn touch(path: &std::path::Path) {
+    let now = std::time::SystemTime::now();
+    let modified = std::fs::metadata(path).and_then(|m| m.modified());
+    if modified.is_ok_and(|m| now.duration_since(m).is_ok_and(|age| age < TOUCH_AFTER)) {
+        return;
+    }
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(now);
+    }
+}
+
+/// The calling thread gives way to all the others.
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain system call; on Linux, the thread id 0 is the calling thread alone.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
 }
 
 /// Disk cache cleanup: deletes images that are too old, then the least recently
@@ -460,12 +508,22 @@ fn square_of(w: u32, h: u32) -> (u32, u32, u32) {
     ((w - side) / 2, (h - side) / 5, side)
 }
 
-/// JPEG/PNG/WebP → GPUI image (BGRA), cut to a square if asked.
+/// Size of a `w` × `h` image once brought within `MAX_SIDE`, if it is beyond.
+fn fitted(w: u32, h: u32) -> Option<(u32, u32)> {
+    let long = w.max(h);
+    let scaled = |side: u32| ((side as u64 * MAX_SIDE as u64 / long as u64) as u32).max(1);
+    (long > MAX_SIDE).then(|| (scaled(w), scaled(h)))
+}
+
+/// JPEG/PNG/WebP → GPUI image (BGRA), cut to a square if asked, never larger than `MAX_SIDE`.
 fn decode(bytes: &[u8], square: bool) -> Option<RenderImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
     if square {
         let (x, y, side) = square_of(rgba.width(), rgba.height());
         rgba = image::imageops::crop_imm(&rgba, x, y, side, side).to_image();
+    }
+    if let Some((w, h)) = fitted(rgba.width(), rgba.height()) {
+        rgba = image::imageops::thumbnail(&rgba, w, h);
     }
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
@@ -490,9 +548,14 @@ mod tests {
         assert!(st.request("asked", true));
         // the same preview in two shapes
         for aspect in [2. / 3., 16. / 9.] {
-            st.placeholders.entry(placeholder_size(aspect)).or_default().insert("hash".into(), Arc::new(picture()));
+            st.placeholders
+                .entry(placeholder_size(aspect))
+                .or_default()
+                .insert("hash".into(), Some(Arc::new(picture())));
         }
-        assert_eq!(st.placeholders.len(), 2);
+        // (an invalid one holds nothing to release)
+        st.placeholders.entry(placeholder_size(1.)).or_default().insert("bad".into(), None);
+        assert_eq!(st.placeholders.len(), 3);
         st.clear();
         assert_eq!((st.evicted.len(), st.bytes), (3, 0));
         assert!(st.entries.is_empty() && st.queue.is_empty() && st.placeholders.is_empty());
@@ -503,5 +566,64 @@ mod tests {
         assert_eq!(square_of(200, 300), (0, 20, 200));
         assert_eq!(square_of(300, 200), (50, 0, 200));
         assert_eq!(square_of(1, 1), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_least_recently_displayed_images_leave_first() {
+        const MB: usize = 1 << 20;
+        let mut st = State::default();
+        // 20 images of 10 MB, displayed in the order of their number
+        for n in 1..=20u64 {
+            let entry =
+                Entry::Ready { image: Arc::new(picture()), bytes: 10 * MB, used: n, awaited: false, shown: None };
+            st.entries.insert(n.to_string(), entry);
+            st.bytes += 10 * MB;
+        }
+        st.entries.insert("coming".into(), Entry::Loading);
+        // (the first one has just arrived: it stays)
+        st.evict(1);
+        assert!(st.bytes <= CAPACITY_BYTES / 10 * 9);
+        let mut left: Vec<u64> = st.entries.keys().filter_map(|k| k.parse().ok()).collect();
+        left.sort_unstable();
+        assert_eq!(left, [1].into_iter().chain(5..=20).collect::<Vec<_>>());
+        assert_eq!((st.bytes, st.evicted.len()), (170 * MB, 3));
+        assert!(matches!(st.entries.get("coming"), Some(Entry::Loading)));
+        // within the capacity: nothing to do
+        st.evict(20);
+        assert_eq!(st.evicted.len(), 3);
+    }
+
+    #[test]
+    fn a_huge_image_is_brought_down_to_what_a_screen_needs() {
+        assert_eq!(fitted(1920, 1080), None);
+        assert_eq!(fitted(2560, 1440), None);
+        assert_eq!(fitted(5120, 2880), Some((2560, 1440)));
+        assert_eq!(fitted(4000, 6000), Some((1706, 2560)));
+        assert_eq!(fitted(100_000, 1), Some((2560, 1)));
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3000, 30, image::Rgba([200, 100, 50, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let small = decode(png.get_ref(), false).unwrap();
+        assert_eq!((small.size(0).width.0, small.size(0).height.0), (2560, 25));
+        assert_eq!(small.as_bytes(0).unwrap()[..4], [50, 100, 200, 255]); // (BGRA)
+        assert!(decode(b"not an image", false).is_none());
+    }
+
+    #[test]
+    fn a_file_shown_today_is_not_written_again() {
+        let path = std::env::temp_dir().join(format!("lantern-touch-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let hours_ago = |h: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(h * 3600);
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        file.set_modified(hours_ago(5)).unwrap();
+        let before = modified();
+        touch(&path);
+        assert_eq!(modified(), before);
+        file.set_modified(hours_ago(30)).unwrap();
+        touch(&path);
+        assert!(modified() > hours_ago(1));
+        std::fs::remove_file(&path).unwrap();
     }
 }

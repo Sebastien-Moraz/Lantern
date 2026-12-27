@@ -1,14 +1,19 @@
 //! Detail pages: film or episode (resume, from the beginning, mark as watched, technical
 //! information) and series (next episode, seasons as tabs, episode list).
 
+use std::sync::Arc;
+
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, white};
 
 use super::login::error_box;
-use super::{PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, secondary, section_title};
+use super::rows::rows;
+use super::{
+    PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, loading_line, secondary, section_title,
+};
 use crate::browse::{Browser, Page};
 use crate::i18n::{count, decimal, tr};
 use crate::icons::Icon;
-use crate::jellyfin::{Item, MediaSource, MediaStream, version_labels};
+use crate::jellyfin::{Item, MediaSource, MediaStream, resolution_label, version_labels};
 use crate::ui::format::fmt_time;
 use crate::ui::theme::{LINE, S1, S2, WARN, accent, c};
 use crate::ui::widgets::{Btn, button, chip, icon, icon_button, icon_button_on, progress, seen_badge, tag};
@@ -19,6 +24,13 @@ const HEADER_TOP: f32 = 76.;
 const LOGO_W: f32 = 440.;
 const LOGO_H: f32 = 104.;
 const POSTER_W: f32 = 208.;
+/// Row of an episode: its thumbnail and the margin around, whatever the length of its texts.
+const THUMB_H: f32 = 112.5;
+const EPISODE_PAD: f32 = 12.;
+const EPISODE_H: f32 = THUMB_H + 2. * EPISODE_PAD;
+const EPISODE_GAP: f32 = 4.;
+/// Episodes whose picture is loaded ahead of time above and below the screen.
+const PREFETCH_EPISODES: usize = 5;
 
 /// "23,976 i/s" (decimal comma).
 fn fps(f: f32) -> String {
@@ -31,12 +43,8 @@ fn fps(f: f32) -> String {
 fn video_line(v: &MediaStream) -> String {
     let mut parts = Vec::new();
     let res = match (v.width.unwrap_or(0), v.height.unwrap_or(0)) {
-        (w, _) if w >= 3800 => "4K".to_string(),
-        (w, _) if w >= 2500 => "1440p".to_string(),
-        (w, _) if w >= 1900 => "1080p".to_string(),
-        (w, _) if w >= 1200 => "720p".to_string(),
-        (_, h) if h > 0 => format!("{h}p"),
-        _ => String::new(),
+        (0, 0) => String::new(),
+        (w, h) => resolution_label(w, h),
     };
     let codec = v.codec.clone().unwrap_or_default().to_uppercase();
     let mut first = format!("{res} {codec}").trim().to_string();
@@ -59,7 +67,9 @@ fn video_line(v: &MediaStream) -> String {
 /// Name of an audio or subtitle track ("Français — E-AC3 5.1").
 fn track_line(s: &MediaStream) -> String {
     let mut t = s.display_title.clone().or(s.language.clone()).unwrap_or_else(|| tr("Inconnue", "Unknown").into());
-    if s.is_forced && !t.to_lowercase().contains("forc") {
+    // (already said: "Forced", "Forcés", "Forçado", "Forzati"…)
+    let said = |t: &str| ["forc", "forç", "forz"].iter().any(|w| t.contains(w));
+    if s.is_forced && !said(&t.to_lowercase()) {
         t.push_str(tr(" (forcés)", " (forced)"));
     }
     t
@@ -67,7 +77,7 @@ fn track_line(s: &MediaStream) -> String {
 
 /// Opens the trailer in the web browser, if there is one.
 fn trailer_button(item: &Item) -> Option<Stateful<Div>> {
-    let french = crate::prefs::get().audio_lang == crate::prefs::AudioLang::French;
+    let french = crate::prefs::audio_lang() == crate::prefs::AudioLang::French;
     let url = item.trailer_url(french)?.to_string();
     Some(
         button("trailer", Btn::Ghost, Some(Icon::Film), tr("Bande-annonce", "Trailer"))
@@ -170,7 +180,7 @@ impl Browser {
                             .gap_1()
                             .child("·")
                             .child(icon(Icon::Star, 14.).text_color(c(WARN)))
-                            .child(format!("{r:.1}").replace('.', ","))
+                            .child(decimal(format!("{r:.1}")))
                     })),
             )
             .when(!item.genres.is_empty(), |d| {
@@ -199,7 +209,7 @@ impl Browser {
     // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Detail { item, version, similar, collections }) = self.stack.last() else {
+        let Some(Page::Detail { item, version, similar, collections, tint }) = self.stack.last() else {
             return div().into_any_element();
         };
         // (the version on this computer, unless another one was picked)
@@ -208,7 +218,8 @@ impl Browser {
         let id = source.map(|s| s.id.clone());
         let (va, vb, vb2) = (id.clone(), id.clone(), id);
         let resume = item.resume_secs();
-        let (a, b, b2, cl) = (item.clone(), item.clone(), item.clone(), item.clone());
+        let a = Arc::new(item.clone());
+        let (b, b2, cl) = (a.clone(), a.clone(), a.clone());
         let played = item.played();
 
         let mut facts: Vec<String> = Vec::new();
@@ -242,19 +253,20 @@ impl Browser {
                         Some(Icon::Play),
                         trf!("Reprendre à {}", "Resume at {}", fmt_time(resume)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.play_version(a.clone(), va.clone(), resume, cx))),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.play_version(Item::clone(&a), va.clone(), resume, cx)),
+                    ),
                 )
                 .child(
-                    button("restart", Btn::Secondary, None, tr("Depuis le début", "From the beginning"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.play_version(b.clone(), vb.clone(), 0., cx))),
+                    button("restart", Btn::Secondary, None, tr("Depuis le début", "From the beginning")).on_click(
+                        cx.listener(move |this, _, _, cx| this.play_version(Item::clone(&b), vb.clone(), 0., cx)),
+                    ),
                 )
             })
             .when(resume <= 5., |d| {
-                d.child(
-                    button("play", Btn::Primary, Some(Icon::Play), tr("Lire", "Play")).on_click(
-                        cx.listener(move |this, _, _, cx| this.play_version(b2.clone(), vb2.clone(), 0., cx)),
-                    ),
-                )
+                d.child(button("play", Btn::Primary, Some(Icon::Play), tr("Lire", "Play")).on_click(
+                    cx.listener(move |this, _, _, cx| this.play_version(Item::clone(&b2), vb2.clone(), 0., cx)),
+                ))
             })
             .child(
                 button(
@@ -292,7 +304,7 @@ impl Browser {
         let page = div()
             .id("detail")
             .size_full()
-            .bg(self.page_tint(item))
+            .bg(*tint)
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(item, info, cx))
             .child(div().mt_4().px(px(PAD_X)).children(self.row(
@@ -376,7 +388,9 @@ impl Browser {
     // ------------------------------------------------------------ series
 
     pub(super) fn series_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Series { series, seasons, season, episodes, next_up, similar }) = self.stack.last() else {
+        let Some(Page::Series { series, seasons, season, episodes, next_up, similar, loading, tint }) =
+            self.stack.last()
+        else {
             return div().into_any_element();
         };
         let mut facts: Vec<String> = Vec::new();
@@ -395,14 +409,11 @@ impl Browser {
         }
 
         // resume the next episode, otherwise play the first one of the season
-        let next = next_up
-            .clone()
-            .or_else(|| episodes.iter().find(|e| !e.played()).cloned())
-            .or_else(|| episodes.first().cloned());
+        let next = next_up.as_ref().or_else(|| episodes.iter().find(|e| !e.played())).or(episodes.first());
         // "Reprendre là où je me suis arrêté" preference, as for the episode rows
-        let resume = crate::prefs::get().resume;
+        let resume = crate::prefs::resume();
         let at = move |n: &Item| if resume { n.resume_secs() } else { 0. };
-        let resume_label = next.as_ref().map(|n| {
+        let resume_label = next.map(|n| {
             let code = n.episode_code().unwrap_or_default();
             if at(n) > 5. {
                 trf!("Reprendre {code} à {}", "Resume {code} at {}", fmt_time(at(n)))
@@ -412,8 +423,8 @@ impl Browser {
                 trf!("Lire {code}", "Play {code}")
             }
         });
-        let season_item = seasons.get(*season).cloned();
-        let season_played = season_item.as_ref().is_some_and(|s| s.played());
+        let season_item = seasons.get(*season);
+        let season_played = season_item.is_some_and(|s| s.played());
 
         let actions = div()
             .mt_1()
@@ -421,11 +432,12 @@ impl Browser {
             .flex_wrap()
             .gap(px(10.))
             .children(next.zip(resume_label).map(|(n, label)| {
-                let at = at(&n);
+                let (n, at) = (n.clone(), at(n));
                 button("series-play", Btn::Primary, Some(Icon::Play), label)
                     .on_click(cx.listener(move |this, _, _, cx| this.play(n.clone(), at, cx)))
             }))
             .children(season_item.map(|s| {
+                let id = s.id.clone();
                 button(
                     "season-played",
                     Btn::Ghost,
@@ -436,7 +448,7 @@ impl Browser {
                         tr("Marquer la saison vue", "Mark season as watched")
                     },
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(s.id.clone(), !season_played, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(id.clone(), !season_played, cx)))
             }))
             .child(self.favorite_button(series, cx))
             .children(trailer_button(series));
@@ -469,27 +481,40 @@ impl Browser {
                     .child(s.name.clone())
             },
         ));
-        let current = next_up.as_ref().map(|n| n.id.clone());
-        let list: Vec<AnyElement> = episodes
-            .iter()
-            .map(|e| self.episode_row(e, current.as_deref() == Some(e.id.as_str()), cx).into_any_element())
-            .collect();
+        // a season may hold hundreds of episodes: only the rows on screen are built
+        let list = rows("episodes", episodes.len(), EPISODE_H, EPISODE_GAP, cx, |this, range, cx| {
+            let Some(Page::Series { episodes, next_up, .. }) = this.stack.last() else { return Vec::new() };
+            let current = next_up.as_ref().map(|n| n.id.as_str());
+            let (start, end) = (range.start.min(episodes.len()), range.end.min(episodes.len()));
+            let shown = episodes[start..end]
+                .iter()
+                .map(|e| this.episode_row(e, current == Some(e.id.as_str()), cx).into_any_element())
+                .collect();
+            for e in episodes[end..].iter().take(PREFETCH_EPISODES) {
+                this.prefetch_picture(e, Shape::Thumb);
+            }
+            for e in &episodes[start.saturating_sub(PREFETCH_EPISODES)..start] {
+                this.prefetch_picture(e, Shape::Thumb);
+            }
+            shown
+        });
+        let waiting = (*loading && episodes.is_empty()).then(|| div().py_4().child(loading_line("episodes-loading")));
 
         let page = div()
             .id("series")
             .size_full()
-            .bg(self.page_tint(series))
+            .bg(*tint)
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(series, info, cx))
-            .child(div().mt_8().px(px(PAD_X)).child(tabs).child(div().flex().flex_col().gap_1().children(list)))
+            .child(div().mt_8().px(px(PAD_X)).child(tabs).children(waiting).child(list))
             .child(self.around(series, similar, cx));
         self.scrolling(page, cx)
     }
 
     /// Actions of an episode row: watched mark, from the beginning, its page. Discreet
     /// until the row is hovered. None of them lets the click reach the row (which plays).
-    fn episode_actions(&self, e: &Item, resume: f64, group: SharedString, cx: &mut Context<Self>) -> Div {
-        let (marked, restarted, opened) = (e.clone(), e.clone(), e.clone());
+    fn episode_actions(&self, e: Arc<Item>, resume: f64, group: SharedString, cx: &mut Context<Self>) -> Div {
+        let (restarted, opened) = (e.clone(), e.clone());
         let played = e.played();
         let id = |action: &str| SharedString::from(format!("{group}-{action}"));
         div()
@@ -502,25 +527,27 @@ impl Browser {
             .when(resume > 5., |d| {
                 d.child(icon_button(id("restart"), Icon::Retry, false).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.play(restarted.clone(), 0., cx);
+                    this.play(Item::clone(&restarted), 0., cx);
                 })))
             })
             .child(icon_button_on(id("played"), Icon::Check, false, played).on_click(cx.listener(
                 move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.set_played(&marked, !played, cx);
+                    this.set_played(&e, !played, cx);
                 },
             )))
             .child(icon_button(id("open"), Icon::ChevronRight, false).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.open(opened.clone(), cx);
+                this.open(Item::clone(&opened), cx);
             })))
     }
 
     /// Episode: thumbnail (progress, watched), "1. Title", duration, synopsis on 3 lines.
     fn episode_row(&self, e: &Item, current: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let target = e.clone();
-        let resume = if crate::prefs::get().resume { e.resume_secs() } else { 0. };
+        // (one copy, shared by everything the mouse does)
+        let target = Arc::new(e.clone());
+        let (hovered, acted) = (target.clone(), target.clone());
+        let resume = if crate::prefs::resume() { e.resume_secs() } else { 0. };
         let group: SharedString = format!("ep-{}", e.id).into();
         div()
             .id(group.clone())
@@ -528,22 +555,20 @@ impl Browser {
             .flex()
             .items_start()
             .gap_4()
-            .p_3()
+            .p(px(EPISODE_PAD))
+            .h(px(EPISODE_H))
             .rounded(px(10.))
             .cursor_pointer()
             .when(current, |d| d.bg(c(S1)))
             .hover(|s| s.bg(c(S2)))
-            .on_click(cx.listener(move |this, _, _, cx| this.play(target.clone(), resume, cx)))
-            .on_hover(cx.listener({
-                let item = e.clone();
-                move |this, h: &bool, _, cx| this.hover_card(&item, *h, cx)
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.play(Item::clone(&target), resume, cx)))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| this.hover_card(&hovered, *h, cx)))
             .child(
                 div()
                     .relative()
                     .flex_none()
                     .w(px(200.))
-                    .h(px(112.5))
+                    .h(px(THUMB_H))
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
@@ -608,6 +633,37 @@ impl Browser {
                             .child(o)
                     })),
             )
-            .child(self.episode_actions(e, resume, group, cx))
+            .child(self.episode_actions(acted, resume, group, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{UiLang, tests::with_lang};
+
+    #[test]
+    fn a_video_is_told_by_its_resolution_when_it_is_known() {
+        let video = |width, height| {
+            video_line(&MediaStream { width, height, codec: Some("hevc".into()), ..Default::default() })
+        };
+        assert_eq!(video(Some(3840), Some(1600)), "4K HEVC");
+        assert_eq!(video(Some(1024), Some(576)), "576p HEVC");
+        assert_eq!(video(Some(640), Some(480)), "480p HEVC");
+        assert_eq!(video(None, None), "HEVC");
+    }
+
+    #[test]
+    fn a_forced_track_says_it_only_once() {
+        let line = |title: &str, is_forced| {
+            track_line(&MediaStream { display_title: Some(title.into()), is_forced, ..Default::default() })
+        };
+        for said in ["French Forced", "Français (FORCÉS)", "Português Forçado", "Italiano Forzati", "Español forzado"]
+        {
+            assert_eq!(line(said, true), said);
+        }
+        assert_eq!(line("Français", true), "Français (forcés)");
+        assert_eq!(line("Français", false), "Français");
+        with_lang(UiLang::English, || assert_eq!(line("French", true), "French (forced)"));
     }
 }

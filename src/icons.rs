@@ -63,8 +63,63 @@ pub enum Icon {
 }
 
 impl Icon {
+    /// Name of the embedded file (asked for at every rendering: nothing is allocated).
     pub fn path(self) -> SharedString {
-        format!("icons/{self:?}.svg").into()
+        SharedString::new_static(self.file())
+    }
+
+    const fn file(self) -> &'static str {
+        match self {
+            Icon::Home => "icons/Home.svg",
+            Icon::Logo => "icons/Logo.svg",
+            Icon::Search => "icons/Search.svg",
+            Icon::Film => "icons/Film.svg",
+            Icon::Tv => "icons/Tv.svg",
+            Icon::Star => "icons/Star.svg",
+            Icon::Heart => "icons/Heart.svg",
+            Icon::Folder => "icons/Folder.svg",
+            Icon::Playlist => "icons/Playlist.svg",
+            Icon::Play => "icons/Play.svg",
+            Icon::Pause => "icons/Pause.svg",
+            Icon::Back10 => "icons/Back10.svg",
+            Icon::Fwd10 => "icons/Fwd10.svg",
+            Icon::Volume => "icons/Volume.svg",
+            Icon::Mute => "icons/Mute.svg",
+            Icon::Subtitles => "icons/Subtitles.svg",
+            Icon::Settings => "icons/Settings.svg",
+            Icon::Fullscreen => "icons/Fullscreen.svg",
+            Icon::FullscreenExit => "icons/FullscreenExit.svg",
+            Icon::Minimize => "icons/Minimize.svg",
+            Icon::Maximize => "icons/Maximize.svg",
+            Icon::Close => "icons/Close.svg",
+            Icon::ArrowLeft => "icons/ArrowLeft.svg",
+            Icon::ChevronLeft => "icons/ChevronLeft.svg",
+            Icon::ChevronRight => "icons/ChevronRight.svg",
+            Icon::Check => "icons/Check.svg",
+            Icon::Warning => "icons/Warning.svg",
+            Icon::ServerOff => "icons/ServerOff.svg",
+            Icon::Next => "icons/Next.svg",
+            Icon::Link => "icons/Link.svg",
+            Icon::File => "icons/File.svg",
+            Icon::Drop => "icons/Drop.svg",
+            Icon::Sort => "icons/Sort.svg",
+            Icon::Filter => "icons/Filter.svg",
+            Icon::Stats => "icons/Stats.svg",
+            Icon::Eye => "icons/Eye.svg",
+            Icon::Retry => "icons/Retry.svg",
+            Icon::Bolt => "icons/Bolt.svg",
+            Icon::Audio => "icons/Audio.svg",
+            Icon::Headphones => "icons/Headphones.svg",
+            Icon::Speed => "icons/Speed.svg",
+            Icon::Wand => "icons/Wand.svg",
+            Icon::Hd => "icons/Hd.svg",
+            Icon::Chapters => "icons/Chapters.svg",
+            Icon::Keyboard => "icons/Keyboard.svg",
+            Icon::Users => "icons/Users.svg",
+            Icon::Spinner => "icons/Spinner.svg",
+            Icon::Download => "icons/Download.svg",
+            Icon::Trash => "icons/Trash.svg",
+        }
     }
 
     fn svg(self) -> String {
@@ -223,7 +278,7 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(Icon::ALL.iter().find(|i| i.path().as_ref() == path).map(|i| Cow::Owned(i.svg().into_bytes())))
+        Ok(Icon::ALL.iter().find(|i| i.file() == path).map(|i| Cow::Owned(i.svg().into_bytes())))
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<SharedString>> {
@@ -234,6 +289,19 @@ impl AssetSource for Assets {
 /// `cargo test dump_icons -- --ignored` writes the SVGs to target/icons so they can be checked.
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_has_its_own_static_path() {
+        for i in Icon::ALL {
+            assert_eq!(i.path().as_ref(), format!("icons/{i:?}.svg"));
+            // the same text each time, not a copy
+            assert_eq!(i.path().as_ref().as_ptr(), i.path().as_ref().as_ptr());
+            assert!(Assets.load(&i.path()).unwrap().is_some());
+        }
+        assert!(Assets.load("icons/Unknown.svg").unwrap().is_none());
+    }
+
     #[test]
     #[ignore]
     fn dump_icons() {

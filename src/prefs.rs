@@ -321,6 +321,18 @@ pub fn sound() -> crate::audio::Sound {
     }
 }
 
+/// "Resume where I left off" alone (read for every card shown).
+pub fn resume() -> bool {
+    let known = PREFS.read().unwrap().as_ref().map(|p| p.resume);
+    known.unwrap_or_else(|| get().resume)
+}
+
+/// Audio language alone (read by the page of a title).
+pub fn audio_lang() -> AudioLang {
+    let known = PREFS.read().unwrap().as_ref().map(|p| p.audio_lang);
+    known.unwrap_or_else(|| get().audio_lang)
+}
+
 /// Language of the interface alone (read for every text shown).
 #[cfg_attr(test, allow(dead_code))]
 pub fn ui_lang() -> UiLang {

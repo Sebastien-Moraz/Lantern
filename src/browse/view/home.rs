@@ -1,6 +1,8 @@
 //! Home: "Resume" header (the last started item), then the Resume,
 //! Next Up, Favorites and Recently Added rows. Skeletons while loading.
 
+use std::sync::Arc;
+
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, px, white};
 
 use super::{GAP, PAD_BOTTOM, PAD_X, POSTER_W, THUMB_W, fmt_runtime, left_text, secondary, skeleton};
@@ -13,22 +15,29 @@ use crate::ui::widgets::{Btn, button, overline, progress};
 
 const HERO_H: f32 = 340.;
 
+/// Is a row at `top`, `height` high, less than a screen away from what the window shows?
+fn near_window(top: f32, height: f32, scrolled: f32, view_h: f32) -> bool {
+    top + height > scrolled - view_h && top < scrolled + 2. * view_h
+}
+
 impl Browser {
     pub(super) fn home_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.home.loaded {
             return self.home_skeleton().into_any_element();
         }
-        let hero = self.home.resume.first().or(self.home.next_up.first()).cloned();
-        // Rows still far below the bottom of the window do not load their images.
+        let hero = self.home.resume.first().or(self.home.next_up.first());
+        // Rows far above or below the window do not load their images.
         // Estimated heights (title + cards + texts): the one-screen margin absorbs the difference.
         let scroll = self.page_scroll();
-        let limit = -(scroll.offset().y / px(1.)) + 2. * (window.viewport_size().height / px(1.));
+        let (scrolled, view_h) = (-(scroll.offset().y / px(1.)), window.viewport_size().height / px(1.));
         let mut top = if hero.is_some() { HERO_H } else { 0. };
         let mut on_screen = |thumbs: bool, items: &[Item]| {
-            let visible = top < limit;
-            if !items.is_empty() {
-                top += 28. + 44. + if thumbs { THUMB_W * 9. / 16. } else { POSTER_W * 1.5 } + 45.;
+            if items.is_empty() {
+                return false;
             }
+            let height = 28. + 44. + if thumbs { THUMB_W * 9. / 16. } else { POSTER_W * 1.5 } + 45.;
+            let visible = near_window(top, height, scrolled, view_h);
+            top += height;
             visible
         };
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -55,7 +64,7 @@ impl Browser {
         let page = div()
             .id("home")
             .size_full()
-            .children(hero.map(|h| self.hero_banner(&h, cx)))
+            .children(hero.map(|h| self.hero_banner(h, cx)))
             .child(div().px(px(PAD_X)).pb(px(PAD_BOTTOM)).children(rows));
         self.scrolling(page, cx)
     }
@@ -63,7 +72,8 @@ impl Browser {
     /// Home header: backdrop, gradients, title, progress, Resume / Details.
     fn hero_banner(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let resume = item.resume_secs();
-        let (play, open) = (item.clone(), item.clone());
+        let play = Arc::new(item.clone());
+        let open = play.clone();
         let mut meta: Vec<String> = Vec::new();
         if let Some(code) = item.episode_code() {
             meta.push(code);
@@ -132,12 +142,13 @@ impl Browser {
                             .flex()
                             .gap(px(10.))
                             .child(
-                                button("hero-resume", Btn::Primary, Some(Icon::Play), resume_label)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.play(play.clone(), resume, cx))),
+                                button("hero-resume", Btn::Primary, Some(Icon::Play), resume_label).on_click(
+                                    cx.listener(move |this, _, _, cx| this.play(Item::clone(&play), resume, cx)),
+                                ),
                             )
                             .child(
                                 button("hero-open", Btn::Secondary, None, tr("Détails", "Details"))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.open(open.clone(), cx))),
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open(Item::clone(&open), cx))),
                             ),
                     ),
             )
@@ -176,5 +187,20 @@ impl Browser {
                 POSTER_W,
                 POSTER_W * 1.5,
             )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::near_window;
+
+    #[test]
+    fn rows_far_from_the_window_are_left_out_on_both_sides() {
+        let near = |top| near_window(top, 300., 2000., 800.);
+        assert!(!near(800.)); // (ends more than a screen above)
+        assert!(near(1000.) && near(2000.) && near(3500.));
+        assert!(!near(3600.));
+        // at the top of the page
+        assert!(near_window(0., 300., 0., 800.));
     }
 }

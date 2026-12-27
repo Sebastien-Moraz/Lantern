@@ -2,8 +2,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px, svg};
 
-use super::library::grid_columns;
-use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, secondary};
+use super::{PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, secondary};
 use crate::browse::{Browser, Page, SearchPage};
 use crate::i18n::{count, tr};
 use crate::icons::Icon;
@@ -15,7 +14,6 @@ impl Browser {
         let Some(Page::Search(SearchPage { results, loading, people, loading_people })) = self.stack.last() else {
             return div().into_any_element();
         };
-        let (cols, card) = grid_columns(self.content_width(window));
         let term = self.search.read(cx).text.trim().to_string();
         let focused = self.search.read(cx).is_focused(window);
 
@@ -50,16 +48,10 @@ impl Browser {
         } else {
             Some(count(n as u64, ("résultat", "résultats"), ("result", "results")))
         };
-        let rows: Vec<AnyElement> = results
-            .chunks(cols)
-            .map(|chunk| {
-                div()
-                    .flex()
-                    .gap(px(GAP))
-                    .children(chunk.iter().map(|i| self.poster_card(i, "search", card, true, true, cx)))
-                    .into_any_element()
-            })
-            .collect();
+        let grid = self.poster_grid("search", results.len(), self.content_width(window), cx, |page| match page {
+            Page::Search(SearchPage { results, .. }) => results,
+            _ => &[],
+        });
 
         let page = div()
             .id("search")
@@ -80,7 +72,7 @@ impl Browser {
                     .child(s)
             }))
             .children(self.people_row(people, cx).map(|row| div().flex_none().mb(px(ROW_GAP)).child(row)))
-            .child(div().flex().flex_col().gap(px(ROW_GAP)).children(rows));
+            .child(grid);
         self.scrolling(page, cx)
     }
 }

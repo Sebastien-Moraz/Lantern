@@ -3,8 +3,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, white};
 
-use super::library::grid_columns;
-use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, Shape, cover, discreet, page_title, secondary};
+use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, Shape, cover, discreet, page_title, secondary};
 use crate::browse::{Browser, Page};
 use crate::i18n::tr;
 use crate::icons::Icon;
@@ -104,24 +103,16 @@ impl Browser {
     /// Page of a person: name, number of titles, grid of posters.
     pub(super) fn person_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(Page::Person { person, items }) = self.stack.last() else { return div().into_any_element() };
-        let (cols, card) = grid_columns(self.content_width(window));
         let count = match items {
             None => tr("Chargement…", "Loading…").to_string(),
             Some(v) if v.len() > 1 => trf!("{} titres", "{} titles", v.len()),
             Some(v) => trf!("{} titre", "{} title", v.len()),
         };
-        let rows: Vec<AnyElement> = items
-            .as_deref()
-            .unwrap_or_default()
-            .chunks(cols)
-            .map(|chunk| {
-                div()
-                    .flex()
-                    .gap(px(GAP))
-                    .children(chunk.iter().map(|i| self.poster_card(i, "person", card, true, true, cx)))
-                    .into_any_element()
-            })
-            .collect();
+        let titles = items.as_ref().map_or(0, Vec::len);
+        let grid = self.poster_grid("person", titles, self.content_width(window), cx, |page| match page {
+            Page::Person { items: Some(items), .. } => items,
+            _ => &[],
+        });
         let page = div()
             .id("person")
             .size_full()
@@ -142,7 +133,7 @@ impl Browser {
                     .child(page_title(person.name.clone()))
                     .child(div().text_color(secondary()).child(count)),
             )
-            .child(div().flex().flex_col().gap(px(ROW_GAP)).children(rows));
+            .child(grid);
         self.scrolling(page, cx)
     }
 }

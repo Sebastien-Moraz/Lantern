@@ -1,6 +1,8 @@
 //! Local files: open a file, paste a URL, drop zone, recents.
 
-use gpui::{AnyElement, Context, ExternalPaths, FontWeight, SharedString, div, prelude::*, px, svg};
+use gpui::{
+    AnyElement, Context, ExternalPaths, FileDropEvent, FontWeight, SharedString, canvas, div, prelude::*, px, svg,
+};
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
 use crate::browse::Browser;
@@ -12,7 +14,26 @@ use crate::ui::widgets::{Btn, button, icon_button};
 
 impl Browser {
     pub(super) fn local_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let drop_on = self.drag_over;
+        // (the drag may have ended elsewhere, or left the window)
+        let drop_on = self.drag_over && cx.has_active_drag();
+        // the window is not drawn again by itself when a drag leaves it
+        let entity = cx.entity();
+        let left = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &FileDropEvent, _, _, cx| {
+                    if matches!(e, FileDropEvent::Exited) {
+                        entity.update(cx, |this, cx| {
+                            if std::mem::take(&mut this.drag_over) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         let drop_zone = div()
             .id("drop-zone")
             .mt_4()
@@ -32,12 +53,15 @@ impl Browser {
                     this.play_local(p.to_string_lossy().into_owned(), cx);
                 }
             }))
-            .on_drag_move(cx.listener(|this, _: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
-                if !this.drag_over {
-                    this.drag_over = true;
+            .on_drag_move(cx.listener(|this, e: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                // (told of every move in the window, not only over the zone)
+                let over = e.bounds.contains(&e.event.position);
+                if this.drag_over != over {
+                    this.drag_over = over;
                     cx.notify();
                 }
             }))
+            .child(left)
             .child(svg().path(Icon::Drop.path()).size(px(24.)).flex_none())
             .child(
                 div()

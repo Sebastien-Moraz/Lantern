@@ -7,15 +7,22 @@ use crate::browse::Browser;
 use crate::i18n::{decimal, tr};
 use crate::icons::Icon;
 use crate::jellyfin::{Item, MediaSource};
-use crate::offline::{Active, Download, Key};
+use crate::offline::{Active, Download, Key, Snapshot};
 use crate::ui::format::fmt_time;
-use crate::ui::theme::{ERR, OK, S1, S2, c};
+use crate::ui::theme::{ERR, OK, S1, S2, WARN, c};
 use crate::ui::widgets::{Btn, button, icon, icon_button, progress, seen_badge};
 
-/// "55,3 Go", "820 Mo".
+/// "55,3 Go", "820 Mo", "12 Ko".
 fn fmt_size(bytes: u64) -> String {
     let b = bytes as f64;
-    if b >= 1e9 { decimal(trf!("{:.1} Go", "{:.1} GB", b / 1e9)) } else { trf!("{:.0} Mo", "{:.0} MB", b / 1e6) }
+    if b >= 1e9 {
+        decimal(trf!("{:.1} Go", "{:.1} GB", b / 1e9))
+    } else if b >= 1e6 {
+        trf!("{:.0} Mo", "{:.0} MB", b / 1e6)
+    } else {
+        // (something is there, however little)
+        trf!("{:.0} Ko", "{:.0} KB", if bytes == 0 { 0. } else { (b / 1e3).max(1.) })
+    }
 }
 
 /// Title of a film or series, then what tells an episode ("S01E03 · Name") or the year.
@@ -64,7 +71,8 @@ impl Browser {
                 .child(text)
                 .into_any_element()
         };
-        if self.offline.find(&self.session, &item.id, Some(&source.id)).is_some() {
+        // (not if its file was deleted by something else: it can be downloaded again)
+        if self.offline.has(&key) {
             return vec![
                 state(Icon::Check, tr("Hors-ligne", "Offline").into()),
                 button(
@@ -103,9 +111,7 @@ impl Browser {
     }
 
     pub(super) fn downloads_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.offline.active(&self.session);
-        let done = self.offline.list(&self.session);
-        let (mine, others) = self.offline.disk_usage(&self.session);
+        let Snapshot { active, done, mine, others } = self.offline.snapshot(&self.session);
         let mut usage = trf!("{} utilisés sur cet ordinateur", "{} used on this computer", fmt_size(mine));
         if others > 0 {
             usage.push_str(&trf!(" · {} par d'autres comptes", " · {} by other accounts", fmt_size(others)));
@@ -122,10 +128,15 @@ impl Browser {
                     self.offline_error.clone().map(|e| div().mt_3().text_size(px(13.)).text_color(c(ERR)).child(e)),
                 )
                 .when(empty, |d| {
-                    d.child(div().mt_8().p_8().rounded(px(12.)).bg(c(S1)).text_color(secondary()).text_center().child(
+                    let text = tr(
                         "Aucun téléchargement. Ouvre la page d'un film ou d'un épisode et choisis « Télécharger » \
-                             pour le regarder sans connexion.",
-                    ))
+                         pour le regarder sans connexion.",
+                        "No downloads. Open the page of a movie or an episode and choose “Download” \
+                         to watch it without a connection.",
+                    );
+                    d.child(
+                        div().mt_8().p_8().rounded(px(12.)).bg(c(S1)).text_color(secondary()).text_center().child(text),
+                    )
                 })
                 .when(!active.is_empty(), |d| {
                     d.child(div().mt_6().mb_2().child(section_title(tr("En cours", "In progress"))))
@@ -133,7 +144,7 @@ impl Browser {
                 })
                 .when(!done.is_empty(), |d| {
                     d.child(div().mt_6().mb_2().child(section_title(tr("Disponibles hors-ligne", "Available offline"))))
-                        .children(done.iter().map(|d| self.download_row(d, cx)))
+                        .children(done.iter().map(|(d, there)| self.download_row(d, *there, cx)))
                 }),
         );
         self.scrolling(page, cx)
@@ -214,16 +225,20 @@ impl Browser {
             )
     }
 
-    fn download_row(&self, d: &Download, cx: &mut Context<Self>) -> Div {
+    fn download_row(&self, d: &Download, there: bool, cx: &mut Context<Self>) -> Div {
         let id = |action: &str| SharedString::from(format!("dl-{action}-{}-{}", d.item.id, d.source_id));
         let item = d.watched_item();
         let mut facts = vec![fmt_size(d.size_bytes)];
         facts.extend(d.source().and_then(|s| s.resolution_label()));
         facts.extend(left_text(&item));
-        let details = vec![
+        let mut details = vec![
             div().truncate().text_size(px(12.)).text_color(discreet()).child(facts.join(" · ")).into_any_element(),
         ];
-        let resume = if crate::prefs::get().resume { item.resume_secs() } else { 0. };
+        if !there {
+            let text = tr("Fichier introuvable sur cet ordinateur", "File not found on this computer");
+            details.push(div().truncate().text_size(px(12.)).text_color(c(WARN)).child(text).into_any_element());
+        }
+        let resume = if crate::prefs::resume() { item.resume_secs() } else { 0. };
         let label = if resume > 5. {
             trf!("Reprendre à {}", "Resume at {}", fmt_time(resume))
         } else {
@@ -252,5 +267,20 @@ impl Browser {
                 icon_button(id("delete"), Icon::Trash, false)
                     .on_click(cx.listener(move |this, _, _, cx| this.delete_download(&key, cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_size;
+    use crate::i18n::{UiLang, tests::with_lang};
+
+    #[test]
+    fn a_size_is_told_in_the_unit_that_suits_it() {
+        let sizes = [0, 300, 12_400, 999_000, 1_000_000, 820_000_000, 55_300_000_000];
+        assert_eq!(sizes.map(fmt_size), ["0 Ko", "1 Ko", "12 Ko", "999 Ko", "1 Mo", "820 Mo", "55,3 Go"]);
+        with_lang(UiLang::English, || {
+            assert_eq!(sizes.map(fmt_size), ["0 KB", "1 KB", "12 KB", "999 KB", "1 MB", "820 MB", "55.3 GB"]);
+        });
     }
 }

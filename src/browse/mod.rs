@@ -43,11 +43,21 @@ fn replace_block(items: &mut [Item], start: usize, fresh: Vec<Item>) -> bool {
 
 /// Puts the `fresh` titles in place of the same ones in `items`, wherever they are.
 fn replace_titles(items: &mut [Item], fresh: Vec<Item>) {
-    for item in fresh {
-        if let Some(old) = items.iter_mut().find(|i| i.id == item.id) {
+    let mut fresh: HashMap<String, Item> = fresh.into_iter().map(|i| (i.id.clone(), i)).collect();
+    for old in items {
+        if let Some(item) = fresh.remove(&old.id) {
             *old = item;
         }
     }
+}
+
+/// Color typed by hand: "#3FD0F2", with or without the "#".
+fn parse_color(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    // (`from_str_radix` would take a sign too)
+    let valid = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    valid.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
 }
 
 /// Adds a page of titles after those loaded, without those already there (the library may have
@@ -261,6 +271,8 @@ enum Page {
         query: LibraryQuery,
         /// What the library can be filtered on.
         filters: QueryFilters,
+        /// That is on its way.
+        filters_loading: bool,
         /// The filters panel is open.
         filters_open: bool,
         /// Blocks of `PAGE` titles loaded before the last change of the catalogue: each is
@@ -274,6 +286,10 @@ enum Page {
         episodes: Vec<Item>,
         next_up: Option<Item>,
         similar: Vec<Item>,
+        /// The seasons, or the episodes of the one picked, are on their way.
+        loading: bool,
+        /// Background (see `view::tint_of`).
+        tint: gpui::Background,
     },
     Detail {
         item: Item,
@@ -282,6 +298,8 @@ enum Page {
         similar: Vec<Item>,
         /// Collections (sagas) holding the film.
         collections: Vec<Item>,
+        /// Background (see `view::tint_of`).
+        tint: gpui::Background,
     },
     /// An actor or a director; `items`: `None` while loading.
     Person {
@@ -444,10 +462,9 @@ impl Browser {
             cx.on_blur(&capture_focus, window, |this, window, cx| this.stop_capture(window, cx)),
             // typed color: applied as soon as it is valid
             cx.subscribe(&accent_field, |this, f, _: &TextFieldEvent, cx| {
-                let text = f.read(cx).text.trim().trim_start_matches('#').to_string();
-                if text.len() == 6
-                    && let Ok(hex) = u32::from_str_radix(&text, 16)
-                {
+                let color = parse_color(&f.read(cx).text);
+                f.update(cx, |f, cx| f.set_invalid(color.is_none(), cx));
+                if let Some(hex) = color.filter(|hex| *hex != crate::prefs::get().accent) {
                     crate::prefs::update(|p| p.accent = hex);
                     this.prefs_changed(cx);
                 }
@@ -700,6 +717,10 @@ impl Browser {
     }
 
     fn start_quick_connect(&mut self, cx: &mut Context<Self>) {
+        // (Enter, held or pressed again: one attempt at a time)
+        if self.login.busy {
+            return;
+        }
         let client = self.anonymous_client(cx);
         self.login.busy = true;
         self.login.error = None;
@@ -778,6 +799,9 @@ impl Browser {
     }
 
     fn login_password(&mut self, cx: &mut Context<Self>) {
+        if self.login.busy {
+            return;
+        }
         let client = self.anonymous_client(cx);
         let user = self.login.user.read(cx).text.clone();
         let password = self.login.password.read(cx).text.clone();
@@ -856,6 +880,16 @@ impl Browser {
     /// Goes on with another account signed in on this computer.
     fn switch_account(&mut self, session: Session, cx: &mut Context<Self>) {
         self.logged(Client::new(session), cx);
+    }
+
+    /// Another account than the one in use leaves this computer, signed out of its server.
+    fn forget_account(&mut self, account: &Session, cx: &mut Context<Self>) {
+        self.offline.cancel_account(account);
+        let client = Client::new(account.clone());
+        drop(self.workers.run(move || client.logout()));
+        crate::jellyfin::accounts::remove(&mut self.accounts, account);
+        crate::jellyfin::accounts::save(&self.accounts);
+        cx.notify();
     }
 
     /// Login page to sign one more account in; the current one stays signed in.
@@ -1101,6 +1135,7 @@ impl Browser {
         self.news = News { echo_until: self.news.echo_until, ..Default::default() };
         self.load_home_with(true, cx);
         self.mark_grids_stale();
+        self.check_downloads(cx);
         cx.notify();
         if let Some(Page::Library { items, loading: false, .. }) = self.stack.last()
             && items.is_empty()
@@ -1121,7 +1156,8 @@ impl Browser {
                     cx,
                     move |c| c.item(&id),
                     |this, r, cx| {
-                        if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
+                        if let (Ok(full), Some(Page::Detail { item, tint, .. })) = (r, this.stack.last_mut()) {
+                            *tint = view::tint_of(&full);
                             *item = full;
                             this.show_offline_progress(cx);
                         }
@@ -1166,14 +1202,19 @@ impl Browser {
                 Ok((full, seasons, next, eps, season_id))
             },
             move |this, r, cx| {
-                let Ok((full, new_seasons, next, eps, season_id)) = r else { return };
-                let Some(Page::Series { series, seasons, season, episodes, next_up, .. }) = this.stack.last_mut()
+                let Some(Page::Series { series, seasons, season, episodes, next_up, loading, tint, .. }) =
+                    this.stack.last_mut()
                 else {
                     return;
                 };
                 if seasons.is_empty() {
                     return; // the page's first load is still on its way
                 }
+                let Ok((full, new_seasons, next, eps, season_id)) = r else {
+                    *loading = false;
+                    return;
+                };
+                *tint = view::tint_of(&full);
                 *series = full;
                 *next_up = next;
                 let active = seasons.get(*season).map(|s| s.id.clone());
@@ -1182,7 +1223,10 @@ impl Browser {
                 *seasons = new_seasons;
                 *season = index;
                 match eps {
-                    Some(eps) if own => *episodes = eps,
+                    Some(eps) if own => {
+                        *episodes = eps;
+                        *loading = false;
+                    }
                     _ => this.load_episodes(cx),
                 }
             },
@@ -1225,8 +1269,18 @@ impl Browser {
         if matches!(self.stack.last(), Some(Page::Library { loading: true, .. })) {
             self.load_library_page(cx);
         }
-        // (an episode may have been watched or marked on the page just left)
-        self.reload_series(true, cx);
+        if matches!(self.stack.last(), Some(Page::Library { filters_loading: true, .. })) {
+            self.load_filters(cx);
+        }
+        match self.stack.last() {
+            // (left before its seasons came: they have been given up too)
+            Some(Page::Series { series, seasons, loading: true, .. }) if seasons.is_empty() => {
+                let id = series.id.clone();
+                self.load_series(id, cx);
+            }
+            // (an episode may have been watched or marked on the page just left)
+            _ => self.reload_series(true, cx),
+        }
         cx.notify();
         true
     }
@@ -1235,7 +1289,6 @@ impl Browser {
         if crate::prefs::get().last_library.as_deref() != Some(lib.id.as_str()) {
             crate::prefs::update(|p| p.last_library = Some(lib.id.clone()));
         }
-        let id = lib.clone();
         self.reset_grid_scroll();
         self.push(
             Page::Library {
@@ -1247,19 +1300,30 @@ impl Browser {
                 exhausted: false,
                 query: LibraryQuery::default(),
                 filters: QueryFilters::default(),
+                filters_loading: true,
                 filters_open: false,
                 stale: Default::default(),
             },
             cx,
         );
         self.load_library_page(cx);
+        self.load_filters(cx);
+    }
+
+    /// Asks what the displayed library can be filtered on.
+    fn load_filters(&mut self, cx: &mut Context<Self>) {
+        let Some(Page::Library { lib, .. }) = self.stack.last() else { return };
+        let lib = lib.clone();
         self.fetch(
             true,
             cx,
-            move |c| c.library_filters(&id),
+            move |c| c.library_filters(&lib),
             |this, r, _| {
-                if let (Ok(f), Some(Page::Library { filters, .. })) = (r, this.stack.last_mut()) {
-                    *filters = f;
+                if let Some(Page::Library { filters, filters_loading, .. }) = this.stack.last_mut() {
+                    *filters_loading = false;
+                    if let Ok(f) = r {
+                        *filters = f;
+                    }
                 }
             },
         );
@@ -1292,7 +1356,10 @@ impl Browser {
 
     /// Changes the sort or filters of the displayed library and reloads it.
     fn set_library_query(&mut self, change: impl FnOnce(&mut LibraryQuery), cx: &mut Context<Self>) {
-        let Some(Page::Library { items, total, query, stale, .. }) = self.stack.last_mut() else { return };
+        let Some(Page::Library { items, total, query, stale, filters_loading, .. }) = self.stack.last_mut() else {
+            return;
+        };
+        let filters_loading = *filters_loading;
         change(query);
         items.clear();
         stale.clear();
@@ -1300,6 +1367,9 @@ impl Browser {
         *total = 0;
         self.leave_page(); // ignore pages still on their way for the old query
         self.load_library_page(cx);
+        if filters_loading {
+            self.load_filters(cx); // (given up with them)
+        }
         cx.notify();
     }
 
@@ -1388,7 +1458,7 @@ impl Browser {
         let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
         stale.clear();
         let n = (items.len() as u32).max(query.page_size(PAGE));
-        let (lib, query, filters_lib) = (lib.clone(), query.clone(), lib.clone());
+        let (lib, query) = (lib.clone(), query.clone());
         self.fetch_long(
             true,
             cx,
@@ -1417,16 +1487,7 @@ impl Browser {
                 *total = r.total_record_count;
             },
         );
-        self.fetch(
-            true,
-            cx,
-            move |c| c.library_filters(&filters_lib),
-            |this, r, _| {
-                if let (Ok(f), Some(Page::Library { filters, .. })) = (r, this.stack.last_mut()) {
-                    *filters = f;
-                }
-            },
-        );
+        self.load_filters(cx);
     }
 
     /// Opens a catalogue item: series → seasons, movie/episode → detail page,
@@ -1455,6 +1516,8 @@ impl Browser {
         let id = series.id.clone();
         self.push(
             Page::Series {
+                tint: view::tint_of(&series),
+                loading: true,
                 series,
                 seasons: Vec::new(),
                 season: 0,
@@ -1465,13 +1528,22 @@ impl Browser {
             cx,
         );
         self.load_similar(id.clone(), cx);
+        self.load_series(id, cx);
+    }
+
+    /// First load of the series page on display.
+    fn load_series(&mut self, id: String, cx: &mut Context<Self>) {
         self.fetch(
             true,
             cx,
             move |c| Ok((c.item(&id)?, c.seasons(&id)?, c.series_next_up(&id).ok().flatten())),
             |this, r, cx| {
-                let Ok((full, seasons, next)) = r else { return };
-                if let Some(Page::Series { series, seasons: s, season, next_up, .. }) = this.stack.last_mut() {
+                let (full, seasons, next) = match r {
+                    Ok(r) => r,
+                    Err(e) => return this.episodes_failed(e),
+                };
+                if let Some(Page::Series { series, seasons: s, season, next_up, tint, .. }) = this.stack.last_mut() {
+                    *tint = view::tint_of(&full);
                     *series = full;
                     // season of the next episode, otherwise the first one not fully watched
                     *season = next
@@ -1496,8 +1568,12 @@ impl Browser {
     }
 
     fn load_episodes(&mut self, cx: &mut Context<Self>) {
-        let Some(Page::Series { series, seasons, season, .. }) = self.stack.last() else { return };
-        let Some(s) = seasons.get(*season) else { return };
+        let Some(Page::Series { series, seasons, season, loading, .. }) = self.stack.last_mut() else { return };
+        let Some(s) = seasons.get(*season) else {
+            *loading = false; // (a series without any season)
+            return;
+        };
+        *loading = true;
         let (series_id, season_id) = (series.id.clone(), s.id.clone());
         let asked = season_id.clone();
         self.fetch(
@@ -1505,22 +1581,41 @@ impl Browser {
             cx,
             move |c| c.episodes(&series_id, &season_id),
             move |this, r, _| {
-                if let (Ok(eps), Some(Page::Series { seasons, season, episodes, .. })) = (r, this.stack.last_mut())
-                    // (another season may have been picked meanwhile)
-                    && seasons.get(*season).is_some_and(|s| s.id == asked)
-                {
-                    *episodes = eps;
+                let Some(Page::Series { seasons, season, episodes, loading, .. }) = this.stack.last_mut() else {
+                    return;
+                };
+                // (another season may have been picked meanwhile)
+                if seasons.get(*season).is_none_or(|s| s.id != asked) {
+                    return;
+                }
+                match r {
+                    Ok(eps) => {
+                        *episodes = eps;
+                        *loading = false;
+                    }
+                    Err(e) => this.episodes_failed(e),
                 }
             },
         );
+    }
+
+    /// The seasons or the episodes of the series on display did not come: nothing is awaited
+    /// any more.
+    fn episodes_failed(&mut self, error: String) {
+        if let Some(Page::Series { loading, .. }) = self.stack.last_mut() {
+            *loading = false;
+        }
+        self.show_action_error(error);
     }
 
     fn open_detail(&mut self, item: Item, cx: &mut Context<Self>) {
         let id = item.id.clone();
         // (an episode is in no saga; a title opened by its id has no kind yet)
         let film = item.kind != "Episode";
-        self.push(Page::Detail { item, version: None, similar: Vec::new(), collections: Vec::new() }, cx);
+        let tint = view::tint_of(&item);
+        self.push(Page::Detail { item, version: None, similar: Vec::new(), collections: Vec::new(), tint }, cx);
         self.show_offline_progress(cx);
+        self.check_downloads(cx);
         self.load_similar(id.clone(), cx);
         if film {
             self.load_collections(id.clone(), cx);
@@ -1530,7 +1625,8 @@ impl Browser {
             cx,
             move |c| c.item(&id),
             |this, r, cx| {
-                if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
+                if let (Ok(full), Some(Page::Detail { item, tint, .. })) = (r, this.stack.last_mut()) {
+                    *tint = view::tint_of(&full);
                     *item = full;
                     this.show_offline_progress(cx);
                     this.warm_detail();
@@ -1715,6 +1811,8 @@ impl Browser {
 
     /// Searches for the titles and for the people, each shown as soon as it arrives.
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        // (Enter: the search awaiting the pause after the last keystroke is this one)
+        self.search_seq += 1;
         let term = self.search.read(cx).text.trim().to_string();
         let Some(page) = self.search_results() else { return };
         if term.is_empty() {
@@ -1772,6 +1870,7 @@ impl Browser {
         // a downloaded title: recorded here first, the server may be out of reach
         let recorded = self.offline.record_played(&self.session, &id, played);
         self.show_offline_progress(cx);
+        cx.notify();
         let (offline, session) = (self.offline.clone(), self.session.clone());
         let (kept, marked) = (recorded.is_some(), id.clone());
         if self.client.is_none() {
@@ -1883,6 +1982,7 @@ impl Browser {
     pub fn navigate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         self.stack.clear();
         self.leave_page();
+        self.drag_over = false;
         match nav {
             Nav::Home => self.load_home(cx),
             Nav::Search => {
@@ -2387,16 +2487,32 @@ impl Browser {
 
     fn show_downloads(&mut self, cx: &mut Context<Self>) {
         self.offline_error = None;
+        self.check_downloads(cx);
         self.stack.push(Page::Downloads);
         self.watch_downloads(cx);
     }
 
     /// The page of a title shows what was watched here, even if the server does not know yet.
     fn show_offline_progress(&mut self, cx: &mut Context<Self>) {
-        if let Some(Page::Detail { item, .. }) = self.stack.last_mut() {
-            self.offline.overlay(&self.session, item);
+        let Some(Page::Detail { item, .. }) = self.stack.last_mut() else { return };
+        let before = (item.resume_secs(), item.played());
+        self.offline.overlay(&self.session, item);
+        if (item.resume_secs(), item.played()) != before {
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    /// Looks in the background for the files of the downloads: one may have been deleted by
+    /// something else.
+    fn check_downloads(&mut self, cx: &mut Context<Self>) {
+        let offline = self.offline.clone();
+        let checked = self.workers.run(move || offline.check_files());
+        cx.spawn(async move |this, cx| {
+            if checked.await == Ok(true) {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
     }
 
     fn start_download(&mut self, item: &Item, source_id: &str, cx: &mut Context<Self>) {
@@ -2412,7 +2528,21 @@ impl Browser {
     }
 
     fn delete_download(&mut self, key: &Key, cx: &mut Context<Self>) {
-        self.offline_error = self.offline.delete(key).err();
+        self.offline_error = None;
+        // hidden at once; its files (gigabytes) and the index are changed in the background
+        self.offline.delete_soon(key);
+        let (offline, key) = (self.offline.clone(), key.clone());
+        let deleted = self.workers.run(move || offline.delete(&key));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = deleted.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.offline_error = Some(e.clone());
+                    this.show_action_error(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2527,5 +2657,26 @@ mod tests {
         replace_titles(&mut items, titles(2..6, "new"));
         let shown: Vec<_> = items.iter().map(|i| (i.id.as_str(), i.name.as_str())).collect();
         assert_eq!(shown, [("3", "new"), ("1", "old"), ("2", "new"), ("0", "old")]);
+        replace_titles(&mut items, Vec::new());
+        assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn a_whole_library_is_replaced_without_comparing_every_title_with_every_other() {
+        // (50,000 × 50,000 comparisons would take minutes)
+        let mut items = titles(0..50_000, "old");
+        items.reverse();
+        replace_titles(&mut items, titles(0..50_000, "new"));
+        assert!(items.iter().all(|i| i.name == "new"));
+        assert_eq!((items[0].id.as_str(), items[49_999].id.as_str()), ("49999", "0"));
+    }
+
+    #[test]
+    fn a_color_is_taken_only_whole() {
+        assert_eq!(parse_color(" #3FD0F2 "), Some(0x3FD0F2));
+        assert_eq!(parse_color("e50914"), Some(0xE50914));
+        for bad in ["", "#", "#3FD0F", "#3FD0F2A", "#3FD0G2", "+3FD0F", "##3FD0F2", "éàü"] {
+            assert_eq!(parse_color(bad), None, "{bad}");
+        }
     }
 }

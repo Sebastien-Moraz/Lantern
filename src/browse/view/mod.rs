@@ -10,6 +10,7 @@ mod login;
 mod offline;
 mod person;
 mod prefs;
+mod rows;
 mod scrollbar;
 mod search;
 mod shell;
@@ -77,6 +78,64 @@ pub(super) enum Shape {
     Backdrop,
 }
 
+/// Best image of `item` for the requested shape: item it belongs to, type, tag.
+fn image_key(item: &Item, shape: Shape) -> Option<(&str, &'static str, Option<&str>)> {
+    let tag = |k: &str| item.image_tags.get(k).map(String::as_str);
+    let backdrop = || {
+        if let Some(t) = item.backdrop_image_tags.first() {
+            Some((item.id.as_str(), "Backdrop", Some(t.as_str())))
+        } else {
+            let parent = item.parent_backdrop_item_id.as_deref()?;
+            Some((parent, "Backdrop", item.parent_backdrop_image_tags.first().map(String::as_str)))
+        }
+    };
+    match shape {
+        Shape::Poster => match (tag("Primary"), item.kind.as_str()) {
+            (_, "Episode") if item.series_id.is_some() => {
+                Some((item.series_id.as_deref()?, "Primary", item.series_primary_image_tag.as_deref()))
+            }
+            (Some(t), _) => Some((item.id.as_str(), "Primary", Some(t))),
+            (None, _) => None,
+        },
+        Shape::Portrait => Some((item.id.as_str(), "Primary", Some(tag("Primary")?))),
+        Shape::Thumb => {
+            if item.kind == "Episode" && tag("Primary").is_some() {
+                Some((item.id.as_str(), "Primary", tag("Primary")))
+            } else if let Some(t) = tag("Thumb") {
+                Some((item.id.as_str(), "Thumb", Some(t)))
+            } else {
+                backdrop()
+            }
+        }
+        Shape::Backdrop => backdrop(),
+    }
+}
+
+/// BlurHash of an image of `item`, if the server gave one.
+fn blur_hash<'a>(item: &'a Item, kind: &str, tag: Option<&str>) -> Option<&'a str> {
+    item.image_blur_hashes.get(kind)?.get(tag?).map(String::as_str)
+}
+
+/// Background of the page of `item`, tinted after its poster: a gradient from the top-left
+/// corner (dark) to the bottom-right corner (lighter), in the colors of the same corners of the
+/// poster. Computed when the item arrives, kept with its page.
+pub(super) fn tint_of(item: &Item) -> gpui::Background {
+    let hash = [Shape::Poster, Shape::Backdrop, Shape::Thumb].into_iter().find_map(|shape| {
+        let (_, kind, tag) = image_key(item, shape)?;
+        blur_hash(item, kind, tag)
+    });
+    let Some((a, b)) = hash.and_then(crate::jellyfin::blurhash::corners) else { return c(BG).into() };
+    // keep the hue, force a low lightness: the text must stay readable
+    let tone = |rgb: [u8; 3], light: f32| {
+        let mut col =
+            Hsla::from(gpui::Rgba { r: rgb[0] as f32 / 255., g: rgb[1] as f32 / 255., b: rgb[2] as f32 / 255., a: 1. });
+        col.s = col.s.min(0.6);
+        col.l = light;
+        col
+    };
+    gpui::linear_gradient(135., gpui::linear_color_stop(tone(a, 0.07), 0.), gpui::linear_color_stop(tone(b, 0.2), 1.))
+}
+
 impl Browser {
     /// Best image of `item` for the requested shape: its URL and its blurred
     /// preview (BlurHash), if there is one.
@@ -88,45 +147,17 @@ impl Browser {
         // (area not measured yet on the first render: take the large format right away)
         let main_px = self.main_width.get() * scale;
         let backdrop_w = if main_px > 0. && main_px <= 1280. { 1280 } else { 1920 };
-        let tag = |k: &str| item.image_tags.get(k).map(String::as_str);
-        let backdrop = || {
-            if let Some(t) = item.backdrop_image_tags.first() {
-                Some((item.id.as_str(), "Backdrop", Some(t.as_str())))
-            } else {
-                let parent = item.parent_backdrop_item_id.as_deref()?;
-                Some((parent, "Backdrop", item.parent_backdrop_image_tags.first().map(String::as_str)))
-            }
+        let (id, kind, tag) = image_key(item, shape)?;
+        let w = match shape {
+            Shape::Poster | Shape::Portrait => poster_w,
+            Shape::Thumb => thumb_w,
+            Shape::Backdrop => backdrop_w,
         };
-        let (id, kind, t, w) = match shape {
-            Shape::Poster => match (tag("Primary"), item.kind.as_str()) {
-                (_, "Episode") if item.series_id.is_some() => {
-                    (item.series_id.as_deref()?, "Primary", item.series_primary_image_tag.as_deref(), poster_w)
-                }
-                (Some(t), _) => (item.id.as_str(), "Primary", Some(t), poster_w),
-                (None, _) => return None,
-            },
-            Shape::Portrait => (item.id.as_str(), "Primary", Some(tag("Primary")?), poster_w),
-            Shape::Thumb => {
-                if item.kind == "Episode" && tag("Primary").is_some() {
-                    (item.id.as_str(), "Primary", tag("Primary"), thumb_w)
-                } else if let Some(t) = tag("Thumb") {
-                    (item.id.as_str(), "Thumb", Some(t), thumb_w)
-                } else {
-                    let (id, k, t) = backdrop()?;
-                    (id, k, t, thumb_w)
-                }
-            }
-            Shape::Backdrop => {
-                let (id, k, t) = backdrop()?;
-                (id, k, t, backdrop_w)
-            }
-        };
-        let blur = t.and_then(|t| item.image_blur_hashes.get(kind)?.get(t)).map(String::as_str);
-        let mut url = cl.image_url(id, kind, t, w);
+        let mut url = cl.image_url(id, kind, tag, w);
         if matches!(shape, Shape::Portrait) {
             url.push_str(crate::jellyfin::images::SQUARE);
         }
-        Some((url, blur))
+        Some((url, blur_hash(item, kind, tag)))
     }
 
     /// Home banner: the backdrop of `item` across the full width, anchored at the top (it is
@@ -158,32 +189,6 @@ impl Browser {
             )
             .child(div().absolute().top_0().left_0().h_full().w(gpui::relative(0.72)).bg(fade(90.)))
             .child(div().absolute().left_0().bottom_0().w_full().h(gpui::relative(0.6)).bg(fade(0.)))
-    }
-
-    /// Background of a detail page, tinted after the poster: a gradient from the top-left corner (dark)
-    /// to the bottom-right corner (lighter), in the colors of the same corners of the poster.
-    pub(super) fn page_tint(&self, item: &Item) -> gpui::Background {
-        let hash = [Shape::Poster, Shape::Backdrop, Shape::Thumb]
-            .into_iter()
-            .find_map(|shape| self.image_ref(item, shape)?.1.map(str::to_string));
-        let Some((a, b)) = hash.and_then(|h| crate::jellyfin::blurhash::corners(&h)) else { return c(BG).into() };
-        // keep the hue, force a low lightness: the text must stay readable
-        let tone = |rgb: [u8; 3], light: f32| {
-            let mut col = Hsla::from(gpui::Rgba {
-                r: rgb[0] as f32 / 255.,
-                g: rgb[1] as f32 / 255.,
-                b: rgb[2] as f32 / 255.,
-                a: 1.,
-            });
-            col.s = col.s.min(0.6);
-            col.l = light;
-            col
-        };
-        gpui::linear_gradient(
-            135.,
-            gpui::linear_color_stop(tone(a, 0.07), 0.),
-            gpui::linear_color_stop(tone(b, 0.2), 1.),
-        )
     }
 
     /// Title of an item: its logo (stylized title provided by the server) if it has one,
@@ -230,7 +235,7 @@ impl Browser {
         // without the server, the poster kept with the download
         if matches!(shape, Shape::Poster)
             && self.is_offline()
-            && let Some(poster) = self.offline.find(&self.session, &item.id, None).and_then(|d| d.poster_path)
+            && let Some(poster) = self.offline.poster(&self.session, &item.id)
         {
             return self.local_picture(&poster);
         }
@@ -362,6 +367,19 @@ pub(super) fn secondary() -> Hsla {
 }
 pub(super) fn discreet() -> Hsla {
     c(T3)
+}
+
+/// "Chargement…", where what is awaited will show.
+pub(super) fn loading_line(id: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(secondary())
+        .child(crate::ui::widgets::mini_spinner(id))
+        .child(crate::i18n::tr("Chargement…", "Loading…"))
 }
 
 /// Skeleton block (loading), pulsing gently.

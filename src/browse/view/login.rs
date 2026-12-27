@@ -234,7 +234,7 @@ impl Browser {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(T3))
                         .child(div().flex_1().h(px(1.)).bg(c(LINE)))
-                        .child("ou")
+                        .child(tr("ou", "or"))
                         .child(div().flex_1().h(px(1.)).bg(c(LINE))),
                 )
                 .child(
