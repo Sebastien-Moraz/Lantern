@@ -4,6 +4,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, 
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, cover, discreet, left_text, page_title, secondary, section_title};
 use crate::browse::Browser;
+use crate::i18n::{decimal, tr};
 use crate::icons::Icon;
 use crate::jellyfin::{Item, MediaSource};
 use crate::offline::{Active, Download, Key};
@@ -14,7 +15,7 @@ use crate::ui::widgets::{Btn, button, icon, icon_button, progress, seen_badge};
 /// "55,3 Go", "820 Mo".
 fn fmt_size(bytes: u64) -> String {
     let b = bytes as f64;
-    if b >= 1e9 { format!("{:.1} Go", b / 1e9).replace('.', ",") } else { format!("{:.0} Mo", b / 1e6) }
+    if b >= 1e9 { decimal(trf!("{:.1} Go", "{:.1} GB", b / 1e9)) } else { trf!("{:.0} Mo", "{:.0} MB", b / 1e6) }
 }
 
 /// Title of a film or series, then what tells an episode ("S01E03 · Name") or the year.
@@ -31,10 +32,10 @@ fn title_lines(item: &Item) -> (String, Option<String>) {
 /// "Téléchargement 42 %".
 fn state_label(a: &Active) -> String {
     if a.waiting() {
-        return "En attente…".into();
+        return tr("En attente…", "Waiting…").into();
     }
     // (100 % only once it can be played)
-    format!("Téléchargement {} %", ((a.fraction() * 100.) as u32).min(99))
+    trf!("Téléchargement {} %", "Downloading {}%", ((a.fraction() * 100.) as u32).min(99))
 }
 
 impl Browser {
@@ -65,17 +66,22 @@ impl Browser {
         };
         if self.offline.find(&self.session, &item.id, Some(&source.id)).is_some() {
             return vec![
-                state(Icon::Check, "Hors-ligne".into()),
-                button("download-delete", Btn::Ghost, Some(Icon::Trash), "Supprimer le téléchargement")
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete_download(&key, cx)))
-                    .into_any_element(),
+                state(Icon::Check, tr("Hors-ligne", "Offline").into()),
+                button(
+                    "download-delete",
+                    Btn::Ghost,
+                    Some(Icon::Trash),
+                    tr("Supprimer le téléchargement", "Delete download"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.delete_download(&key, cx)))
+                .into_any_element(),
             ];
         }
         let active = self.offline.active_one(&key);
         if let Some(a) = active.as_ref().filter(|a| a.error().is_none()) {
             return vec![
                 state(Icon::Download, state_label(a)),
-                button("download-cancel", Btn::Ghost, Some(Icon::Close), "Annuler")
+                button("download-cancel", Btn::Ghost, Some(Icon::Close), tr("Annuler", "Cancel"))
                     .on_click(cx.listener(move |this, _, _, cx| this.cancel_download(&key, cx)))
                     .into_any_element(),
             ];
@@ -83,7 +89,11 @@ impl Browser {
         if self.client.is_none() {
             return Vec::new();
         }
-        let label = if active.is_some() { "Téléchargement échoué · Réessayer" } else { "Télécharger" };
+        let label = if active.is_some() {
+            tr("Téléchargement échoué · Réessayer", "Download failed · Retry")
+        } else {
+            tr("Télécharger", "Download")
+        };
         let (item, id) = (item.clone(), source.id.clone());
         vec![
             button("download", Btn::Ghost, Some(Icon::Download), label)
@@ -96,9 +106,9 @@ impl Browser {
         let active = self.offline.active(&self.session);
         let done = self.offline.list(&self.session);
         let (mine, others) = self.offline.disk_usage(&self.session);
-        let mut usage = format!("{} utilisés sur cet ordinateur", fmt_size(mine));
+        let mut usage = trf!("{} utilisés sur cet ordinateur", "{} used on this computer", fmt_size(mine));
         if others > 0 {
-            usage.push_str(&format!(" · {} par d'autres comptes", fmt_size(others)));
+            usage.push_str(&trf!(" · {} par d'autres comptes", " · {} by other accounts", fmt_size(others)));
         }
         let empty = active.is_empty() && done.is_empty();
         let page = div().id("downloads").size_full().px(px(PAD_X)).pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).child(
@@ -106,7 +116,7 @@ impl Browser {
                 .max_w(px(850.))
                 .flex()
                 .flex_col()
-                .child(page_title("Téléchargements"))
+                .child(page_title(tr("Téléchargements", "Downloads")))
                 .child(div().mt_1().text_color(secondary()).child(usage))
                 .children(
                     self.offline_error.clone().map(|e| div().mt_3().text_size(px(13.)).text_color(c(ERR)).child(e)),
@@ -118,11 +128,11 @@ impl Browser {
                     ))
                 })
                 .when(!active.is_empty(), |d| {
-                    d.child(div().mt_6().mb_2().child(section_title("En cours")))
+                    d.child(div().mt_6().mb_2().child(section_title(tr("En cours", "In progress"))))
                         .children(active.iter().map(|a| self.active_row(a, cx)))
                 })
                 .when(!done.is_empty(), |d| {
-                    d.child(div().mt_6().mb_2().child(section_title("Disponibles hors-ligne")))
+                    d.child(div().mt_6().mb_2().child(section_title(tr("Disponibles hors-ligne", "Available offline"))))
                         .children(done.iter().map(|d| self.download_row(d, cx)))
                 }),
         );
@@ -170,12 +180,14 @@ impl Browser {
         let error = a.error();
         let failed = error.is_some();
         let details = match error {
-            Some(e) => vec![small(format!("Échec : {e}")).text_color(c(ERR)).line_clamp(2).into_any_element()],
+            Some(e) => {
+                vec![small(trf!("Échec : {e}", "Failed: {e}")).text_color(c(ERR)).line_clamp(2).into_any_element()]
+            }
             None => {
                 let (received, total) = a.bytes();
                 let mut text = state_label(a);
                 if !a.waiting() && total > 0 {
-                    text.push_str(&format!(" · {} sur {}", fmt_size(received), fmt_size(total)));
+                    text.push_str(&trf!(" · {} sur {}", " · {} of {}", fmt_size(received), fmt_size(total)));
                 }
                 vec![
                     small(text).into_any_element(),
@@ -212,7 +224,11 @@ impl Browser {
             div().truncate().text_size(px(12.)).text_color(discreet()).child(facts.join(" · ")).into_any_element(),
         ];
         let resume = if crate::prefs::get().resume { item.resume_secs() } else { 0. };
-        let label = if resume > 5. { format!("Reprendre à {}", fmt_time(resume)) } else { "Lire".into() };
+        let label = if resume > 5. {
+            trf!("Reprendre à {}", "Resume at {}", fmt_time(resume))
+        } else {
+            tr("Lire", "Play").into()
+        };
         let start = if resume > 5. { resume } else { 0. };
         let picture = d.poster_path.as_ref().and_then(|p| self.local_picture(p));
         let row = self.title_row(picture, &item, d.local_played, details);

@@ -37,8 +37,10 @@ pub fn desktop_entry() {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Lantern\n\
-         GenericName=Lecteur vidéo\n\
-         Comment=Lecteur vidéo pour Jellyfin et les fichiers locaux\n\
+         GenericName=Video player\n\
+         GenericName[fr]=Lecteur vidéo\n\
+         Comment=Video player for Jellyfin and local files\n\
+         Comment[fr]=Lecteur vidéo pour Jellyfin et les fichiers locaux\n\
          Exec=\"{}\" %U\n\
          Icon={APP_ID}\n\
          Terminal=false\n\

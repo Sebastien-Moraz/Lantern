@@ -8,6 +8,10 @@
 // Windows: a graphical program, started without a console window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+// (first: its `trf!` macro is used by the other modules)
+#[macro_use]
+mod i18n;
+
 mod audio;
 mod browse;
 #[cfg_attr(windows, path = "desktop_windows.rs")]

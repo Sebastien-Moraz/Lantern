@@ -118,7 +118,7 @@ fn listen(
     } else if let Some(r) = session.server.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err("adresse du serveur sans http(s)".into());
+        return Err("server address without http(s)".into());
     };
     let (authority, base) = rest
         .split_once('/')
@@ -133,7 +133,7 @@ fn listen(
             None => (authority, default_port),
         },
     };
-    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("adresse introuvable")?;
+    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("address not found")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
     // short reads: `stop` and the keep-alive are looked at between them
@@ -169,13 +169,13 @@ fn listen(
             break i + 4;
         }
         if stop.load(Ordering::Relaxed) || opened.elapsed() > Duration::from_secs(10) || buf.len() > 16 * 1024 {
-            return Err("pas de réponse du serveur".into());
+            return Err("no answer from the server".into());
         }
         read_some(&mut stream, &mut buf)?;
     };
     let status = String::from_utf8_lossy(&buf[..head_end]).lines().next().unwrap_or_default().to_string();
     if !status.contains(" 101") {
-        return Err(format!("refusé: {status}"));
+        return Err(format!("refused: {status}"));
     }
     buf.drain(..head_end);
     connected.store(true, Ordering::Relaxed);
@@ -203,7 +203,7 @@ fn listen(
         while let Some((fin, opcode, payload, used)) = frame(&buf) {
             buf.drain(..used);
             match opcode {
-                0x8 => return Err("fermé par le serveur".into()),
+                0x8 => return Err("closed by the server".into()),
                 0x9 => send(&mut stream, 0xA, &payload)?,
                 0x0..=0x2 => {
                     message.extend_from_slice(&payload);
@@ -280,7 +280,7 @@ fn remote_command(kind: &str, data: &serde_json::Value) -> Option<RemoteCommand>
 fn read_some(stream: &mut Box<dyn Stream>, buf: &mut Vec<u8>) -> Result<(), String> {
     let mut chunk = [0u8; 8192];
     match stream.read(&mut chunk) {
-        Ok(0) => Err("connexion fermée".into()),
+        Ok(0) => Err("connection closed".into()),
         Ok(n) => {
             buf.extend_from_slice(&chunk[..n]);
             Ok(())

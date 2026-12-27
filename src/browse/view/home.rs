@@ -5,6 +5,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::
 
 use super::{GAP, PAD_BOTTOM, PAD_X, POSTER_W, THUMB_W, fmt_runtime, left_text, secondary, skeleton};
 use crate::browse::Browser;
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::Item;
 use crate::ui::format::fmt_time;
@@ -32,15 +33,23 @@ impl Browser {
         };
         let mut rows: Vec<AnyElement> = Vec::new();
         let visible = on_screen(true, &self.home.resume);
-        rows.extend(self.row("resume", "Reprendre".into(), &self.home.resume, true, None, visible, cx));
+        rows.extend(self.row("resume", tr("Reprendre", "Resume").into(), &self.home.resume, true, None, visible, cx));
         let visible = on_screen(true, &self.home.next_up);
-        rows.extend(self.row("nextup", "À suivre".into(), &self.home.next_up, true, None, visible, cx));
+        rows.extend(self.row("nextup", tr("À suivre", "Next up").into(), &self.home.next_up, true, None, visible, cx));
         let visible = on_screen(false, &self.home.favorites);
-        rows.extend(self.row("favorites", "Favoris".into(), &self.home.favorites, false, None, visible, cx));
+        rows.extend(self.row(
+            "favorites",
+            tr("Favoris", "Favorites").into(),
+            &self.home.favorites,
+            false,
+            None,
+            visible,
+            cx,
+        ));
         for (lib, items) in &self.home.latest {
             let key = format!("latest-{}", lib.id);
             let visible = on_screen(false, items);
-            let title = format!("Ajouts récents — {}", lib.name);
+            let title = trf!("Ajouts récents — {}", "Recently added — {}", lib.name);
             rows.extend(self.row(&key, title, items, false, Some(lib.clone()), visible, cx));
         }
         let page = div()
@@ -72,7 +81,11 @@ impl Browser {
             ("Episode", Some(s)) => s.clone(),
             _ => item.name.clone(),
         };
-        let resume_label = if resume > 5. { format!("Reprendre à {}", fmt_time(resume)) } else { "Lire".into() };
+        let resume_label = if resume > 5. {
+            trf!("Reprendre à {}", "Resume at {}", fmt_time(resume))
+        } else {
+            tr("Lire", "Play").into()
+        };
         self.banner(item, HERO_H)
             .child(
                 div()
@@ -82,7 +95,7 @@ impl Browser {
                     .max_w(px(540.))
                     .flex()
                     .flex_col()
-                    .child(overline("Reprendre", crate::ui::theme::accent()))
+                    .child(overline(tr("Reprendre", "Resume"), crate::ui::theme::accent()))
                     .child(div().mt(px(6.)).mb_2().child(self.title_logo(
                         item,
                         360.,
@@ -123,7 +136,7 @@ impl Browser {
                                     .on_click(cx.listener(move |this, _, _, cx| this.play(play.clone(), resume, cx))),
                             )
                             .child(
-                                button("hero-open", Btn::Secondary, None, "Détails")
+                                button("hero-open", Btn::Secondary, None, tr("Détails", "Details"))
                                     .on_click(cx.listener(move |this, _, _, cx| this.open(open.clone(), cx))),
                             ),
                     ),

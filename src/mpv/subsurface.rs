@@ -115,14 +115,14 @@ impl VideoSurface {
         let qh = queue.handle();
         let _registry = conn.display().get_registry(&qh, ());
         let mut globals = Globals::default();
-        queue.roundtrip(&mut globals).map_err(|e| format!("Wayland : {e}"))?;
+        queue.roundtrip(&mut globals).map_err(|e| format!("Wayland: {e}"))?;
 
-        let compositor = globals.compositor.clone().ok_or("wl_compositor absent")?;
-        let subcompositor = globals.subcompositor.clone().ok_or("wl_subcompositor absent")?;
+        let compositor = globals.compositor.clone().ok_or("no wl_compositor")?;
+        let subcompositor = globals.subcompositor.clone().ok_or("no wl_subcompositor")?;
 
         let parent_id = unsafe { ObjectId::from_ptr(WlSurface::interface(), win.surface as *mut _) }
-            .map_err(|_| "surface de la fenêtre invalide")?;
-        let parent = WlSurface::from_id(&conn, parent_id).map_err(|_| "surface de la fenêtre invalide")?;
+            .map_err(|_| "invalid window surface")?;
+        let parent = WlSurface::from_id(&conn, parent_id).map_err(|_| "invalid window surface")?;
 
         let surface = compositor.create_surface(&qh, ());
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
@@ -137,7 +137,7 @@ impl VideoSurface {
 
         let egl_window = unsafe { wl_egl_window_create(surface.id().as_ptr() as *mut c_void, 16, 16) };
         if egl_window.is_null() {
-            return Err("wl_egl_window_create a échoué".into());
+            return Err("wl_egl_window_create failed".into());
         }
         let _ = conn.flush();
         Ok(Self {

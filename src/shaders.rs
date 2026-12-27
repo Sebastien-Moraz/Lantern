@@ -7,11 +7,14 @@
 //! and extracted at launch (see `install`). We pass full paths to mpv:
 //! libmpv does not load mpv's configuration and does not understand `~~/`.
 
+use crate::i18n::{Text, tr};
 use std::path::PathBuf;
 
 pub struct Preset {
+    /// Identifies the preset, whatever the language.
     pub name: &'static str,
-    pub desc: &'static str,
+    pub label: Text,
+    pub desc: Text,
     /// File names in `~~/shaders/`, in the order they are applied.
     pub files: &'static [&'static str],
 }
@@ -30,8 +33,12 @@ const DOWN4: &str = "Anime4K_AutoDownscalePre_x4.glsl";
 /// Anime4K modes taken from the official documentation (GLSL_Instructions_Advanced).
 pub const PRESETS: &[Preset] = &[
     Preset {
-        name: "Anime4K A+A (HQ) — ton réglage",
-        desc: "Restauration VL + agrandissement VL, puis seconde restauration",
+        name: ANIME_DEFAULT,
+        label: Text::new(ANIME_DEFAULT, "Anime4K A+A (HQ) — your setting"),
+        desc: Text::new(
+            "Restauration VL + agrandissement VL, puis seconde restauration",
+            "VL restoration + VL upscaling, then a second restoration",
+        ),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_VL.glsl",
@@ -44,7 +51,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K A (HQ)",
-        desc: "Sources 1080p floues ou compressées",
+        label: Text::same("Anime4K A (HQ)"),
+        desc: Text::new("Sources 1080p floues ou compressées", "Blurry or compressed 1080p sources"),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_VL.glsl",
@@ -56,7 +64,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K B (HQ)",
-        desc: "Sources 720p, restauration douce",
+        label: Text::same("Anime4K B (HQ)"),
+        desc: Text::new("Sources 720p, restauration douce", "720p sources, soft restoration"),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_Soft_VL.glsl",
@@ -68,12 +77,17 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K C (HQ)",
-        desc: "Sources 480p ou très bruitées : débruitage + agrandissement",
+        label: Text::same("Anime4K C (HQ)"),
+        desc: Text::new(
+            "Sources 480p ou très bruitées : débruitage + agrandissement",
+            "480p or very noisy sources: denoising + upscaling",
+        ),
         files: &[CLAMP, "Anime4K_Upscale_Denoise_CNN_x2_VL.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_M.glsl"],
     },
     Preset {
         name: "Anime4K B+B (HQ)",
-        desc: "Mode B avec une seconde restauration douce",
+        label: Text::same("Anime4K B+B (HQ)"),
+        desc: Text::new("Mode B avec une seconde restauration douce", "Mode B with a second soft restoration"),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_Soft_VL.glsl",
@@ -86,7 +100,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K C+A (HQ)",
-        desc: "Mode C suivi d'une restauration",
+        label: Text::same("Anime4K C+A (HQ)"),
+        desc: Text::new("Mode C suivi d'une restauration", "Mode C followed by a restoration"),
         files: &[
             CLAMP,
             "Anime4K_Upscale_Denoise_CNN_x2_VL.glsl",
@@ -98,7 +113,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K A (rapide)",
-        desc: "Version légère du mode A",
+        label: Text::new("Anime4K A (rapide)", "Anime4K A (fast)"),
+        desc: Text::new("Version légère du mode A", "Light version of mode A"),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_M.glsl",
@@ -110,7 +126,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K B (rapide)",
-        desc: "Version légère du mode B",
+        label: Text::new("Anime4K B (rapide)", "Anime4K B (fast)"),
+        desc: Text::new("Version légère du mode B", "Light version of mode B"),
         files: &[
             CLAMP,
             "Anime4K_Restore_CNN_Soft_M.glsl",
@@ -122,22 +139,32 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Anime4K C (rapide)",
-        desc: "Version légère du mode C",
+        label: Text::new("Anime4K C (rapide)", "Anime4K C (fast)"),
+        desc: Text::new("Version légère du mode C", "Light version of mode C"),
         files: &[CLAMP, "Anime4K_Upscale_Denoise_CNN_x2_M.glsl", DOWN2, DOWN4, "Anime4K_Upscale_CNN_x2_S.glsl"],
     },
     Preset {
         name: FILMS,
-        desc: "FSRCNNX x2 (contours) + KrigBilateral (couleurs) : prises de vues réelles",
+        label: Text::new(FILMS, "Movies and series (FSRCNNX + KrigBilateral)"),
+        desc: Text::new(
+            "FSRCNNX x2 (contours) + KrigBilateral (couleurs) : prises de vues réelles",
+            "FSRCNNX x2 (edges) + KrigBilateral (colors): live action",
+        ),
         files: &["FSRCNNX_x2_16-0-4-1.glsl", "KrigBilateral.glsl"],
     },
     Preset {
         name: "FSRCNNX x2",
-        desc: "Agrandissement par réseau de neurones, contours seulement — ton mpv.conf",
+        label: Text::same("FSRCNNX x2"),
+        desc: Text::new(
+            "Agrandissement par réseau de neurones, contours seulement — ton mpv.conf",
+            "Neural network upscaling, edges only — your mpv.conf",
+        ),
         files: &["FSRCNNX_x2_16-0-4-1.glsl"],
     },
     Preset {
         name: "FSRCNNX + Anime4K A+A",
-        desc: "Ta chaîne anime4k_chain.hook",
+        label: Text::same("FSRCNNX + Anime4K A+A"),
+        desc: Text::new("Ta chaîne anime4k_chain.hook", "Your anime4k_chain.hook chain"),
         files: &[
             "FSRCNNX_x2_16-0-4-1.glsl",
             CLAMP,
@@ -151,12 +178,17 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Traits fins + plus sombres",
-        desc: "Anime4K Thin HQ + Darken HQ (contours d'animation)",
+        label: Text::new("Traits fins + plus sombres", "Thinner + darker lines"),
+        desc: Text::new(
+            "Anime4K Thin HQ + Darken HQ (contours d'animation)",
+            "Anime4K Thin HQ + Darken HQ (animation outlines)",
+        ),
         files: &["Anime4K_Thin_HQ.glsl", "Anime4K_Darken_HQ.glsl"],
     },
     Preset {
         name: "Débruitage léger",
-        desc: "Anime4K Denoise Bilateral Mode",
+        label: Text::new("Débruitage léger", "Light denoising"),
+        desc: Text::same("Anime4K Denoise Bilateral Mode"),
         files: &["Anime4K_Denoise_Bilateral_Mode.glsl"],
     },
 ];
@@ -233,9 +265,9 @@ impl Preset {
     }
 }
 
-/// Name of the preset exactly matching the active chain, if there is one.
-pub fn preset_name(active: &[String]) -> Option<&'static str> {
-    PRESETS.iter().find(|p| p.paths() == active).map(|p| p.name)
+/// Label of the preset exactly matching the active chain, if there is one.
+pub fn preset_label(active: &[String]) -> Option<&'static str> {
+    PRESETS.iter().find(|p| p.paths() == active).map(|p| p.label.get())
 }
 
 /// Kind of video, each with its own shader chain: Anime4K suits drawn animation
@@ -250,8 +282,8 @@ pub enum Category {
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Category::Anime => "animés",
-            Category::Other => "films et séries",
+            Category::Anime => tr("animés", "anime"),
+            Category::Other => tr("films et séries", "movies and series"),
         }
     }
 

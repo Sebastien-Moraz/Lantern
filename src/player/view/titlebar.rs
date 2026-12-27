@@ -1,6 +1,7 @@
 //! Title bar (windowed) and top bar during playback (back, title).
 
 use super::*;
+use crate::i18n::tr;
 
 impl Player {
     /// Window title bar (as before): drag to move,
@@ -129,7 +130,7 @@ impl Player {
             )
             // SyncPlay group: its name and number of participants
             .children(self.group().map(|g| {
-                let waiting = if g.state == "Waiting" { " · en attente" } else { "" };
+                let waiting = if g.state == "Waiting" { tr(" · en attente", " · waiting") } else { "" };
                 div()
                     .id("group-badge")
                     .ml_auto()

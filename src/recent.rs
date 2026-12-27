@@ -4,6 +4,7 @@
 //!
 //! Jellyfin streams never go there (their URL contains the session token).
 
+use crate::i18n::{UiLang, lang, tr};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,7 +77,7 @@ pub fn display_name(source: &str) -> String {
 /// Subtitle: directory (with `~`), or "Flux réseau".
 pub fn location(source: &str) -> String {
     if is_url(source) {
-        return "Flux réseau".into();
+        return tr("Flux réseau", "Network stream").into();
     }
     let parent = std::path::Path::new(source).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     match std::env::var("HOME") {
@@ -94,14 +95,20 @@ pub fn when(opened: u64) -> String {
     let local = |t: u64| t as i64 + utc_offset();
     let diff = days_ago(local(now()) as u64) - days_ago(local(opened) as u64);
     match diff {
-        i64::MIN..=0 => "aujourd'hui".into(),
-        1 => "hier".into(),
-        2..=6 => format!("il y a {diff} jours"),
+        i64::MIN..=0 => tr("aujourd'hui", "today").into(),
+        1 => tr("hier", "yesterday").into(),
+        2..=6 => trf!("il y a {diff} jours", "{diff} days ago"),
         _ => {
             let (_, m, d) = civil_date(local(opened) / 86_400);
-            const MONTHS: [&str; 12] =
+            const FRENCH: [&str; 12] =
                 ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-            format!("{d} {}", MONTHS[(m - 1) as usize])
+            const ENGLISH: [&str; 12] =
+                ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let month = (m - 1) as usize;
+            match lang() {
+                UiLang::French => format!("{d} {}", FRENCH[month]),
+                UiLang::English => format!("{} {d}", ENGLISH[month]),
+            }
         }
     }
 }

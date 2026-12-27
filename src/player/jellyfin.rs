@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use super::trickplay::Trickplay;
 use super::up_next::{self, UpNext};
 use super::*;
+use crate::i18n::tr;
 use crate::jellyfin::tracks::{self, Carry};
 use crate::jellyfin::{
     Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
@@ -182,7 +183,7 @@ fn streams<'a>(source: &'a MediaSource, kind: &str) -> Vec<&'a MediaStream> {
 }
 
 fn stream_label(s: &MediaStream) -> String {
-    s.display_title.clone().or_else(|| s.language.clone()).unwrap_or_else(|| format!("Piste {}", s.index))
+    s.display_title.clone().or_else(|| s.language.clone()).unwrap_or_else(|| trf!("Piste {}", "Track {}", s.index))
 }
 
 use tracks::is_image as is_image_subtitle;
@@ -501,8 +502,11 @@ impl Player {
             None => return,
         };
         // (asked for by its id alone: the name is not known yet)
-        let loading =
-            if item.name.is_empty() { "Chargement…".into() } else { format!("Chargement de « {} »…", item.name) };
+        let loading = if item.name.is_empty() {
+            tr("Chargement…", "Loading…").into()
+        } else {
+            trf!("Chargement de « {} »…", "Loading “{}”…", item.name)
+        };
         self.osd(loading, cx);
         // one episode after another: no catalogue in between
         self.preparing = self.jellyfin.is_some();
@@ -523,13 +527,20 @@ impl Player {
                 .spawn(async move {
                     let (full, source, quality) = match &local {
                         // nothing asked of the server, which may be out of reach
-                        Some(d) => {
-                            (d.watched_item(), local_source(d).ok_or("téléchargement illisible : supprime-le")?, None)
-                        }
+                        Some(d) => (
+                            d.watched_item(),
+                            local_source(d).ok_or(tr(
+                                "téléchargement illisible : supprime-le",
+                                "unreadable download: delete it",
+                            ))?,
+                            None,
+                        ),
                         None => {
                             let full = c.item(&item.id)?;
                             let source = full.source(source_id.as_deref());
-                            let source = source.ok_or("aucun fichier lisible pour cet élément")?.clone();
+                            let source = source
+                                .ok_or(tr("aucun fichier lisible pour cet élément", "no playable file for this item"))?
+                                .clone();
                             let quality = quality.filter(|q| needs_transcode(*q, &source));
                             (full, source, quality)
                         }
@@ -598,7 +609,7 @@ impl Player {
         // (for a group: paused until everyone is ready)
         let grouped = self.opens_for_group();
         if let Err(e) = load_into(&m, &item, &stream, start, grouped) {
-            self.error = Some(format!("mpv : {e}").into());
+            self.error = Some(trf!("mpv : {e}", "mpv: {e}").into());
             self.retry = Some(Retry::Jellyfin(Box::new(item), Some(source.id), start));
             self.lost_group();
             cx.notify();
@@ -771,9 +782,9 @@ impl Player {
                     selected: current == Some(s.index),
                     unavailable,
                     note: if burned {
-                        Some("(incrusté par le serveur)")
+                        Some(tr("(incrusté par le serveur)", "(burned in by the server)"))
                     } else {
-                        unavailable.then_some("indisponible")
+                        unavailable.then_some(tr("indisponible", "unavailable"))
                     },
                 }
             })
@@ -827,9 +838,11 @@ impl Player {
             (TrackKind::Sub, _) if reloading || sub_burned != j.burned => {
                 if sub_wanted != now {
                     let notice = match (sub_burned, index) {
-                        (Some(_), _) => "Sous-titres incrustés par le serveur…",
-                        (None, None) => "Sous-titres désactivés…",
-                        (None, Some(_)) => "Changement de sous-titres…",
+                        (Some(_), _) => {
+                            tr("Sous-titres incrustés par le serveur…", "Subtitles burned in by the server…")
+                        }
+                        (None, None) => tr("Sous-titres désactivés…", "Turning subtitles off…"),
+                        (None, Some(_)) => tr("Changement de sous-titres…", "Changing subtitles…"),
                     };
                     self.reload_jellyfin(sub_wanted, notice.into(), None, window, cx);
                 }
@@ -846,7 +859,13 @@ impl Player {
                         .map(|t| t.label)
                         .unwrap_or_default();
                     let wanted = Wanted { audio: Some(i), sub: follow.unwrap_or(now.sub), ..now };
-                    self.reload_jellyfin(wanted, format!("Passage en {label}…"), Some(label), window, cx);
+                    self.reload_jellyfin(
+                        wanted,
+                        trf!("Passage en {label}…", "Switching to {label}…"),
+                        Some(label),
+                        window,
+                        cx,
+                    );
                 }
             }
             (TrackKind::Audio, Some(i)) => {
@@ -871,8 +890,16 @@ impl Player {
         let Some(j) = &self.jellyfin else { return };
         match j.map().mpv_sub_id(i, &self.tracks) {
             Some(id) => m.set_string("sid", &id.to_string()),
-            None if add_subtitle(m, &j.map(), i) => self.osd("Chargement des sous-titres…", cx),
-            None => self.osd("Ce sous-titre n'est disponible qu'en qualité originale", cx),
+            None if add_subtitle(m, &j.map(), i) => {
+                self.osd(tr("Chargement des sous-titres…", "Loading subtitles…"), cx)
+            }
+            None => self.osd(
+                tr(
+                    "Ce sous-titre n'est disponible qu'en qualité originale",
+                    "This subtitle is only available in original quality",
+                ),
+                cx,
+            ),
         }
     }
 
@@ -936,11 +963,11 @@ impl Player {
         }
         let label = match want {
             Some(q) => q.label(),
-            None => format!("Originale · {}", j.source.resolution_label().unwrap_or_default()),
+            None => trf!("Originale · {}", "Original · {}", j.source.resolution_label().unwrap_or_default()),
         };
         // (an image subtitle is burned in when leaving the original, given back to mpv on return)
         let wanted = Wanted { quality: want, ..now };
-        self.reload_jellyfin(wanted, format!("Passage en {label}…"), Some(label), window, cx);
+        self.reload_jellyfin(wanted, trf!("Passage en {label}…", "Switching to {label}…"), Some(label), window, cx);
     }
 
     /// mpv could not play the original file: asks the server to convert it. Returns `false`
@@ -954,7 +981,10 @@ impl Player {
         self.preparing = true;
         // start again from `last_pos`: mpv's position may still be the one of the previous file
         self.st.pos = 0.;
-        let notice = "Format non lisible directement : conversion par le serveur";
+        let notice = tr(
+            "Format non lisible directement : conversion par le serveur",
+            "This format cannot be played directly: converting on the server",
+        );
         self.reload_jellyfin(wanted, notice.into(), Some(notice.into()), window, cx);
         true
     }
@@ -1011,7 +1041,7 @@ impl Player {
                         if nothing_playing {
                             this.playback_failed(e, cx);
                         } else {
-                            this.osd(format!("Changement impossible : {e}"), cx);
+                            this.osd(trf!("Changement impossible : {e}", "Could not switch: {e}"), cx);
                         }
                         return;
                     }
@@ -1031,9 +1061,9 @@ impl Player {
                     m.set_freeze(false);
                     j.frozen = false;
                     if nothing_playing {
-                        this.playback_failed(format!("mpv : {e}"), cx);
+                        this.playback_failed(trf!("mpv : {e}", "mpv: {e}"), cx);
                     } else {
-                        this.osd(format!("mpv : {e}"), cx);
+                        this.osd(trf!("mpv : {e}", "mpv: {e}"), cx);
                     }
                     return;
                 }
@@ -1107,7 +1137,14 @@ impl Player {
                 && (!self.follows_group() || self.leads_group())
             {
                 self.seek_to(seg.end());
-                self.osd(if seg.kind == "Intro" { "Intro passée" } else { "Résumé passé" }, cx);
+                self.osd(
+                    if seg.kind == "Intro" {
+                        tr("Intro passée", "Intro skipped")
+                    } else {
+                        tr("Résumé passé", "Recap skipped")
+                    },
+                    cx,
+                );
             }
         }
 
@@ -1156,13 +1193,13 @@ impl Player {
 
     pub(super) fn segment_label(&self, s: &MediaSegment) -> &'static str {
         match s.kind.as_str() {
-            "Intro" => "Passer l'intro",
-            "Recap" => "Passer le résumé",
+            "Intro" => tr("Passer l'intro", "Skip intro"),
+            "Recap" => tr("Passer le résumé", "Skip recap"),
             _ if self.segment_ends_file(s) && self.jellyfin.as_ref().is_some_and(|j| j.next_episode.is_some()) => {
-                "Épisode suivant"
+                tr("Épisode suivant", "Next episode")
             }
-            _ if self.segment_ends_file(s) => "Passer le générique (terminer)",
-            _ => "Passer le générique",
+            _ if self.segment_ends_file(s) => tr("Passer le générique (terminer)", "Skip credits (finish)"),
+            _ => tr("Passer le générique", "Skip credits"),
         }
     }
 
@@ -1242,9 +1279,9 @@ impl Player {
         }
         self.seek_to(seg.end());
         let done = match seg.kind.as_str() {
-            "Intro" => "Intro passée",
-            "Recap" => "Résumé passé",
-            _ => "Générique passé",
+            "Intro" => tr("Intro passée", "Intro skipped"),
+            "Recap" => tr("Résumé passé", "Recap skipped"),
+            _ => tr("Générique passé", "Credits skipped"),
         };
         self.osd(done, cx);
     }
@@ -1311,7 +1348,8 @@ impl Player {
             Some(j) => match j.transcoded {
                 Some(q) => q.label(),
                 None => {
-                    let origin = if j.local.is_some() { "Hors-ligne" } else { "Originale" };
+                    let origin =
+                        if j.local.is_some() { tr("Hors-ligne", "Offline") } else { tr("Originale", "Original") };
                     format!("{origin} · {}", j.source.resolution_label().unwrap_or_default())
                 }
             },

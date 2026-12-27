@@ -1,6 +1,7 @@
 //! Player commands: keyboard shortcuts, mouse, menus.
 
 use super::*;
+use crate::i18n::tr;
 use crate::jellyfin::live::RemoteCommand;
 
 actions!(
@@ -130,14 +131,14 @@ impl Player {
 
     pub(super) fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
         if self.follows_group() {
-            self.osd("En groupe, la vitesse reste à 1×", cx);
+            self.osd(tr("En groupe, la vitesse reste à 1×", "In a group, the speed stays at 1×"), cx);
             return;
         }
         if let Some(m) = &self.mpv {
             m.set_f64("speed", speed);
             self.st.speed = speed;
         }
-        self.osd(format!("Vitesse : {}", fmt_speed(speed)), cx);
+        self.osd(trf!("Vitesse : {}", "Speed: {}", fmt_speed(speed)), cx);
     }
 
     pub(super) fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
@@ -211,7 +212,7 @@ impl Player {
     pub(super) fn restart(&mut self, cx: &mut Context<Self>) {
         self.menu = Menu::Closed;
         self.seek_to(0.);
-        self.osd("Depuis le début", cx);
+        self.osd(tr("Depuis le début", "From the beginning"), cx);
         cx.notify();
     }
 
@@ -233,19 +234,19 @@ impl Player {
 
     pub(super) fn volume_up(&mut self, _: &VolumeUp, _: &mut Window, cx: &mut Context<Self>) {
         self.set_volume(self.st.volume + 5., cx);
-        self.osd(format!("Volume {:.0} %", self.st.volume), cx);
+        self.osd(trf!("Volume {:.0} %", "Volume {:.0}%", self.st.volume), cx);
     }
 
     pub(super) fn volume_down(&mut self, _: &VolumeDown, _: &mut Window, cx: &mut Context<Self>) {
         self.set_volume(self.st.volume - 5., cx);
-        self.osd(format!("Volume {:.0} %", self.st.volume), cx);
+        self.osd(trf!("Volume {:.0} %", "Volume {:.0}%", self.st.volume), cx);
     }
 
     pub(super) fn toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             self.st.muted = !self.st.muted;
             m.set_flag("mute", self.st.muted);
-            self.osd(if self.st.muted { "Son coupé" } else { "Son activé" }, cx);
+            self.osd(if self.st.muted { tr("Son coupé", "Sound off") } else { tr("Son activé", "Sound on") }, cx);
         }
     }
 
@@ -284,8 +285,8 @@ impl Player {
             .iter()
             .find(|t| t.kind == TrackKind::Sub && t.selected)
             .map(|t| t.label.clone())
-            .unwrap_or_else(|| "désactivés".into());
-        self.osd(format!("Sous-titres : {label}"), cx);
+            .unwrap_or_else(|| tr("désactivés", "off").into());
+        self.osd(trf!("Sous-titres : {label}", "Subtitles: {label}"), cx);
     }
 
     pub(super) fn close_media(&mut self, _: &CloseMedia, window: &mut Window, cx: &mut Context<Self>) {
@@ -315,18 +316,18 @@ impl Player {
         shaders::save(self.shader_category, &list);
         self.active_shaders = list;
         let label = self.shaders_label();
-        self.osd(format!("Shaders ({}) : {label}", self.shader_category.label()), cx);
+        self.osd(trf!("Shaders ({}) : {label}", "Shaders ({}): {label}", self.shader_category.label()), cx);
     }
 
     pub(super) fn shaders_label(&self) -> String {
         if !self.active_shaders.is_empty() && !self.mpv.as_ref().is_some_and(|m| m.supports_shaders()) {
-            return "désactivés (rendu logiciel)".into();
+            return tr("désactivés (rendu logiciel)", "disabled (software rendering)").into();
         }
-        match (self.active_shaders.len(), shaders::preset_name(&self.active_shaders)) {
-            (0, _) => "aucun".into(),
+        match (self.active_shaders.len(), shaders::preset_label(&self.active_shaders)) {
+            (0, _) => tr("aucun", "none").into(),
             (_, Some(name)) => name.into(),
             (1, None) => shaders::short_name(&self.active_shaders[0]),
-            (n, None) => format!("combinaison de {n}"),
+            (n, None) => trf!("combinaison de {n}", "combination of {n}"),
         }
     }
 

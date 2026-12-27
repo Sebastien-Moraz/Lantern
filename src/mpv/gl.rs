@@ -86,7 +86,7 @@ impl GlContext {
     /// Creates a windowless OpenGL context on a hardware GPU and makes it current
     /// on the calling thread.
     pub fn new() -> Result<Self, String> {
-        let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL : {e}"))?;
+        let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL: {e}"))?;
         let egl = Box::new(egl);
 
         // 1) one EGL "display" per graphics card (EGL_EXT_platform_device),
@@ -113,7 +113,7 @@ impl GlContext {
             displays.push(d);
         }
 
-        let mut last_err = String::from("aucun périphérique EGL");
+        let mut last_err = String::from("no EGL device");
         for display in displays {
             match Self::try_display(&egl, display) {
                 Ok((context, fns, renderer)) => {
@@ -142,12 +142,12 @@ impl GlContext {
     /// OpenGL context that draws into `egl_window` (a `wl_egl_window*`) on the
     /// Wayland connection `wl_display`.
     pub fn new_wayland(wl_display: *mut c_void, egl_window: *mut c_void) -> Result<Self, String> {
-        let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL : {e}"))?;
+        let egl = unsafe { Egl::load_required() }.map_err(|e| format!("libEGL: {e}"))?;
         let egl = Box::new(egl);
         let display = unsafe { egl.get_platform_display(EGL_PLATFORM_WAYLAND_KHR, wl_display, &[egl::ATTRIB_NONE]) }
-            .map_err(|e| format!("eglGetPlatformDisplay(wayland) : {e}"))?;
-        egl.initialize(display).map_err(|e| format!("eglInitialize : {e}"))?;
-        egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI : {e}"))?;
+            .map_err(|e| format!("eglGetPlatformDisplay(wayland): {e}"))?;
+        egl.initialize(display).map_err(|e| format!("eglInitialize: {e}"))?;
+        egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI: {e}"))?;
         // Surface with an alpha channel: pixels outside the window's rounded corners
         // are made transparent (`clear_corners`).
         // 8 bits by default: mpv will dither the image (dither-depth), which avoids banding.
@@ -185,13 +185,13 @@ impl GlContext {
             .flatten()
             .or_else(|| find(8))
             .or(configs.first().copied())
-            .ok_or("aucune configuration EGL fenêtre")?;
+            .ok_or("no EGL window configuration")?;
         let depth = attr(config, egl::RED_SIZE);
         let context = Self::create_context(&egl, display, config)?;
         let surface = unsafe { egl.create_window_surface(display, config, egl_window, None) }
-            .map_err(|e| format!("eglCreateWindowSurface : {e}"))?;
+            .map_err(|e| format!("eglCreateWindowSurface: {e}"))?;
         egl.make_current(display, Some(surface), Some(surface), Some(context))
-            .map_err(|e| format!("eglMakeCurrent : {e}"))?;
+            .map_err(|e| format!("eglMakeCurrent: {e}"))?;
         // No waiting for vertical sync: mpv paces the frames itself, and
         // eglSwapBuffers must not block when the window is hidden.
         let _ = egl.swap_interval(display, 0);
@@ -231,18 +231,18 @@ impl GlContext {
 
     /// Presents the drawn frame (direct Wayland mode).
     pub fn swap_buffers(&self) -> Result<(), String> {
-        let s = self.surface.ok_or("pas de surface")?;
+        let s = self.surface.ok_or("no surface")?;
         // Direct call: the khronos-egl wrapper panics when the swap fails without an
         // error code (window being closed), which used to stop the whole program.
         type Swap = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
-        let swap = self.egl.get_proc_address("eglSwapBuffers").ok_or("eglSwapBuffers introuvable")?;
+        let swap = self.egl.get_proc_address("eglSwapBuffers").ok_or("eglSwapBuffers not found")?;
         let swap: Swap = unsafe { std::mem::transmute(swap) };
         if unsafe { swap(self.display.as_ptr(), s.as_ptr()) } == 1 {
             Ok(())
         } else {
             Err(match self.egl.get_error() {
-                Some(e) => format!("eglSwapBuffers : {e}"),
-                None => "eglSwapBuffers a échoué".to_string(),
+                Some(e) => format!("eglSwapBuffers: {e}"),
+                None => "eglSwapBuffers failed".to_string(),
             })
         }
     }
@@ -263,22 +263,22 @@ impl GlContext {
                 return Ok(c);
             }
         }
-        Err("création du contexte OpenGL impossible".into())
+        Err("could not create the OpenGL context".into())
     }
 
     fn try_display(egl: &Egl, display: egl::Display) -> Result<(egl::Context, Fns, String), String> {
-        egl.initialize(display).map_err(|e| format!("eglInitialize : {e}"))?;
-        egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI : {e}"))?;
+        egl.initialize(display).map_err(|e| format!("eglInitialize: {e}"))?;
+        egl.bind_api(egl::OPENGL_API).map_err(|e| format!("eglBindAPI: {e}"))?;
         let config = egl
             .choose_first_config(
                 display,
                 &[egl::RENDERABLE_TYPE, egl::OPENGL_BIT, egl::SURFACE_TYPE, egl::PBUFFER_BIT, egl::NONE],
             )
             .map_err(|e| e.to_string())?
-            .ok_or("aucune configuration EGL OpenGL")?;
+            .ok_or("no EGL OpenGL configuration")?;
         let context = Self::create_context(egl, display, config)?;
         // no surface: EGL_KHR_surfaceless_context
-        egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent : {e}"))?;
+        egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
 
         let fns = Self::load_fns(egl)?;
         let renderer =
@@ -286,7 +286,7 @@ impl GlContext {
         if is_software(&renderer) {
             let _ = egl.make_current(display, None, None, None);
             let _ = egl.destroy_context(display, context);
-            return Err(format!("rendu logiciel ignoré ({renderer})"));
+            return Err(format!("software rendering ignored ({renderer})"));
         }
         Ok((context, fns, renderer))
     }
@@ -296,7 +296,7 @@ impl GlContext {
     fn load_fns(egl: &Egl) -> Result<Fns, String> {
         macro_rules! load {
             ($name:literal) => {{
-                let f = egl.get_proc_address($name).ok_or(concat!("fonction OpenGL manquante : ", $name))?;
+                let f = egl.get_proc_address($name).ok_or(concat!("missing OpenGL function: ", $name))?;
                 unsafe { std::mem::transmute::<extern "system" fn(), _>(f) }
             }};
         }
@@ -351,7 +351,7 @@ impl GlContext {
         (f.framebuffer_texture_2d)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.tex, 0);
         let status = (f.check_framebuffer_status)(GL_FRAMEBUFFER);
         if status != GL_FRAMEBUFFER_COMPLETE {
-            return Err(format!("framebuffer incomplet ({status:#x})"));
+            return Err(format!("incomplete framebuffer ({status:#x})"));
         }
         self.size = (w, h);
         Ok(self.fbo)

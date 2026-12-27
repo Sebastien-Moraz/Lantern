@@ -8,6 +8,7 @@ use gpui::{
 
 use super::{GAP, POSTER_W, Shape, THUMB_W, cover, discreet, left_text};
 use crate::browse::Browser;
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::Item;
 use crate::ui::theme::{S2, c};
@@ -16,9 +17,9 @@ use crate::ui::widgets::{count_badge, icon, icon_button, progress, seen_badge};
 /// Card subtitle: "S01E06 · Title", year, or progress.
 pub(super) fn subtitle(item: &Item, with_type: bool) -> String {
     let kind = match item.kind.as_str() {
-        "Movie" => "Film",
-        "Series" => "Série",
-        "Episode" => "Épisode",
+        "Movie" => tr("Film", "Movie"),
+        "Series" => tr("Série", "Series"),
+        "Episode" => tr("Épisode", "Episode"),
         _ => "",
     };
     let mut parts: Vec<String> = Vec::new();
@@ -325,7 +326,7 @@ impl Browser {
                                 SharedString::from(format!("all-{key}")),
                                 crate::ui::widgets::Btn::Ghost,
                                 None,
-                                "Tout voir",
+                                tr("Tout voir", "See all"),
                             )
                             .h(px(32.))
                             .px(px(10.))

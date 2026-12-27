@@ -11,11 +11,18 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-static DEGRADED: OnceLock<String> = OnceLock::new();
+/// NVIDIA kernel module and library versions, when they do not match.
+static DEGRADED: OnceLock<(String, String)> = OnceLock::new();
 
 /// Message to display when GPU rendering is unavailable (software rendering).
-pub fn degraded() -> Option<&'static str> {
-    DEGRADED.get().map(String::as_str)
+pub fn degraded() -> Option<String> {
+    let (kernel, lib) = DEGRADED.get()?;
+    Some(trf!(
+        "Pilote NVIDIA mis à jour ({kernel} → {lib}) : redémarre l'ordinateur pour retrouver le GPU. \
+         En attendant, rendu logiciel (lent, sans shaders).",
+        "NVIDIA driver updated ({kernel} → {lib}): restart the computer to get the GPU back. \
+         Meanwhile, software rendering (slow, no shaders)."
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -77,12 +84,8 @@ fn select_nvidia_driver() {
         if Path::new(mesa).exists() {
             set_default("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
         }
-        let msg = format!(
-            "Pilote NVIDIA mis à jour ({kernel} → {lib}) : redémarre l'ordinateur pour retrouver le GPU. \
-             En attendant, rendu logiciel (lent, sans shaders)."
-        );
-        eprintln!("{msg}");
-        let _ = DEGRADED.set(msg);
+        eprintln!("NVIDIA driver updated ({kernel} → {lib}): software rendering until the computer is restarted");
+        let _ = DEGRADED.set((kernel, lib));
         return;
     }
     set_default("VK_LOADER_DRIVERS_SELECT", "*nvidia*");

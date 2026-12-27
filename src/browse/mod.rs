@@ -10,6 +10,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
+use crate::i18n::tr;
 use crate::jellyfin::{
     Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, SyncPlayGroup, normalize_server, syncplay,
 };
@@ -301,12 +302,26 @@ impl Browser {
         });
 
         let default_server = if session.server.is_empty() { "" } else { &session.server };
-        let server = cx.new(|cx| TextField::new("Adresse du serveur (ex. jellyfin.local:8096)", default_server, cx));
-        let user = cx.new(|cx| TextField::new("Nom d'utilisateur", &session.user_name, cx));
-        let password = cx.new(|cx| TextField::new("Mot de passe", "", cx).secret());
-        let search = cx.new(|cx| TextField::new("Rechercher un film, une série, un épisode…", "", cx).bare());
+        let server = cx.new(|cx| {
+            TextField::new(
+                || tr("Adresse du serveur (ex. jellyfin.local:8096)", "Server address (e.g. jellyfin.local:8096)"),
+                default_server,
+                cx,
+            )
+        });
+        let user = cx.new(|cx| TextField::new(|| tr("Nom d'utilisateur", "Username"), &session.user_name, cx));
+        let password = cx.new(|cx| TextField::new(|| tr("Mot de passe", "Password"), "", cx).secret());
+        let search = cx.new(|cx| {
+            TextField::new(
+                || tr("Rechercher un film, une série, un épisode…", "Search for a movie, a series, an episode…"),
+                "",
+                cx,
+            )
+            .bare()
+        });
 
-        let accent_field = cx.new(|cx| TextField::new("#3FD0F2", &format!("#{:06X}", crate::prefs::get().accent), cx));
+        let accent_field =
+            cx.new(|cx| TextField::new(|| "#3FD0F2", &format!("#{:06X}", crate::prefs::get().accent), cx));
         let capture_focus = cx.focus_handle();
         let subs = vec![
             // click elsewhere, page left: no key is awaited any more
@@ -548,7 +563,11 @@ impl Browser {
                 .spawn(async move {
                     let info = c.public_info()?;
                     if !c.quick_connect_enabled() {
-                        return Err("Quick Connect est désactivé sur ce serveur : utilise le mot de passe.".into());
+                        return Err(tr(
+                            "Quick Connect est désactivé sur ce serveur : utilise le mot de passe.",
+                            "Quick Connect is disabled on this server: use your password.",
+                        )
+                        .into());
                     }
                     Ok((info, c.quick_connect_start()?))
                 })
@@ -594,7 +613,13 @@ impl Browser {
                     }
                 }
             }
-            let _ = this.update(cx, |this, cx| this.login_failed("Code expiré, recommence.".into(), attempt, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.login_failed(
+                    tr("Code expiré, recommence.", "The code has expired, try again.").into(),
+                    attempt,
+                    cx,
+                )
+            });
         })
         .detach();
     }
@@ -707,7 +732,7 @@ impl Browser {
         self.stack.clear();
         self.login.step = LoginStep::Server;
         self.login.busy = false;
-        self.login.error = Some("Session expirée : reconnecte-toi.".into());
+        self.login.error = Some(tr("Session expirée : reconnecte-toi.", "Session expired: sign in again.").into());
         cx.notify();
     }
 
@@ -791,7 +816,7 @@ impl Browser {
                             counts.into_iter().filter_map(|t| t.join().ok().flatten()).collect(),
                         )
                     });
-                    let resume = resume.join().map_err(|_| "requête interrompue")??;
+                    let resume = resume.join().map_err(|_| tr("requête interrompue", "request interrupted"))??;
                     let next_up = next_up.join().ok().and_then(|r| r.ok()).unwrap_or_default();
                     let favorites = favorites.join().ok().and_then(|r| r.ok()).unwrap_or_default();
                     Ok(Home { views, resume, next_up, favorites, latest, counts, loaded: true, error: None })
@@ -866,7 +891,9 @@ impl Browser {
                 );
             }
             // (search results: left as they are, rerunning would scroll back to the top)
-            Some(Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::SyncPlay | Page::Local | Page::Prefs)
+            Some(
+                Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::SyncPlay | Page::Local | Page::Prefs,
+            )
             | None => {}
         }
     }
@@ -1617,6 +1644,14 @@ impl Browser {
         self.prefs_changed(cx);
     }
 
+    /// The whole interface changes at once: texts are looked up at every rendering.
+    fn set_ui_lang(&mut self, lang: crate::i18n::UiLang, cx: &mut Context<Self>) {
+        crate::prefs::update(|p| p.ui_lang = lang);
+        // (written in the previous language)
+        self.shortcut_note = None;
+        self.prefs_changed(cx);
+    }
+
     fn set_default_quality(&mut self, q: Option<crate::jellyfin::Quality>, cx: &mut Context<Self>) {
         self.pref_quality = q;
         cx.emit(BrowseEvent::SetQuality(q));
@@ -1672,15 +1707,30 @@ impl Browser {
             Capture::Ignore => {}
             Capture::Cancel => self.stop_capture(window, cx),
             Capture::Reserved => {
-                self.shortcut_note =
-                    Some((shortcut, "0–9, < et > sont réservées à la position et à la vitesse.".into()));
+                self.shortcut_note = Some((
+                    shortcut,
+                    tr(
+                        "0–9, < et > sont réservées à la position et à la vitesse.",
+                        "0–9, < and > are reserved for position and speed.",
+                    )
+                    .into(),
+                ));
                 cx.notify();
             }
             Capture::Key(key) => {
                 let mut owner = None;
                 self.change_shortcuts(|o| owner = keys::assign(o, shortcut, &key), cx);
-                self.shortcut_note =
-                    owner.map(|o| (shortcut, format!("{} ne sert plus à « {} ».", keys::format(&key), o.label())));
+                self.shortcut_note = owner.map(|o| {
+                    (
+                        shortcut,
+                        trf!(
+                            "{} ne sert plus à « {} ».",
+                            "{} is no longer used for “{}”.",
+                            keys::format(&key),
+                            o.label()
+                        ),
+                    )
+                });
                 self.stop_capture(window, cx);
             }
         }
@@ -1795,7 +1845,7 @@ impl Browser {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Ouvrir une vidéo".into()),
+            prompt: Some(tr("Ouvrir une vidéo", "Open a video").into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -1848,7 +1898,12 @@ impl Browser {
 
     fn group_error(e: String) -> String {
         // (a right of the account, given in the server's dashboard)
-        if e.contains("erreur HTTP 403") { "Ton compte n'a pas le droit d'utiliser SyncPlay.".into() } else { e }
+        if crate::jellyfin::is_forbidden(&e) {
+            tr("Ton compte n'a pas le droit d'utiliser SyncPlay.", "Your account is not allowed to use SyncPlay.")
+                .into()
+        } else {
+            e
+        }
     }
 
     /// Joins or creates a group; the server's news then tell the player which one it is in.
@@ -1857,7 +1912,13 @@ impl Browser {
             return;
         }
         if !self.live.as_ref().is_some_and(|l| l.connected()) {
-            self.groups.error = Some("La connexion en direct avec le serveur n'est pas établie. Réessaie.".into());
+            self.groups.error = Some(
+                tr(
+                    "La connexion en direct avec le serveur n'est pas établie. Réessaie.",
+                    "The live connection to the server is not established. Try again.",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -1882,7 +1943,7 @@ impl Browser {
     }
 
     fn create_group(&mut self, cx: &mut Context<Self>) {
-        let name = format!("Groupe de {}", self.session.user_name);
+        let name = trf!("Groupe de {}", "{}'s group", self.session.user_name);
         self.enter_group(syncplay::Request::New { name }, cx);
     }
 
@@ -1914,7 +1975,7 @@ impl Browser {
         }
         if self.groups.joining.is_some_and(|t| t.elapsed() > EVERY * 2) {
             self.groups.joining = None;
-            self.groups.error = Some("Le serveur n'a pas répondu.".into());
+            self.groups.error = Some(tr("Le serveur n'a pas répondu.", "The server did not answer.").into());
             cx.notify();
         }
         if self.groups.asked_at.is_none_or(|t| t.elapsed() >= EVERY) {
@@ -1976,22 +2037,22 @@ impl Browser {
     /// Title of the displayed page (window title bar).
     pub fn page_title(&self) -> String {
         if self.adding || (self.client.is_none() && !self.local_only) {
-            return "Connexion".into();
+            return tr("Connexion", "Sign in").into();
         }
         if self.home.error.is_some() && self.stack.is_empty() {
-            return "Serveur injoignable".into();
+            return tr("Serveur injoignable", "Server unreachable").into();
         }
         match self.stack.last() {
-            None => "Accueil".into(),
+            None => tr("Accueil", "Home").into(),
             Some(Page::Library { lib, .. }) => lib.name.clone(),
             Some(Page::Series { series, .. }) => series.name.clone(),
             Some(Page::Detail { item, .. }) => item.name.clone(),
             Some(Page::Person { person, .. }) => person.name.clone(),
-            Some(Page::Search(_)) => "Rechercher".into(),
-            Some(Page::Downloads) => "Téléchargements".into(),
+            Some(Page::Search(_)) => tr("Rechercher", "Search").into(),
+            Some(Page::Downloads) => tr("Téléchargements", "Downloads").into(),
             Some(Page::SyncPlay) => "SyncPlay".into(),
-            Some(Page::Local) => "Fichiers locaux".into(),
-            Some(Page::Prefs) => "Préférences".into(),
+            Some(Page::Local) => tr("Fichiers locaux", "Local files").into(),
+            Some(Page::Prefs) => tr("Préférences", "Preferences").into(),
         }
     }
 

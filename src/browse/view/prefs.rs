@@ -5,10 +5,11 @@ use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Stat
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
 use crate::browse::{Browser, UpdateStatus};
+use crate::i18n::{Text, UiLang, tr};
 use crate::icons::Icon;
 use crate::jellyfin::Quality;
 use crate::keys::{self, Category, Shortcut};
-use crate::prefs::{self, ACCENTS, AudioLang, HIDE_DELAYS, StartPage, SubPref};
+use crate::prefs::{self, ACCENTS, AudioLang, HIDE_DELAYS, StartPage, SubMode};
 use crate::shaders;
 use crate::ui::theme::{ERR, LINE, OK, S1, T2, WARN, accent, c};
 use crate::ui::widgets::{
@@ -17,26 +18,29 @@ use crate::ui::widgets::{
 use crate::update::{self, Check};
 
 /// Default qualities offered (`None`: original).
-const QUALITY_CHOICES: [(Option<Quality>, &str); 4] = [
-    (None, "Originale"),
-    (Some(Quality { width: 1920, height: 1080, bitrate: 10_000_000 }), "1080p"),
-    (Some(Quality { width: 1280, height: 720, bitrate: 4_000_000 }), "720p"),
-    (Some(Quality { width: 854, height: 480, bitrate: 2_000_000 }), "480p"),
+const QUALITY_CHOICES: [(Option<Quality>, Text); 4] = [
+    (None, Text::new("Originale", "Original")),
+    (Some(Quality { width: 1920, height: 1080, bitrate: 10_000_000 }), Text::same("1080p")),
+    (Some(Quality { width: 1280, height: 720, bitrate: 4_000_000 }), Text::same("720p")),
+    (Some(Quality { width: 854, height: 480, bitrate: 2_000_000 }), Text::same("480p")),
 ];
 
 /// Shader presets offered for anime: (label, preset name in `shaders::PRESETS`).
-const ANIME_SHADERS: [(&str, Option<&str>); 6] = [
-    ("Aucun", None),
-    ("Anime4K A", Some("Anime4K A (HQ)")),
-    ("A+A", Some(shaders::ANIME_DEFAULT)),
-    ("B", Some("Anime4K B (HQ)")),
-    ("C", Some("Anime4K C (HQ)")),
-    ("FSRCNNX", Some("FSRCNNX x2")),
+const ANIME_SHADERS: [(Text, Option<&str>); 6] = [
+    (Text::new("Aucun", "None"), None),
+    (Text::same("Anime4K A"), Some("Anime4K A (HQ)")),
+    (Text::same("A+A"), Some(shaders::ANIME_DEFAULT)),
+    (Text::same("B"), Some("Anime4K B (HQ)")),
+    (Text::same("C"), Some("Anime4K C (HQ)")),
+    (Text::same("FSRCNNX"), Some("FSRCNNX x2")),
 ];
 
 /// For live-action films and series (Anime4K would smear their textures).
-const FILM_SHADERS: [(&str, Option<&str>); 3] =
-    [("Aucun", None), ("FSRCNNX + Krig", Some(shaders::FILMS)), ("FSRCNNX seul", Some("FSRCNNX x2"))];
+const FILM_SHADERS: [(Text, Option<&str>); 3] = [
+    (Text::new("Aucun", "None"), None),
+    (Text::same("FSRCNNX + Krig"), Some(shaders::FILMS)),
+    (Text::new("FSRCNNX seul", "FSRCNNX only"), Some("FSRCNNX x2")),
+];
 
 fn shader_paths(name: Option<&str>) -> Vec<String> {
     name.and_then(|n| shaders::PRESETS.iter().find(|p| p.name == n)).map(|p| p.paths()).unwrap_or_default()
@@ -66,19 +70,31 @@ fn row(title: &str, sub: Option<&str>, control: impl IntoElement, first: bool) -
         .child(control)
 }
 
+/// Setting whose control takes the whole width, under the title.
+fn wide_row(title: &str, sub: &str, control: impl IntoElement) -> Div {
+    div()
+        .px(px(22.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(c(LINE))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
+        .child(div().text_size(px(12.)).text_color(c(T2)).child(sub.to_string()))
+        .child(div().mt(px(10.)).child(control))
+}
+
 impl Browser {
     /// Shader presets of a kind of video, the current one highlighted.
     fn shader_choices(
         &self,
         category: shaders::Category,
-        choices: &'static [(&'static str, Option<&'static str>)],
+        choices: &'static [(Text, Option<&'static str>)],
         cx: &mut Context<Self>,
     ) -> Div {
         let current = &self.pref_shaders[(category == shaders::Category::Other) as usize];
-        segmented().children(choices.iter().map(move |(label, name)| {
+        segmented().children(choices.iter().enumerate().map(move |(i, (label, name))| {
             let name = *name;
             let on = shader_paths(name) == *current;
-            segment(SharedString::from(format!("sh-{category:?}-{label}")), label.to_string(), on)
+            segment(SharedString::from(format!("sh-{category:?}-{i}")), label.get(), on)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_default_shaders(category, shader_paths(name), cx)))
         }))
     }
@@ -87,15 +103,34 @@ impl Browser {
     fn pref_segments<T: PartialEq + Copy + 'static>(
         &self,
         key: &str,
-        choices: &[(T, &str)],
+        choices: impl IntoIterator<Item = T>,
+        label: impl Fn(T) -> SharedString,
         current: T,
         cx: &mut Context<Self>,
         apply: fn(&mut Browser, T, &mut Context<Browser>),
     ) -> Div {
-        segmented().children(choices.iter().map(|(v, label)| {
-            let v = *v;
-            segment(SharedString::from(format!("{key}-{label}")), label.to_string(), v == current)
+        segmented().children(choices.into_iter().enumerate().map(|(i, v)| {
+            segment(SharedString::from(format!("{key}-{i}")), label(v), v == current)
                 .on_click(cx.listener(move |this, _, _, cx| apply(this, v, cx)))
+        }))
+    }
+
+    /// Languages, too many for one line: chips, on as many lines as needed.
+    fn lang_chips(
+        &self,
+        key: &str,
+        choices: impl IntoIterator<Item = AudioLang>,
+        current: AudioLang,
+        cx: &mut Context<Self>,
+        apply: fn(&mut prefs::Prefs, AudioLang),
+    ) -> Div {
+        div().flex().flex_wrap().gap_2().children(choices.into_iter().map(|l| {
+            chip(SharedString::from(format!("{key}-{l:?}")), None, l.label(), l == current).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    prefs::update(|p| apply(p, l));
+                    this.prefs_changed(cx);
+                },
+            ))
         }))
     }
 
@@ -117,7 +152,9 @@ impl Browser {
         let checking = matches!(self.update, UpdateStatus::Checking);
         let (status, download) = match &self.update {
             UpdateStatus::Idle => (None, None),
-            UpdateStatus::Checking => (Some("Recherche d'une nouvelle version…".into()), None),
+            UpdateStatus::Checking => {
+                (Some(tr("Recherche d'une nouvelle version…", "Looking for a new version…").into()), None)
+            }
             UpdateStatus::Done(result) => {
                 let url = match result {
                     Check::Available { url, .. } => Some(url.clone()),
@@ -126,7 +163,11 @@ impl Browser {
                 (Some(result.message(update::VERSION)), url)
             }
         };
-        let label = if checking { "Vérification…" } else { "Vérifier les mises à jour" };
+        let label = if checking {
+            tr("Vérification…", "Checking…")
+        } else {
+            tr("Vérifier les mises à jour", "Check for updates")
+        };
         let controls = div()
             .flex()
             .items_center()
@@ -136,11 +177,16 @@ impl Browser {
                     .on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx))),
             )
             .children(download.map(|url| {
-                button("prefs-download", Btn::Primary, None, "Télécharger").on_click(move |_, _, cx| cx.open_url(&url))
+                button("prefs-download", Btn::Primary, None, tr("Télécharger", "Download"))
+                    .on_click(move |_, _, cx| cx.open_url(&url))
             }));
         card().child(row(
             concat!("Lantern ", env!("CARGO_PKG_VERSION")),
-            Some(status.as_deref().unwrap_or("Lecteur Jellyfin · lecture par libmpv")),
+            Some(
+                status
+                    .as_deref()
+                    .unwrap_or(tr("Lecteur Jellyfin · lecture par libmpv", "Jellyfin player · playback by libmpv")),
+            ),
             controls,
             true,
         ))
@@ -200,10 +246,10 @@ impl Browser {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(accent())
-                            .child("Appuie sur une touche… (Échap pour annuler)"),
+                            .child(tr("Appuie sur une touche… (Échap pour annuler)", "Press a key… (Esc to cancel)")),
                     )
                 } else if assigned.is_empty() {
-                    d.child(div().text_size(px(13.)).text_color(discreet()).child("Aucune touche"))
+                    d.child(div().text_size(px(13.)).text_color(discreet()).child(tr("Aucune touche", "No key")))
                 } else {
                     d.children(assigned.iter().map(|k| key_badge(keys::format(k))))
                 }
@@ -244,8 +290,11 @@ impl Browser {
         }));
         let appearance = card()
             .child(row(
-                "Couleur du lecteur",
-                Some("Barre d'avancement, bouton principal, sélection et focus clavier."),
+                tr("Couleur du lecteur", "Player color"),
+                Some(tr(
+                    "Barre d'avancement, bouton principal, sélection et focus clavier.",
+                    "Progress bar, main button, selection and keyboard focus.",
+                )),
                 div()
                     .flex()
                     .items_center()
@@ -269,45 +318,67 @@ impl Browser {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(T2))
-                            .child("Aperçu"),
+                            .child(tr("Aperçu", "Preview")),
                     )
-                    .child(button("preview-btn", Btn::Primary, Some(Icon::Play), "Reprendre à 1:12:05"))
-                    .child(chip("preview-chip", None, "Non vus", true))
+                    .child(button(
+                        "preview-btn",
+                        Btn::Primary,
+                        Some(Icon::Play),
+                        tr("Reprendre à 1:12:05", "Resume at 1:12:05"),
+                    ))
+                    .child(chip("preview-chip", None, tr("Non vus", "Unwatched"), true))
                     .child(count_badge(23))
                     .child(div().flex_1().min_w(px(80.)).child(progress(0.38, gpui::white().opacity(0.25))))
-                    .child(overline("En cours", a)),
+                    .child(overline(tr("En cours", "In progress"), a)),
             );
 
         // ------------------------------------------------------------ playback
         let playback = card()
             .child(row(
-                "Qualité",
-                Some("En dessous d'Originale, le serveur transcode la vidéo."),
-                self.pref_segments("q", &QUALITY_CHOICES, self.pref_quality, cx, |this, q, cx| {
-                    this.set_default_quality(q, cx)
-                }),
+                tr("Qualité", "Quality"),
+                Some(tr("En dessous d'Originale, le serveur transcode la vidéo.", "Below Original, the server transcodes the video.")),
+                self.pref_segments(
+                    "q",
+                    QUALITY_CHOICES.map(|(q, _)| q),
+                    |q| QUALITY_CHOICES.iter().find(|(v, _)| *v == q).map_or("", |(_, label)| label.get()).into(),
+                    self.pref_quality,
+                    cx,
+                    |this, q, cx| this.set_default_quality(q, cx),
+                ),
                 true,
             ))
+            .child(wide_row(
+                tr("Langue audio", "Audio language"),
+                tr(
+                    "Reconnue aussi au titre de la piste (« VFF », « Japonais »). Originale : la piste par défaut du fichier. Jamais l'audiodescription.",
+                    "Also recognized from the track title (“VFF”, “Japanese”). Original: the default track of the file. Never the audio description.",
+                ),
+                self.lang_chips("al", AudioLang::ALL, p.audio_lang, cx, |p, l| p.audio_lang = l),
+            ))
             .child(row(
-                "Langue audio",
-                Some("Reconnue aussi au titre de la piste (« VFF », « Japonais »). Jamais l'audiodescription."),
-                self.pref_segments("al", &AudioLang::ALL, p.audio_lang, cx, |this, v, cx| {
-                    prefs::update(|p| p.audio_lang = v);
+                tr("Sous-titres", "Subtitles"),
+                Some(tr(
+                    "Automatiques : seulement les passages traduits si l'audio est dans la langue des sous-titres, complets sinon. Un choix fait pendant un épisode vaut pour les suivants.",
+                    "Automatic: only the translated passages if the audio is in the subtitle language, full otherwise. A choice made during an episode applies to the following ones.",
+                )),
+                self.pref_segments("sm", SubMode::ALL, |m| m.label().into(), p.subtitles.mode, cx, |this, v, cx| {
+                    prefs::update(|p| p.subtitles.mode = v);
                     this.prefs_changed(cx);
                 }),
                 false,
             ))
+            .when(p.subtitles.mode.uses_lang(), |d| {
+                d.child(wide_row(
+                    tr("Langue des sous-titres", "Subtitle language"),
+                    tr(
+                        "À défaut, les sous-titres anglais ou français du fichier.",
+                        "Failing that, the file's English or French subtitles.",
+                    ),
+                    self.lang_chips("sl", AudioLang::spoken(), p.subtitles.lang, cx, |p, l| p.subtitles.lang = l),
+                ))
+            })
             .child(row(
-                "Sous-titres",
-                Some("Français : seulement les passages traduits si l'audio est en français, complets sinon. Un choix fait pendant un épisode vaut pour les suivants."),
-                self.pref_segments("st", &SubPref::ALL, p.subtitles, cx, |this, v, cx| {
-                    prefs::update(|p| p.subtitles = v);
-                    this.prefs_changed(cx);
-                }),
-                false,
-            ))
-            .child(row(
-                "Vitesse",
+                tr("Vitesse", "Speed"),
                 None,
                 segmented().children([0.5, 0.75, 1., 1.25, 1.5, 2.].into_iter().map(|s| {
                     segment(SharedString::from(format!("sp-{s}")), prefs::fmt_speed(s), (p.speed - s).abs() < 1e-3)
@@ -319,39 +390,39 @@ impl Browser {
                 false,
             ))
             .child(row(
-                "Agrandissement des animés",
-                Some("Bibliothèques dont le nom contient « anim ». Anime4K est fait pour le dessin animé."),
+                tr("Agrandissement des animés", "Anime upscaling"),
+                Some(tr("Bibliothèques dont le nom contient « anim ». Anime4K est fait pour le dessin animé.", "Libraries whose name contains “anim”. Anime4K is made for animation.")),
                 self.shader_choices(shaders::Category::Anime, &ANIME_SHADERS, cx),
                 false,
             ))
             .child(row(
-                "Agrandissement des films et séries",
-                Some("FSRCNNX affine les contours, KrigBilateral les couleurs. Actif quand l'image est agrandie de plus de 1,3×."),
+                tr("Agrandissement des films et séries", "Movie and series upscaling"),
+                Some(tr("FSRCNNX affine les contours, KrigBilateral les couleurs. Actif quand l'image est agrandie de plus de 1,3×.", "FSRCNNX sharpens edges, KrigBilateral colors. Active when the picture is enlarged by more than 1.3×.")),
                 self.shader_choices(shaders::Category::Other, &FILM_SHADERS, cx),
                 false,
             ))
             .child(row(
-                "Reprendre là où je me suis arrêté",
-                Some("Sinon la lecture repart toujours du début."),
+                tr("Reprendre là où je me suis arrêté", "Resume where I left off"),
+                Some(tr("Sinon la lecture repart toujours du début.", "Otherwise playback always starts from the beginning.")),
                 self.pref_toggle("t-resume", p.resume, cx, |p, v| p.resume = v),
                 false,
             ))
             .child(row(
-                "Passer l'intro automatiquement",
-                Some("Sinon le bouton « Passer l'intro » reste affiché."),
+                tr("Passer l'intro automatiquement", "Skip intros automatically"),
+                Some(tr("Sinon le bouton « Passer l'intro » reste affiché.", "Otherwise the “Skip intro” button is shown.")),
                 self.pref_toggle("t-skip", p.auto_skip_intro, cx, |p, v| p.auto_skip_intro = v),
                 false,
             ))
             .child(row(
-                "Enchaîner sur l'épisode suivant",
-                Some("À la fin du générique."),
+                tr("Enchaîner sur l'épisode suivant", "Continue with the next episode"),
+                Some(tr("À la fin du générique.", "At the end of the credits.")),
                 self.pref_toggle("t-next", p.autoplay_next, cx, |p, v| p.autoplay_next = v),
                 false,
             ))
             .child(row(
-                "Masquer les contrôles après",
-                Some("Délai d'inactivité de la souris pendant la lecture."),
-                self.pref_segments("hide", &HIDE_DELAYS, p.hide_after_ms, cx, |this, v, cx| {
+                tr("Masquer les contrôles après", "Hide controls after"),
+                Some(tr("Délai d'inactivité de la souris pendant la lecture.", "Mouse inactivity delay during playback.")),
+                self.pref_segments("hide", HIDE_DELAYS, |ms| prefs::fmt_delay(ms).into(), p.hide_after_ms, cx, |this, v, cx| {
                     prefs::update(|p| p.hide_after_ms = v);
                     this.prefs_changed(cx);
                 }),
@@ -361,29 +432,45 @@ impl Browser {
         // ------------------------------------------------------------ sound
         let sound = card()
             .child(row(
-                "Sortie",
-                Some("Au casque, les pistes 5.1 et 7.1 sont placées autour de toi au lieu d'être réduites en stéréo."),
-                self.pref_segments("snd-out", &crate::audio::Output::ALL, p.sound.output, cx, |this, v, cx| {
-                    prefs::update(|p| p.sound.output = v);
-                    this.prefs_changed(cx);
-                }),
+                tr("Sortie", "Output"),
+                Some(tr(
+                    "Au casque, les pistes 5.1 et 7.1 sont placées autour de toi au lieu d'être réduites en stéréo.",
+                    "With headphones, 5.1 and 7.1 tracks are placed around you instead of being mixed down to stereo.",
+                )),
+                self.pref_segments(
+                    "snd-out",
+                    crate::audio::Output::ALL,
+                    |o| o.label().into(),
+                    p.sound.output,
+                    cx,
+                    |this, v, cx| {
+                        prefs::update(|p| p.sound.output = v);
+                        this.prefs_changed(cx);
+                    },
+                ),
                 true,
             ))
             .child(row(
-                "Renfort des dialogues",
-                Some("Les voix des pistes 5.1 et 7.1 ressortent davantage."),
+                tr("Renfort des dialogues", "Dialogue boost"),
+                Some(tr(
+                    "Les voix des pistes 5.1 et 7.1 ressortent davantage.",
+                    "Voices in 5.1 and 7.1 tracks stand out more.",
+                )),
                 self.pref_toggle("t-dialogue", p.sound.dialogue, cx, |p, v| p.sound.dialogue = v),
                 false,
             ))
             .child(row(
-                "Mode nuit",
-                Some("Moins d'écart entre les passages faibles et les passages forts."),
+                tr("Mode nuit", "Night mode"),
+                Some(tr(
+                    "Moins d'écart entre les passages faibles et les passages forts.",
+                    "Less difference between quiet and loud passages.",
+                )),
                 self.pref_toggle("t-night", p.sound.night, cx, |p, v| p.sound.night = v),
                 false,
             ))
             .child(row(
-                "Normalisation du volume",
-                Some("Même niveau d'une vidéo à l'autre."),
+                tr("Normalisation du volume", "Volume normalization"),
+                Some(tr("Même niveau d'une vidéo à l'autre.", "Same level from one video to the next.")),
                 self.pref_toggle("t-norm", p.sound.normalize, cx, |p, v| p.sound.normalize = v),
                 false,
             ));
@@ -391,23 +478,46 @@ impl Browser {
         // ------------------------------------------------------------ interface
         let interface = card()
             .child(row(
-                "Ouvrir Lantern sur",
+                tr("Langue de l'interface", "Interface language"),
                 None,
-                self.pref_segments("start", &StartPage::ALL, p.start_page, cx, |this, v, cx| {
-                    prefs::update(|p| p.start_page = v);
-                    this.prefs_changed(cx);
-                }),
+                self.pref_segments(
+                    "ui-lang",
+                    UiLang::ALL,
+                    |l| l.label().into(),
+                    p.ui_lang,
+                    cx,
+                    |this, l, cx| this.set_ui_lang(l, cx),
+                ),
                 true,
             ))
             .child(row(
-                "Lancer la lecture en plein écran",
+                tr("Ouvrir Lantern sur", "Open Lantern on"),
+                None,
+                self.pref_segments(
+                    "start",
+                    StartPage::ALL,
+                    |s| s.label().into(),
+                    p.start_page,
+                    cx,
+                    |this, v, cx| {
+                        prefs::update(|p| p.start_page = v);
+                        this.prefs_changed(cx);
+                    },
+                ),
+                false,
+            ))
+            .child(row(
+                tr("Lancer la lecture en plein écran", "Start playback in fullscreen"),
                 None,
                 self.pref_toggle("t-fs", p.start_fullscreen, cx, |p, v| p.start_fullscreen = v),
                 false,
             ))
             .child(row(
-                "Afficher les statistiques au lancement",
-                Some("Le panneau reste fermable pendant la lecture."),
+                tr("Afficher les statistiques au lancement", "Show statistics at launch"),
+                Some(tr(
+                    "Le panneau reste fermable pendant la lecture.",
+                    "The panel can still be closed during playback.",
+                )),
                 self.pref_toggle("t-stats", p.stats_at_launch, cx, |p, v| p.stats_at_launch = v),
                 false,
             ));
@@ -423,18 +533,21 @@ impl Browser {
             .flex()
             .items_center()
             .gap_4()
-            .child(
-                div().flex_1().min_w_0().child(section_title("Raccourcis clavier")).child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(T2))
-                        .child("Clique sur un raccourci, puis appuie sur sa nouvelle touche."),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(section_title(tr("Raccourcis clavier", "Keyboard shortcuts"))).child(
+                div().text_size(px(12.)).text_color(c(T2)).child(tr(
+                    "Clique sur un raccourci, puis appuie sur sa nouvelle touche.",
+                    "Click a shortcut, then press its new key.",
+                )),
+            ))
             .when(customized, |d| {
                 d.child(
-                    button("keys-reset", Btn::Ghost, Some(Icon::Retry), "Rétablir les raccourcis")
-                        .on_click(cx.listener(|this, _, window, cx| this.reset_shortcuts(None, window, cx))),
+                    button(
+                        "keys-reset",
+                        Btn::Ghost,
+                        Some(Icon::Retry),
+                        tr("Rétablir les raccourcis", "Restore shortcuts"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.reset_shortcuts(None, window, cx))),
                 )
             });
 
@@ -455,9 +568,13 @@ impl Browser {
             .gap(px(6.))
             .child(div().size(px(8.)).rounded(px(4.)).bg(c(if online { OK } else { ERR })))
             .child(if connected {
-                format!("{} · {}", self.session.server_name, if online { "connecté" } else { "hors ligne" })
+                format!(
+                    "{} · {}",
+                    self.session.server_name,
+                    if online { tr("connecté", "connected") } else { tr("hors ligne", "offline") }
+                )
             } else {
-                "aucun".into()
+                tr("aucun", "none").into()
             })
             .into_any_element();
         let server = card().child(
@@ -467,23 +584,25 @@ impl Browser {
                 .flex()
                 .items_center()
                 .gap_6()
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_2().child(kv("Serveur", status)).when(
-                    connected,
-                    |d| {
-                        d.child(kv("Adresse", self.session.server.clone().into_any_element()))
-                            .child(kv("Utilisateur", self.session.user_name.clone().into_any_element()))
-                    },
-                ))
+                .child(
+                    div().flex_1().min_w_0().flex().flex_col().gap_2().child(kv(tr("Serveur", "Server"), status)).when(
+                        connected,
+                        |d| {
+                            d.child(kv(tr("Adresse", "Address"), self.session.server.clone().into_any_element()))
+                                .child(kv(tr("Utilisateur", "User"), self.session.user_name.clone().into_any_element()))
+                        },
+                    ),
+                )
                 .child(if connected {
-                    button("prefs-add-account", Btn::Secondary, None, "Ajouter un compte")
+                    button("prefs-add-account", Btn::Secondary, None, tr("Ajouter un compte", "Add an account"))
                         .on_click(cx.listener(|this, _, window, cx| this.add_account(window, cx)))
                 } else {
-                    button("prefs-login", Btn::Secondary, None, "Se connecter")
+                    button("prefs-login", Btn::Secondary, None, tr("Se connecter", "Sign in"))
                         .on_click(cx.listener(|this, _, window, cx| this.change_server(window, cx)))
                 })
                 .when(connected, |d| {
                     d.child(
-                        button("prefs-logout", Btn::Ghost, None, "Se déconnecter")
+                        button("prefs-logout", Btn::Ghost, None, tr("Se déconnecter", "Sign out"))
                             .on_click(cx.listener(|this, _, window, cx| this.change_server(window, cx))),
                     )
                 }),
@@ -501,7 +620,7 @@ impl Browser {
                 .gap_3()
                 .child(self.account_label(account))
                 .child(
-                    button(("prefs-account", i), Btn::Secondary, None, "Utiliser ce compte")
+                    button(("prefs-account", i), Btn::Secondary, None, tr("Utiliser ce compte", "Use this account"))
                         .on_click(cx.listener(move |this, _, _, cx| this.switch_account(target.clone(), cx))),
                 )
         }));
@@ -525,28 +644,28 @@ impl Browser {
                             .items_start()
                             .gap_4()
                             .child(
-                                div().flex_1().child(page_title("Préférences")).child(div().mt_1().text_color(secondary()).child(
-                                    "Ces choix s'appliquent à chaque nouvelle lecture. Le menu Réglages du lecteur ne modifie que la vidéo en cours.",
+                                div().flex_1().min_w_0().child(page_title(tr("Préférences", "Preferences"))).child(div().mt_1().text_color(secondary()).child(
+                                    tr("Ces choix s'appliquent à chaque nouvelle lecture. Le menu Réglages du lecteur ne modifie que la vidéo en cours.", "These choices apply to each new playback. The player's settings menu only changes the current video."),
                                 )),
                             )
                             .child(
-                                button("prefs-reset", Btn::Ghost, Some(Icon::Retry), "Rétablir les valeurs par défaut")
+                                button("prefs-reset", Btn::Ghost, Some(Icon::Retry), tr("Rétablir les valeurs par défaut", "Restore defaults"))
                                     .on_click(cx.listener(|this, _, _, cx| this.reset_prefs(cx))),
                             ),
                     )
-                    .child(div().mt_8().mb_3().child(section_title("Apparence")))
+                    .child(div().mt_8().mb_3().child(section_title(tr("Apparence", "Appearance"))))
                     .child(appearance)
-                    .child(div().mt_8().mb_3().child(section_title("Lecture — valeurs par défaut")))
+                    .child(div().mt_8().mb_3().child(section_title(tr("Lecture — valeurs par défaut", "Playback — defaults"))))
                     .child(playback)
-                    .child(div().mt_8().mb_3().child(section_title("Son")))
+                    .child(div().mt_8().mb_3().child(section_title(tr("Son", "Sound"))))
                     .child(sound)
                     .child(div().mt_8().mb_3().child(section_title("Interface")))
                     .child(interface)
                     .child(shortcuts_title)
                     .child(shortcuts)
-                    .child(div().mt_8().mb_3().child(section_title("Serveur et comptes")))
+                    .child(div().mt_8().mb_3().child(section_title(tr("Serveur et comptes", "Server and accounts"))))
                     .child(server)
-                    .child(div().mt_8().mb_3().child(section_title("À propos")))
+                    .child(div().mt_8().mb_3().child(section_title(tr("À propos", "About"))))
                     .child(about),
             );
         self.scrolling(page, cx)

@@ -1,6 +1,7 @@
 //! Statistics: measurements from mpv, the renderer, the GPU and the process.
 
 use super::*;
+use crate::i18n::{decimal, tr};
 
 /// Previous sample, used to compute rates (frames/s, CPU…).
 pub(super) struct StatSample {
@@ -98,28 +99,32 @@ impl Player {
         let gi = |k: &str| m.get_i64(k).unwrap_or(0);
         let hw = gs("hwdec-current");
         let gpu_line = match self.gpu.get_or_insert_with(gpu::Gpu::open) {
-            None => "non mesurable".to_string(),
+            None => tr("non mesurable", "not measurable").to_string(),
             Some(g) => {
                 let u = g.sample();
                 let mib = |b: u64| b as f64 / 1048576.;
                 let mut parts = Vec::new();
                 if let Some(sm) = u.process {
-                    parts.push(format!("lecteur {sm} %"));
+                    parts.push(trf!("lecteur {sm} %", "player {sm}%"));
                 }
-                parts.push(format!("total {} %", u.total));
+                parts.push(trf!("total {} %", "total {}%", u.total));
                 if let Some(d) = u.decoder {
-                    parts.push(format!("décodeur vidéo {d} %"));
+                    parts.push(trf!("décodeur vidéo {d} %", "video decoder {d}%"));
                 }
                 match (u.process_vram, u.vram) {
-                    (Some(p), Some((used, tot))) => parts.push(format!(
+                    (Some(p), Some((used, tot))) => parts.push(trf!(
                         "VRAM {:.0} Mo (total {:.1}/{:.0} Go)",
+                        "VRAM {:.0} MB (total {:.1}/{:.0} GB)",
                         mib(p),
                         mib(used) / 1024.,
                         mib(tot) / 1024.
                     )),
-                    (None, Some((used, tot))) => {
-                        parts.push(format!("VRAM {:.1}/{:.0} Go", mib(used) / 1024., mib(tot) / 1024.))
-                    }
+                    (None, Some((used, tot))) => parts.push(trf!(
+                        "VRAM {:.1}/{:.0} Go",
+                        "VRAM {:.1}/{:.0} GB",
+                        mib(used) / 1024.,
+                        mib(tot) / 1024.
+                    )),
                     _ => {}
                 }
                 parts.join(" · ")
@@ -130,15 +135,16 @@ impl Player {
         // Playback: direct / transcoded / local file (never the URL: it contains the token)
         let playback = match &self.jellyfin {
             Some(j) => match j.transcoded {
-                Some(q) => format!("Transcodée par le serveur · {}", q.label()),
-                None => "Directe, sans transcodage".into(),
+                Some(q) => trf!("Transcodée par le serveur · {}", "Transcoded by the server · {}", q.label()),
+                None => tr("Directe, sans transcodage", "Direct, no transcoding").into(),
             },
-            None if self.st.title.is_empty() => "Fichier local".into(),
-            None => format!("Fichier local · {}", gs("filename")),
+            None if self.st.title.is_empty() => tr("Fichier local", "Local file").into(),
+            None => trf!("Fichier local · {}", "Local file · {}", gs("filename")),
         };
-        let fps = |f: f64| format!("{f:.3}").trim_end_matches('0').trim_end_matches('.').replace('.', ",");
-        let video = format!(
+        let fps = |f: f64| decimal(format!("{f:.3}").trim_end_matches('0').trim_end_matches('.').to_string());
+        let video = trf!(
             "{} · {}×{} · {} i/s",
+            "{} · {}×{} · {} fps",
             gs("video-format").to_uppercase(),
             gi("video-params/w"),
             gi("video-params/h"),
@@ -155,8 +161,9 @@ impl Player {
         };
         let audio = format!(
             "{} → {}",
-            audio_track.unwrap_or_else(|| format!(
+            audio_track.unwrap_or_else(|| trf!(
                 "{} {} canaux",
+                "{} {} channels",
                 gs("audio-codec-name"),
                 gi("audio-params/channel-count")
             )),
@@ -173,16 +180,19 @@ impl Player {
                 let af = crate::audio::filters(*sound, layout, self.spatial_available);
                 let mut parts: Vec<&str> = Vec::new();
                 for (filter, what) in [
-                    ("sofalizer", "casque spatialisé"),
-                    ("pan=", "dialogues renforcés"),
-                    ("acompressor", "mode nuit"),
-                    ("loudnorm", "normalisé"),
+                    ("sofalizer", tr("casque spatialisé", "spatialized headphones")),
+                    ("pan=", tr("dialogues renforcés", "boosted dialogue")),
+                    ("acompressor", tr("mode nuit", "night mode")),
+                    ("loudnorm", tr("normalisé", "normalized")),
                 ] {
                     if af.contains(filter) {
                         parts.push(what);
                     }
                 }
-                format!("{layout} → {}", if parts.is_empty() { "sans traitement".into() } else { parts.join(" · ") })
+                format!(
+                    "{layout} → {}",
+                    if parts.is_empty() { tr("sans traitement", "no processing").into() } else { parts.join(" · ") }
+                )
             }
             _ => "—".into(),
         };
@@ -190,24 +200,28 @@ impl Player {
         let dropped = gi("frame-drop-count") + gi("decoder-frame-drop-count");
         let rate = gf("video-bitrate").unwrap_or(0.) + gf("audio-bitrate").unwrap_or(0.);
         let decoding = if hw == "no" || hw == "—" {
-            "décodage logiciel".to_string()
+            tr("décodage logiciel", "software decoding").to_string()
         } else {
-            format!("décodage {}", hw.trim_end_matches("-copy").to_uppercase())
+            trf!("décodage {}", "{} decoding", hw.trim_end_matches("-copy").to_uppercase())
         };
         let gpu = format!("{gpu_line} · {decoding}");
 
         let mut v: Vec<(&'static str, String)> = vec![
-            ("Lecture", playback),
-            ("Vidéo", video),
-            ("Sortie", output),
+            (tr("Lecture", "Playback"), playback),
+            (tr("Vidéo", "Video"), video),
+            (tr("Sortie", "Output"), output),
             ("Audio", audio),
-            ("Son", sound),
-            ("Images perdues", format!("{dropped} sur {}", thousands(frames.max(0) as u32))),
-            ("Débit", if rate > 0. { fmt_rate(rate) } else { "—".into() }),
+            (tr("Son", "Sound"), sound),
+            (
+                tr("Images perdues", "Dropped frames"),
+                trf!("{dropped} sur {}", "{dropped} of {}", thousands(frames.max(0) as u32)),
+            ),
+            (tr("Débit", "Bitrate"), if rate > 0. { fmt_rate(rate) } else { "—".into() }),
             (
                 "Cache",
-                format!(
+                trf!(
                     "{:.0} s en avance · {:.0} s en arrière",
+                    "{:.0} s ahead · {:.0} s behind",
                     gf("demuxer-cache-duration").unwrap_or(0.),
                     cache_behind(m)
                 ),
@@ -215,8 +229,9 @@ impl Player {
             ("GPU", gpu),
             (
                 "RAM / CPU",
-                format!(
+                trf!(
                     "{:.0} Mo · {:.0} % · {} threads",
+                    "{:.0} MB · {:.0}% · {} threads",
                     rss as f64 / 1048576.,
                     per_s(cpu_ticks, prev.cpu_ticks) / clk * 100.,
                     threads
@@ -225,11 +240,12 @@ impl Player {
         ];
         if self.log_stats {
             // extra technical details, in the terminal only
-            v.push(("Moteur", m.backend()));
+            v.push((tr("Moteur", "Engine"), m.backend()));
             v.push((
-                "Rendu mpv",
-                format!(
+                tr("Rendu mpv", "mpv rendering"),
+                trf!(
                     "rendu+synchro {:.1} ms · présentation {:.1} ms · {:.1} img/s · interface {:.1} redessins/s",
+                    "render+sync {:.1} ms · present {:.1} ms · {:.1} fps · interface {:.1} redraws/s",
                     rs.render_ms,
                     rs.copy_ms,
                     per_s(rs.frames, prev.mpv_frames),
@@ -238,10 +254,18 @@ impl Player {
             ));
         }
         if cfg!(debug_assertions) {
-            v.push(("Build", "debug (lent : utilise --release)".into()));
+            v.push(("Build", tr("debug (lent : utilise --release)", "debug (slow: use --release)").into()));
         }
         if self.log_stats {
-            let keys = ["Lecture", "Moteur", "Son", "Images perdues", "GPU", "RAM / CPU", "Rendu mpv"];
+            let keys = [
+                tr("Lecture", "Playback"),
+                tr("Moteur", "Engine"),
+                tr("Son", "Sound"),
+                tr("Images perdues", "Dropped frames"),
+                "GPU",
+                "RAM / CPU",
+                tr("Rendu mpv", "mpv rendering"),
+            ];
             let line: Vec<String> =
                 v.iter().filter(|(k, _)| keys.contains(k)).map(|(k, val)| format!("{k}: {val}")).collect();
             eprintln!("[stats] fullscreen={} | {}", window.is_fullscreen(), line.join(" | "));

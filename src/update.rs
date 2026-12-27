@@ -1,6 +1,7 @@
 //! Looks for a newer release of Lantern on GitHub. Nothing is downloaded or installed:
 //! the user is sent to the page of the release.
 
+use crate::i18n::tr;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -41,11 +42,18 @@ impl Check {
     /// Sentence shown to the user; `current`: the installed version.
     pub fn message(&self, current: &str) -> String {
         match self {
-            Check::UpToDate => format!("Lantern est à jour ({current})"),
-            Check::Available { version, .. } => format!("Version {version} disponible"),
-            Check::NoRelease => "Aucune version publiée pour le moment.".into(),
-            Check::Offline => "Impossible de joindre GitHub : vérifie la connexion.".into(),
-            Check::Failed => "GitHub n'a pas pu répondre, réessaie plus tard.".into(),
+            Check::UpToDate => trf!("Lantern est à jour ({current})", "Lantern is up to date ({current})"),
+            Check::Available { version, .. } => trf!("Version {version} disponible", "Version {version} available"),
+            Check::NoRelease => tr("Aucune version publiée pour le moment.", "No version published yet.").into(),
+            Check::Offline => tr(
+                "Impossible de joindre GitHub : vérifie la connexion.",
+                "Could not reach GitHub: check your connection.",
+            )
+            .into(),
+            Check::Failed => {
+                tr("GitHub n'a pas pu répondre, réessaie plus tard.", "GitHub could not answer, try again later.")
+                    .into()
+            }
         }
     }
 }

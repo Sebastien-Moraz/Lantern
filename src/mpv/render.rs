@@ -81,7 +81,7 @@ fn create_render_context(
             });
             match direct {
                 Ok((ctx, gl, surface)) => {
-                    let name = format!("GPU OpenGL direct, sans copie, {} bits ({})", gl.depth, gl.renderer);
+                    let name = format!("GPU OpenGL direct, zero-copy, {} bits ({})", gl.depth, gl.renderer);
                     return Ok((ctx, Backend::Direct { gl, surface }, name));
                 }
                 Err(e) => eprintln!("Direct display unavailable ({e}) — falling back to readback"),
@@ -91,7 +91,7 @@ fn create_render_context(
             match gl::GlContext::new() {
                 Ok(gl) => match create_gl_render_context(handle, &gl) {
                     Ok(ctx) => {
-                        let name = format!("GPU OpenGL + relecture ({})", gl.renderer);
+                        let name = format!("GPU OpenGL + readback ({})", gl.renderer);
                         return Ok((ctx, Backend::Gl(gl), name));
                     }
                     Err(e) => eprintln!("mpv: {e} — falling back to software rendering"),

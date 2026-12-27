@@ -13,24 +13,36 @@
 
 use super::MediaStream;
 use super::models::MediaSource;
-use crate::prefs::{AudioLang, SubPref};
+use crate::prefs::{AudioLang, SubMode, SubPref};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
     French,
-    Japanese,
     English,
+    Japanese,
+    Spanish,
+    German,
+    Italian,
+    Portuguese,
+    Korean,
     /// Another language, known.
     Other,
 }
 
-impl From<AudioLang> for Lang {
-    fn from(l: AudioLang) -> Self {
-        match l {
+impl Lang {
+    /// `None` for `Original`, which is no language in particular.
+    fn wanted(l: AudioLang) -> Option<Self> {
+        Some(match l {
             AudioLang::French => Lang::French,
-            AudioLang::Japanese => Lang::Japanese,
             AudioLang::English => Lang::English,
-        }
+            AudioLang::Japanese => Lang::Japanese,
+            AudioLang::Spanish => Lang::Spanish,
+            AudioLang::German => Lang::German,
+            AudioLang::Italian => Lang::Italian,
+            AudioLang::Portuguese => Lang::Portuguese,
+            AudioLang::Korean => Lang::Korean,
+            AudioLang::Original => return None,
+        })
     }
 }
 
@@ -51,8 +63,24 @@ fn lang_of_word(w: &str) -> Option<Lang> {
         | "truefrench" => Some(Lang::French),
         "ja" | "jpn" | "jap" | "japanese" | "japonais" | "japan" => Some(Lang::Japanese),
         "en" | "eng" | "english" | "anglais" => Some(Lang::English),
+        "es" | "spa" | "esp" | "spanish" | "espagnol" | "español" | "espanol" | "castellano" | "castilian"
+        | "latino" => Some(Lang::Spanish),
+        "de" | "ger" | "deu" | "german" | "allemand" | "deutsch" => Some(Lang::German),
+        "it" | "ita" | "italian" | "italien" | "italiano" => Some(Lang::Italian),
+        "pt" | "por" | "portuguese" | "portugais" | "português" | "portugues" | "brazilian" => Some(Lang::Portuguese),
+        "ko" | "kor" | "korean" | "coréen" | "coreen" | "한국어" => Some(Lang::Korean),
         _ => None,
     }
+}
+
+/// Language named by a title. Some codes are also everyday words ("Piste de base", "Doblado
+/// por…"): these only count in capitals.
+fn lang_of_title(title: &str) -> Option<Lang> {
+    title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).find_map(|w| {
+        let word = w.to_lowercase();
+        let ambiguous = matches!(word.as_str(), "es" | "de" | "it" | "pt" | "por" | "ko");
+        if ambiguous && w != w.to_uppercase() { None } else { lang_of_word(&word) }
+    })
 }
 
 /// Language of a track: its language tag, or failing that its title.
@@ -63,7 +91,7 @@ pub fn lang(s: &MediaStream) -> Option<Lang> {
         let base = code.split(['-', '_']).next().unwrap_or(&code);
         return Some(lang_of_word(base).unwrap_or(Lang::Other));
     }
-    title_words(s).iter().find_map(|w| lang_of_word(w))
+    [&s.title, &s.display_title].into_iter().flatten().find_map(|t| lang_of_title(t))
 }
 
 fn has_word(words: &[String], list: &[&str]) -> bool {
@@ -74,7 +102,11 @@ fn has_word(words: &[String], list: &[&str]) -> bool {
 fn is_extra_audio(s: &MediaStream) -> bool {
     let w = title_words(s);
     has_word(&w, &["descriptive", "description", "audiodescription", "ad", "commentary", "commentaire", "commentaires"])
-        || w.iter().any(|w| w.starts_with("malvoyant") || w.starts_with("visually"))
+        || w.iter().any(|w| {
+            ["malvoyant", "visually", "audiodes", "kommentar", "comentario", "comentário", "commento"]
+                .iter()
+                .any(|start| w.starts_with(start))
+        })
 }
 
 /// French from Québec ("VFQ", "Canadian French", "fr-CA"): after the one from France.
@@ -88,8 +120,24 @@ fn is_quebec(s: &MediaStream) -> bool {
 /// missing: the title says it ("Forced", "Forcés", "FR FORCED", "[ForcedNarrative]").
 pub fn is_forced(s: &MediaStream) -> bool {
     let w = title_words(s);
-    let full = has_word(&w, &["full", "complet", "complets", "complete", "complets", "intégral", "integral"]);
-    !full && (s.is_forced || w.iter().any(|w| w.starts_with("forc")))
+    let full = has_word(
+        &w,
+        &[
+            "full",
+            "complet",
+            "complets",
+            "complete",
+            "complets",
+            "intégral",
+            "integral",
+            "completo",
+            "completos",
+            "completi",
+        ],
+    );
+    !full
+        && (s.is_forced
+            || w.iter().any(|w| ["forc", "forç", "forz", "erzwungen"].iter().any(|start| w.starts_with(start))))
 }
 
 /// Subtitles for the hard of hearing (sounds described): after the normal ones.
@@ -148,24 +196,27 @@ pub fn pick(source: &MediaSource, audio: AudioLang, subs: SubPref, carry: Option
     if let Some(l) = carry.and_then(|c| c.audio) {
         order.push(l);
     }
-    let pref = Lang::from(audio);
-    for l in [pref, Lang::French, Lang::Japanese, Lang::English] {
-        if !order.contains(&l) {
-            order.push(l);
+    // (`Original`: no language is preferred to another, the file decides)
+    if let Some(pref) = Lang::wanted(audio) {
+        for l in [pref, Lang::French, Lang::Japanese, Lang::English] {
+            if !order.contains(&l) {
+                order.push(l);
+            }
         }
     }
     let rank = |s: &MediaStream| {
         let l = lang(s);
         let lang_rank = match l {
+            _ if audio == AudioLang::Original => usize::from(l.is_none() || l != order.first().copied()),
             Some(l) => order.iter().position(|o| *o == l).unwrap_or(order.len() + 1),
             None => order.len(), // unknown: after the known ones, before the foreign ones
         };
-        (is_extra_audio(s), lang_rank, is_quebec(s), !s.is_default)
+        (is_extra_audio(s), lang_rank, audio != AudioLang::Original && is_quebec(s), !s.is_default)
     };
     let chosen_audio = audio_tracks.iter().copied().min_by_key(|s| rank(s));
     // language heard: unknown (no tag, no title) counts as the preferred one, the
     // usual case of a dubbed series whose single track has no tag
-    let heard = chosen_audio.and_then(lang).unwrap_or(order[0]);
+    let heard = chosen_audio.and_then(lang).or(order.first().copied());
 
     // ---- subtitles
     let find = |want: Lang, forced: bool| -> Option<&MediaStream> {
@@ -178,25 +229,25 @@ pub fn pick(source: &MediaSource, audio: AudioLang, subs: SubPref, carry: Option
     let wish = match carry.and_then(|c| c.sub) {
         Some(w) => w,
         None => {
-            let (lang, other) = match subs {
-                SubPref::None => (None, None),
-                SubPref::French | SubPref::ForcedOnly => (Some(Lang::French), Some(Lang::English)),
-                SubPref::English => (Some(Lang::English), Some(Lang::French)),
+            // (`Original`: the language heard)
+            let wanted = Lang::wanted(subs.lang).or(heard);
+            // full subtitles in the preferred language, otherwise in another one
+            let full = || {
+                let others = subs.fallbacks().iter().filter_map(|l| Lang::wanted(*l));
+                let found = wanted.into_iter().chain(others).find(|l| find(*l, false).is_some());
+                SubWish::Track { lang: found.or(wanted), forced: false }
             };
-            match (subs, lang) {
-                (SubPref::None, _) | (_, None) => SubWish::Off,
+            match subs.mode {
+                SubMode::Off => SubWish::Off,
                 // only the translated passages, in the language heard
-                (SubPref::ForcedOnly, _) => SubWish::Track { lang: Some(heard), forced: true },
+                SubMode::ForcedOnly => SubWish::Track { lang: heard, forced: true },
                 // the audio is in the subtitle language: only the translated passages
-                (_, Some(l)) if l == heard => SubWish::Track { lang: Some(l), forced: true },
-                (_, Some(l)) => {
-                    // full subtitles in the preferred language, otherwise in the other one
-                    if find(l, false).is_some() || other.is_none_or(|o| find(o, false).is_none()) {
-                        SubWish::Track { lang: Some(l), forced: false }
-                    } else {
-                        SubWish::Track { lang: other, forced: false }
-                    }
+                SubMode::Auto if wanted == heard => SubWish::Track { lang: wanted, forced: true },
+                // (the audio is understood: no other language than the one asked for)
+                SubMode::Full if wanted == heard && wanted.is_none_or(|l| find(l, false).is_none()) => {
+                    SubWish::Track { lang: wanted, forced: true }
                 }
+                SubMode::Auto | SubMode::Full => full(),
             }
         }
     };
@@ -213,6 +264,12 @@ pub fn pick(source: &MediaSource, audio: AudioLang, subs: SubPref, carry: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRENCH_SUBS: SubPref = SubPref { mode: SubMode::Auto, lang: AudioLang::French };
+
+    fn subs(mode: SubMode, lang: AudioLang) -> SubPref {
+        SubPref { mode, lang }
+    }
 
     fn st(kind: &str, index: i32, lang: Option<&str>, title: Option<&str>) -> MediaStream {
         MediaStream {
@@ -232,7 +289,7 @@ mod tests {
         let mut jp = st("Audio", 1, Some("jpn"), None);
         jp.is_default = true;
         let s = src(vec![jp, st("Audio", 2, None, Some("French"))]);
-        assert_eq!(pick(&s, AudioLang::French, SubPref::French, None, false).audio, Some(2));
+        assert_eq!(pick(&s, AudioLang::French, FRENCH_SUBS, None, false).audio, Some(2));
     }
 
     #[test]
@@ -242,7 +299,7 @@ mod tests {
             st("Audio", 2, Some("fra"), Some("VFQ")),
             st("Audio", 3, Some("fra"), Some("VFF")),
         ]);
-        assert_eq!(pick(&s, AudioLang::French, SubPref::French, None, false).audio, Some(3));
+        assert_eq!(pick(&s, AudioLang::French, FRENCH_SUBS, None, false).audio, Some(3));
     }
 
     #[test]
@@ -252,9 +309,9 @@ mod tests {
             st("Subtitle", 2, Some("fra"), Some("FR Full [ASS]")),
             st("Subtitle", 3, Some("fra"), Some("Forced")), // flag missing
         ]);
-        assert_eq!(pick(&s, AudioLang::French, SubPref::French, None, false).subtitle, Some(3));
+        assert_eq!(pick(&s, AudioLang::French, FRENCH_SUBS, None, false).subtitle, Some(3));
         let none = src(vec![st("Audio", 1, Some("fra"), None), st("Subtitle", 2, Some("fra"), None)]);
-        assert_eq!(pick(&none, AudioLang::French, SubPref::French, None, false).subtitle, None);
+        assert_eq!(pick(&none, AudioLang::French, FRENCH_SUBS, None, false).subtitle, None);
     }
 
     #[test]
@@ -265,7 +322,93 @@ mod tests {
             st("Subtitle", 3, Some("fra"), Some("SDH")),
             st("Subtitle", 4, Some("fra"), Some("Full")),
         ]);
-        assert_eq!(pick(&s, AudioLang::French, SubPref::French, None, false).subtitle, Some(4));
+        assert_eq!(pick(&s, AudioLang::French, FRENCH_SUBS, None, false).subtitle, Some(4));
+    }
+
+    #[test]
+    fn every_language_is_found_by_its_code_and_by_its_title() {
+        for (wanted, codes, titles) in [
+            (AudioLang::Spanish, ["es", "spa", "es-419"], ["Español", "Espagnol 5.1", "ES"]),
+            (AudioLang::German, ["de", "ger", "deu"], ["Deutsch", "German DTS", "[DE]"]),
+            (AudioLang::Italian, ["it", "ita", "it-IT"], ["Italiano", "Italien", "ITA"]),
+            (AudioLang::Portuguese, ["pt", "por", "pt-BR"], ["Português", "Portugais", "POR"]),
+            (AudioLang::Korean, ["ko", "kor", "KOR"], ["Korean", "Coréen", "한국어"]),
+        ] {
+            let mut first = st("Audio", 1, Some("fra"), None);
+            first.is_default = true;
+            for (code, title) in codes.map(|c| (Some(c), None)).into_iter().chain(titles.map(|t| (None, Some(t)))) {
+                let s = src(vec![first.clone(), st("Audio", 2, Some("eng"), None), st("Audio", 3, code, title)]);
+                let p = pick(&s, wanted, subs(SubMode::Off, wanted), None, false);
+                assert_eq!(p, Pick { audio: Some(3), subtitle: None }, "{wanted:?} {code:?} {title:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn everyday_words_of_a_title_are_not_languages() {
+        for title in ["Piste de base", "Doblado por estudio", "This is it"] {
+            assert_eq!(lang(&st("Audio", 1, None, Some(title))), None, "{title}");
+        }
+        assert_eq!(lang(&st("Audio", 1, None, Some("Version de base VFF"))), Some(Lang::French));
+        assert_eq!(lang(&st("Audio", 1, Some("rus"), Some("DE"))), Some(Lang::Other));
+    }
+
+    #[test]
+    fn original_takes_the_default_track_then_the_first_normal_one() {
+        let ad = st("Audio", 1, Some("kor"), Some("Audio Description"));
+        let mut quebec = st("Audio", 3, Some("fra"), Some("VFQ"));
+        let original = |streams| pick(&src(streams), AudioLang::Original, FRENCH_SUBS, None, false).audio;
+        assert_eq!(original(vec![ad.clone(), st("Audio", 2, Some("kor"), None), quebec.clone()]), Some(2));
+        quebec.is_default = true;
+        let streams = vec![ad, st("Audio", 2, Some("fra"), None), quebec];
+        assert_eq!(original(streams.clone()), Some(3));
+        // a language chosen by hand is still carried over
+        let carry = Carry { audio: Some(Lang::Korean), sub: None };
+        let mut streams = streams;
+        streams.push(st("Audio", 4, Some("kor"), None));
+        assert_eq!(pick(&src(streams), AudioLang::Original, FRENCH_SUBS, Some(&carry), false).audio, Some(4));
+    }
+
+    #[test]
+    fn original_audio_without_a_language_gets_full_subtitles() {
+        let s = src(vec![st("Audio", 1, None, None), st("Subtitle", 2, Some("fra"), None)]);
+        assert_eq!(pick(&s, AudioLang::Original, FRENCH_SUBS, None, false).subtitle, Some(2));
+        // (with a preferred language, that track is taken to be in it)
+        assert_eq!(pick(&s, AudioLang::French, FRENCH_SUBS, None, false).subtitle, None);
+    }
+
+    #[test]
+    fn subtitles_in_any_language_and_their_fallbacks() {
+        let audio = st("Audio", 1, Some("jpn"), None);
+        let (fr, en) = (st("Subtitle", 2, Some("fra"), None), st("Subtitle", 3, Some("eng"), None));
+        let es = st("Subtitle", 4, Some("spa"), None);
+        let sub =
+            |streams, lang| pick(&src(streams), AudioLang::Japanese, subs(SubMode::Auto, lang), None, false).subtitle;
+        let all = vec![audio.clone(), fr.clone(), en.clone(), es];
+        assert_eq!(sub(all.clone(), AudioLang::Spanish), Some(4));
+        assert_eq!(sub(all, AudioLang::German), Some(3)); // none: English first
+        assert_eq!(sub(vec![audio.clone(), fr.clone()], AudioLang::German), Some(2));
+        assert_eq!(sub(vec![audio.clone(), en], AudioLang::French), Some(3));
+        assert_eq!(sub(vec![audio, fr], AudioLang::English), Some(2));
+    }
+
+    #[test]
+    fn subtitle_modes() {
+        let s = src(vec![
+            st("Audio", 1, Some("spa"), None),
+            st("Subtitle", 2, Some("spa"), Some("Forzados")),
+            st("Subtitle", 3, Some("spa"), Some("Completos")),
+            st("Subtitle", 4, Some("fra"), None),
+        ]);
+        let sub = |mode, lang| pick(&s, AudioLang::Spanish, subs(mode, lang), None, false).subtitle;
+        assert_eq!(sub(SubMode::Auto, AudioLang::Spanish), Some(2));
+        assert_eq!(sub(SubMode::Full, AudioLang::Spanish), Some(3));
+        assert_eq!(sub(SubMode::Full, AudioLang::French), Some(4));
+        assert_eq!(sub(SubMode::ForcedOnly, AudioLang::French), Some(2));
+        assert_eq!(sub(SubMode::Off, AudioLang::Spanish), None);
+        // nothing full in the language heard: no subtitles in another one
+        let s = src(vec![st("Audio", 1, Some("spa"), None), st("Subtitle", 4, Some("fra"), None)]);
+        assert_eq!(pick(&s, AudioLang::Spanish, subs(SubMode::Full, AudioLang::Spanish), None, false).subtitle, None);
     }
 
     #[test]
@@ -277,7 +420,7 @@ mod tests {
         ]);
         let carry = Carry { audio: Some(Lang::Japanese), sub: None };
         assert_eq!(
-            pick(&s, AudioLang::French, SubPref::French, Some(&carry), false),
+            pick(&s, AudioLang::French, FRENCH_SUBS, Some(&carry), false),
             Pick { audio: Some(2), subtitle: Some(3) }
         );
     }
@@ -308,7 +451,7 @@ fn library_report() {
     let mut shown = std::collections::HashSet::new();
     for it in &r.items {
         let src = MediaSource { media_streams: it.media_streams.clone(), ..Default::default() };
-        let p = pick(&src, AudioLang::French, SubPref::French, None, false);
+        let p = pick(&src, AudioLang::French, SubPref::default(), None, false);
         let a = src.media_streams.iter().find(|s| Some(s.index) == p.audio);
         let s = src.media_streams.iter().find(|s| Some(s.index) == p.subtitle);
         let has_fr_audio = src.media_streams.iter().any(|s| s.kind == "Audio" && lang(s) == Some(Lang::French));

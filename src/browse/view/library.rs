@@ -11,8 +11,9 @@ use gpui::{
 use super::shell::thousands;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, POSTER_W, ROW_GAP, page_title, secondary, skeleton};
 use crate::browse::{Browser, Page};
+use crate::i18n::tr;
 use crate::icons::Icon;
-use crate::jellyfin::{Item, LibraryQuery, Sort, decade_label, has_resolution_filter};
+use crate::jellyfin::{Item, LibraryQuery, Sort, decade_label, genre_label, has_resolution_filter};
 use crate::ui::theme::{LINE, S1, S2, S3, T1, T2, T3, c};
 use crate::ui::widgets::{Btn, button, chip, count_badge, icon, icon_button, overline, segment, segmented};
 
@@ -56,15 +57,19 @@ impl Browser {
         let width = self.content_width(window);
         let (cols, card) = grid_columns(width);
         let rows = items.len().div_ceil(cols);
-        let count = if *total > 0 || !*loading { format!("{} titres", thousands(*total)) } else { String::new() };
+        let count = match *total {
+            0 if *loading => String::new(),
+            1 => tr("1 titre", "1 title").to_string(),
+            n => trf!("{} titres", "{} titles", thousands(n)),
+        };
 
         let sorts = [
-            (Sort::Name, "Nom"),
-            (Sort::DateAdded, "Date d'ajout"),
-            (Sort::Year, "Année"),
-            (Sort::Rating, "Note"),
-            (Sort::Runtime, "Durée"),
-            (Sort::Random, "Aléatoire"),
+            (Sort::Name, tr("Nom", "Name")),
+            (Sort::DateAdded, tr("Date d'ajout", "Date added")),
+            (Sort::Year, tr("Année", "Year")),
+            (Sort::Rating, tr("Note", "Rating")),
+            (Sort::Runtime, tr("Durée", "Duration")),
+            (Sort::Random, tr("Aléatoire", "Random")),
         ];
         let toolbar = div()
             .flex()
@@ -72,7 +77,12 @@ impl Browser {
             .items_center()
             .gap_2()
             .child(
-                div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(T2)).mr_1().child("Trier par"),
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(T2))
+                    .mr_1()
+                    .child(tr("Trier par", "Sort by")),
             )
             .child(segmented().children(sorts.into_iter().map(|(s, label)| {
                 segment(SharedString::from(format!("sort-{label}")), label, query.sort == s).on_click(cx.listener(
@@ -142,7 +152,7 @@ impl Browser {
                 .flex_1()
                 .px(px(PAD_X))
                 .text_color(secondary())
-                .child("Aucun titre ne correspond à ces filtres.")
+                .child(tr("Aucun titre ne correspond à ces filtres.", "No title matches these filters."))
                 .into_any_element()
         } else {
             let row_h = grid_row_height(card);
@@ -246,7 +256,7 @@ impl Browser {
                     .cursor_pointer()
                     .hover(|s| s.bg(c(S3)).text_color(c(T1)))
                     .child(icon(Icon::Filter, 18.))
-                    .child("Filtres")
+                    .child(tr("Filtres", "Filters"))
                     .when(count > 0, |d| d.child(count_badge(count)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_filters(cx))),
             )
@@ -264,12 +274,16 @@ impl Browser {
         };
 
         let mut state = vec![
-            choice("f-unplayed".into(), Some(Icon::Eye), "Non vus".into(), query.unplayed_only, |q| {
+            choice("f-unplayed".into(), Some(Icon::Eye), tr("Non vus", "Unwatched").into(), query.unplayed_only, |q| {
                 q.unplayed_only = !q.unplayed_only
             }),
-            choice("f-favorites".into(), Some(Icon::Heart), "Favoris".into(), query.favorites_only, |q| {
-                q.favorites_only = !q.favorites_only
-            }),
+            choice(
+                "f-favorites".into(),
+                Some(Icon::Heart),
+                tr("Favoris", "Favorites").into(),
+                query.favorites_only,
+                |q| q.favorites_only = !q.favorites_only,
+            ),
         ];
         if has_resolution_filter(lib) {
             state.push(choice("f-4k".into(), None, "4K".into(), query.only_4k, |q| q.only_4k = !q.only_4k));
@@ -277,13 +291,13 @@ impl Browser {
         }
 
         let ratings = [None].into_iter().chain(RATINGS.map(Some)).map(|rating| {
-            let label = rating.map_or("Toutes".to_string(), |r| format!("{r}+"));
+            let label = rating.map_or(tr("Toutes", "All").to_string(), |r| format!("{r}+"));
             chip(SharedString::from(format!("f-rating-{label}")), None, label, query.min_rating == rating)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.min_rating = rating, cx)))
         });
 
         let decades = [None].into_iter().chain(filters.decades().into_iter().map(Some)).map(|decade| {
-            let label = decade.map_or("Toutes".to_string(), decade_label);
+            let label = decade.map_or(tr("Toutes", "All").to_string(), decade_label);
             chip(SharedString::from(format!("f-decade-{label}")), None, label, query.decade == decade)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.set_decade(decade), cx)))
         });
@@ -300,7 +314,7 @@ impl Browser {
 
         let genres = filters.genres.iter().map(|g| {
             let genre = g.clone();
-            chip(SharedString::from(format!("g-{g}")), None, g.clone(), query.genres.contains(g))
+            chip(SharedString::from(format!("g-{g}")), None, genre_label(g).to_string(), query.genres.contains(g))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_filters(|q| q.toggle_genre(&genre), cx)))
         });
 
@@ -312,16 +326,18 @@ impl Browser {
             .py_3()
             .border_b_1()
             .border_color(c(LINE))
-            .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Filtres"))
+            .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::BOLD).child(tr("Filtres", "Filters")))
             .when(query.active_filter_count() > 0, |d| {
                 d.child(
-                    button("f-reset", Btn::Ghost, Some(Icon::Retry), "Réinitialiser les filtres")
+                    button("f-reset", Btn::Ghost, Some(Icon::Retry), tr("Réinitialiser les filtres", "Reset filters"))
                         .on_click(cx.listener(|this, _, _, cx| this.set_filters(LibraryQuery::clear_filters, cx))),
                 )
             })
-            .child(button("f-close", Btn::Ghost, None, "Fermer").on_click(cx.listener(|this, _, _, cx| {
-                this.close_filters(cx);
-            })));
+            .child(button("f-close", Btn::Ghost, None, tr("Fermer", "Close")).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.close_filters(cx);
+                },
+            )));
 
         let height = (window.viewport_size().height / px(1.) - 24.).clamp(200., 600.);
         div()
@@ -347,11 +363,11 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .child(filter_section("État & Qualité", state))
-                    .child(filter_section("Note minimale", ratings))
+                    .child(filter_section(tr("État & Qualité", "Status & quality"), state))
+                    .child(filter_section(tr("Note minimale", "Minimum rating"), ratings))
                     .when(!filters.years.is_empty(), |d| {
                         d.child(
-                            filter_section("Décennie", decades)
+                            filter_section(tr("Décennie", "Decade"), decades)
                                 .children(years.map(|years| div().flex().flex_wrap().gap_2().children(years))),
                         )
                     })

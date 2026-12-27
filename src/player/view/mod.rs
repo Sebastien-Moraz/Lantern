@@ -152,7 +152,7 @@ impl Render for Player {
                 let dy = e.delta.pixel_delta(px(20.)).y / px(1.);
                 if dy.abs() > 0.5 && !this.st.idle {
                     this.set_volume(this.st.volume + if dy > 0. { 5. } else { -5. }, cx);
-                    this.osd(format!("Volume {:.0} %", this.st.volume), cx);
+                    this.osd(trf!("Volume {:.0} %", "Volume {:.0}%", this.st.volume), cx);
                 }
             }))
             .relative()

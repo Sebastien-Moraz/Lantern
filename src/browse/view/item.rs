@@ -5,6 +5,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window,
 
 use super::{PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, secondary, section_title};
 use crate::browse::{Browser, Page};
+use crate::i18n::{count, decimal, tr};
 use crate::icons::Icon;
 use crate::jellyfin::{Item, MediaSource, MediaStream, version_labels};
 use crate::ui::format::fmt_time;
@@ -22,7 +23,7 @@ const POSTER_W: f32 = 208.;
 fn fps(f: f32) -> String {
     let s = format!("{f:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    format!("{} i/s", s.replace('.', ","))
+    trf!("{} i/s", "{} fps", decimal(s.to_string()))
 }
 
 /// "Vidéo" row of the technical information.
@@ -56,9 +57,9 @@ fn video_line(v: &MediaStream) -> String {
 
 /// Name of an audio or subtitle track ("Français — E-AC3 5.1").
 fn track_line(s: &MediaStream) -> String {
-    let mut t = s.display_title.clone().or(s.language.clone()).unwrap_or_else(|| "Inconnue".into());
+    let mut t = s.display_title.clone().or(s.language.clone()).unwrap_or_else(|| tr("Inconnue", "Unknown").into());
     if s.is_forced && !t.to_lowercase().contains("forc") {
-        t.push_str(" (forcés)");
+        t.push_str(tr(" (forcés)", " (forced)"));
     }
     t
 }
@@ -67,7 +68,10 @@ fn track_line(s: &MediaStream) -> String {
 fn trailer_button(item: &Item) -> Option<Stateful<Div>> {
     let french = crate::prefs::get().audio_lang == crate::prefs::AudioLang::French;
     let url = item.trailer_url(french)?.to_string();
-    Some(button("trailer", Btn::Ghost, Some(Icon::Film), "Bande-annonce").on_click(move |_, _, cx| cx.open_url(&url)))
+    Some(
+        button("trailer", Btn::Ghost, Some(Icon::Film), tr("Bande-annonce", "Trailer"))
+            .on_click(move |_, _, cx| cx.open_url(&url)),
+    )
 }
 
 impl Browser {
@@ -76,7 +80,7 @@ impl Browser {
         let key = format!("similar-{}", item.id);
         div().mt_4().px(px(PAD_X)).children(self.cast_row(item, cx)).children(self.row(
             &key,
-            "Titres similaires".into(),
+            tr("Titres similaires", "Similar titles").into(),
             similar,
             false,
             None,
@@ -185,7 +189,8 @@ impl Browser {
 
     fn favorite_button(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (id, favorite) = (item.id.clone(), item.favorite());
-        let label = if favorite { "Retirer des favoris" } else { "Favori" };
+        let label =
+            if favorite { tr("Retirer des favoris", "Remove from favorites") } else { tr("Favori", "Favorite") };
         button("favorite", Btn::Ghost, Some(Icon::Heart), label)
             .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(id.clone(), !favorite, cx)))
     }
@@ -230,26 +235,38 @@ impl Browser {
             .gap(px(10.))
             .when(resume > 5., |d| {
                 d.child(
-                    button("resume", Btn::Primary, Some(Icon::Play), format!("Reprendre à {}", fmt_time(resume)))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.play_version(a.clone(), va.clone(), resume, cx)),
-                        ),
+                    button(
+                        "resume",
+                        Btn::Primary,
+                        Some(Icon::Play),
+                        trf!("Reprendre à {}", "Resume at {}", fmt_time(resume)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.play_version(a.clone(), va.clone(), resume, cx))),
                 )
                 .child(
-                    button("restart", Btn::Secondary, None, "Depuis le début")
+                    button("restart", Btn::Secondary, None, tr("Depuis le début", "From the beginning"))
                         .on_click(cx.listener(move |this, _, _, cx| this.play_version(b.clone(), vb.clone(), 0., cx))),
                 )
             })
             .when(resume <= 5., |d| {
                 d.child(
-                    button("play", Btn::Primary, Some(Icon::Play), "Lire").on_click(
+                    button("play", Btn::Primary, Some(Icon::Play), tr("Lire", "Play")).on_click(
                         cx.listener(move |this, _, _, cx| this.play_version(b2.clone(), vb2.clone(), 0., cx)),
                     ),
                 )
             })
             .child(
-                button("played", Btn::Ghost, Some(Icon::Check), if played { "Marquer non vu" } else { "Marquer vu" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
+                button(
+                    "played",
+                    Btn::Ghost,
+                    Some(Icon::Check),
+                    if played {
+                        tr("Marquer non vu", "Mark as unwatched")
+                    } else {
+                        tr("Marquer vu", "Mark as watched")
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
             )
             .child(self.favorite_button(item, cx))
             .children(source.map(|s| self.download_buttons(item, s, cx)).unwrap_or_default())
@@ -278,7 +295,7 @@ impl Browser {
             .child(self.item_header(item, info, cx))
             .child(div().mt_4().px(px(PAD_X)).children(self.row(
                 &format!("collections-{}", item.id),
-                "Dans la collection".into(),
+                tr("Dans la collection", "In the collection").into(),
                 collections,
                 false,
                 None,
@@ -320,7 +337,7 @@ impl Browser {
     fn tech_info(&self, src: &MediaSource) -> Div {
         let mut rows: Vec<(String, Vec<String>)> = Vec::new();
         if let Some(v) = src.media_streams.iter().find(|s| s.kind == "Video") {
-            rows.push(("Vidéo".into(), vec![video_line(v)]));
+            rows.push((tr("Vidéo", "Video").into(), vec![video_line(v)]));
         }
         let audio: Vec<String> = src.media_streams.iter().filter(|s| s.kind == "Audio").map(track_line).collect();
         if !audio.is_empty() {
@@ -328,17 +345,21 @@ impl Browser {
         }
         let subs: Vec<String> = src.media_streams.iter().filter(|s| s.kind == "Subtitle").map(track_line).collect();
         if !subs.is_empty() {
-            rows.push(("Sous-titres".into(), vec![subs.join(" · ")]));
+            rows.push((tr("Sous-titres", "Subtitles").into(), vec![subs.join(" · ")]));
         }
         let mut file = src.path.clone().unwrap_or_else(|| src.container.clone().unwrap_or_default());
         if let Some(size) = src.size {
-            file.push_str(&format!(" · {:.1} Go", size as f64 / 1e9).replace('.', ","));
+            file.push_str(&decimal(trf!(" · {:.1} Go", " · {:.1} GB", size as f64 / 1e9)));
         }
         if !file.is_empty() {
-            rows.push(("Fichier".into(), vec![file]));
+            rows.push((tr("Fichier", "File").into(), vec![file]));
         }
-        div().flex().flex_col().gap(px(10.)).child(section_title("Informations techniques")).children(
-            rows.into_iter().map(|(k, lines)| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(section_title(tr("Informations techniques", "Technical information")))
+            .children(rows.into_iter().map(|(k, lines)| {
                 div()
                     .flex()
                     .gap_4()
@@ -347,8 +368,7 @@ impl Browser {
                         div().w(px(110.)).flex_none().font_weight(FontWeight::SEMIBOLD).text_color(discreet()).child(k),
                     )
                     .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(lines))
-            }),
-        )
+            }))
     }
 
     // ------------------------------------------------------------ series
@@ -363,13 +383,13 @@ impl Browser {
         }
         if !seasons.is_empty() {
             let n = seasons.len();
-            facts.push(format!("{n} saison{}", if n > 1 { "s" } else { "" }));
+            facts.push(count(n as u64, ("saison", "saisons"), ("season", "seasons")));
         }
         if let Some(n) = series.recursive_item_count.filter(|n| *n > 0) {
-            facts.push(format!("{n} épisode{}", if n > 1 { "s" } else { "" }));
+            facts.push(count(n.into(), ("épisode", "épisodes"), ("episode", "episodes")));
         }
         if let Some(n) = series.user_data.as_ref().and_then(|u| u.unplayed_item_count).filter(|n| *n > 0) {
-            facts.push(format!("{n} non vu{}", if n > 1 { "s" } else { "" }));
+            facts.push(count(n.into(), ("non vu", "non vus"), ("unwatched", "unwatched")));
         }
 
         // resume the next episode, otherwise play the first one of the season
@@ -383,11 +403,11 @@ impl Browser {
         let resume_label = next.as_ref().map(|n| {
             let code = n.episode_code().unwrap_or_default();
             if at(n) > 5. {
-                format!("Reprendre {code} à {}", fmt_time(at(n)))
+                trf!("Reprendre {code} à {}", "Resume {code} at {}", fmt_time(at(n)))
             } else if code.is_empty() {
-                "Lire".to_string()
+                tr("Lire", "Play").to_string()
             } else {
-                format!("Lire {code}")
+                trf!("Lire {code}", "Play {code}")
             }
         });
         let season_item = seasons.get(*season).cloned();
@@ -408,7 +428,11 @@ impl Browser {
                     "season-played",
                     Btn::Ghost,
                     Some(Icon::Check),
-                    if season_played { "Marquer la saison non vue" } else { "Marquer la saison vue" },
+                    if season_played {
+                        tr("Marquer la saison non vue", "Mark season as unwatched")
+                    } else {
+                        tr("Marquer la saison vue", "Mark season as watched")
+                    },
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(s.id.clone(), !season_played, cx)))
             }))

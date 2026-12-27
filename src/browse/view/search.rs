@@ -5,6 +5,7 @@ use gpui::{AnyElement, Context, FontWeight, Window, div, prelude::*, px, svg};
 use super::library::grid_columns;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, secondary};
 use crate::browse::{Browser, Page, SearchPage};
+use crate::i18n::{count, tr};
 use crate::icons::Icon;
 use crate::ui::theme::{LINE, S2, T3, accent, c};
 use crate::ui::widgets::icon_button;
@@ -41,13 +42,13 @@ impl Browser {
         let n = results.len() + people.len();
         // (nothing found among the titles: the people may still come)
         let status = if *loading || (n == 0 && *loading_people) {
-            Some("Recherche…".to_string())
+            Some(tr("Recherche…", "Searching…").to_string())
         } else if term.is_empty() {
             None
         } else if n == 0 {
-            Some(format!("Aucun résultat pour « {term} »."))
+            Some(trf!("Aucun résultat pour « {term} ».", "No results for “{term}”."))
         } else {
-            Some(format!("{n} résultat{}", if n > 1 { "s" } else { "" }))
+            Some(count(n as u64, ("résultat", "résultats"), ("result", "results")))
         };
         let rows: Vec<AnyElement> = results
             .chunks(cols)

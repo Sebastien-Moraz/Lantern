@@ -6,6 +6,7 @@
 //! for the network: the group waits for it.
 
 use super::*;
+use crate::i18n::tr;
 use crate::jellyfin::syncplay::{
     Correction, EchoGuard, Link, Report, Request, Timeline, correction, format_utc, plan, same_id, to_ticks,
 };
@@ -169,7 +170,7 @@ impl Player {
         let Some(s) = &mut self.sync else { return false };
         s.launched = Some((item.id.clone(), source, Instant::now()));
         s.link.send(Request::SetNewQueue { item_id: item.id.clone(), start_ticks: to_ticks(start) });
-        self.osd("Lancement pour le groupe…", cx);
+        self.osd(tr("Lancement pour le groupe…", "Starting for the group…"), cx);
         true
     }
 
@@ -186,7 +187,7 @@ impl Player {
         s.link.send(Request::Leave);
         self.release_from_group();
         self.show_group(cx);
-        self.osd("Tu as quitté le groupe", cx);
+        self.osd(tr("Tu as quitté le groupe", "You left the group"), cx);
     }
 
     /// On app shutdown: the others must not wait for a player that is gone.
@@ -274,15 +275,18 @@ impl Player {
                 Some(s) if same_id(&s.group.group_id, &group.group_id) => s.group = group,
                 _ => {
                     let Some(client) = self.browser.read(cx).client_for_playback() else { return };
-                    self.osd(format!("Groupe « {} » rejoint", group.group_name), cx);
+                    self.osd(trf!("Groupe « {} » rejoint", "Joined the group “{}”", group.group_name), cx);
                     self.sync = Some(SyncPlay::new(client, group));
                 }
             }
             return self.show_group(cx);
         }
         let refused = match u.update_type {
-            T::GroupDoesNotExist => Some("Ce groupe n'existe plus"),
-            T::LibraryAccessDenied => Some("Ton compte n'a pas accès à ce que regarde ce groupe"),
+            T::GroupDoesNotExist => Some(tr("Ce groupe n'existe plus", "This group no longer exists")),
+            T::LibraryAccessDenied => Some(tr(
+                "Ton compte n'a pas accès à ce que regarde ce groupe",
+                "Your account does not have access to what this group is watching",
+            )),
             _ => None,
         };
         if let Some(message) = refused {
@@ -302,17 +306,17 @@ impl Player {
             T::GroupLeft => {
                 self.sync = None;
                 self.release_from_group();
-                self.osd("Tu as quitté le groupe", cx);
+                self.osd(tr("Tu as quitté le groupe", "You left the group"), cx);
             }
             T::UserJoined => {
                 if !s.group.participants.contains(&user) {
                     s.group.participants.push(user.clone());
                 }
-                self.osd(format!("{user} a rejoint le groupe"), cx);
+                self.osd(trf!("{user} a rejoint le groupe", "{user} joined the group"), cx);
             }
             T::UserLeft => {
                 s.group.participants.retain(|p| *p != user);
-                self.osd(format!("{user} a quitté le groupe"), cx);
+                self.osd(trf!("{user} a quitté le groupe", "{user} left the group"), cx);
             }
             T::StateUpdate => {
                 if let Some(state) = u.data["State"].as_str() {
@@ -375,7 +379,7 @@ impl Player {
             s.unfollow();
             self.release_from_group();
             self.stop_playback(window, cx);
-            self.osd("Lecture arrêtée pour le groupe", cx);
+            self.osd(tr("Lecture arrêtée pour le groupe", "Playback stopped for the group"), cx);
             return;
         }
         // file not opened yet: the server gives the state of the group again after `Ready`
@@ -475,14 +479,15 @@ impl Player {
                     j.unfreeze_position();
                 }
             }
-            message = Some(format!("SyncPlay : {e}"));
+            message = Some(trf!("SyncPlay : {e}", "SyncPlay: {e}"));
         }
         if s.launched.as_ref().is_some_and(|(.., at)| at.elapsed() > LAUNCH_TIMEOUT) {
             s.launched = None;
             if let Some(j) = &mut self.jellyfin {
                 j.unfreeze_position();
             }
-            message = Some("Le groupe n'a pas pu lancer cette vidéo".into());
+            message =
+                Some(tr("Le groupe n'a pas pu lancer cette vidéo", "The group could not start this video").into());
         }
         self.follow_tick(cx);
         if let Some(message) = message {

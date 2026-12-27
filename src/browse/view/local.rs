@@ -4,6 +4,7 @@ use gpui::{AnyElement, Context, ExternalPaths, FontWeight, SharedString, div, pr
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
 use crate::browse::Browser;
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::recent;
 use crate::ui::theme::{LINE, S1, S2, S3, T2, accent, c};
@@ -38,10 +39,16 @@ impl Browser {
                 }
             }))
             .child(svg().path(Icon::Drop.path()).size(px(24.)).flex_none())
-            .child(div().font_weight(FontWeight::BOLD).text_color(gpui::white()).child("Glisse une vidéo ici"))
             .child(
-                div().text_size(px(13.)).child("MKV, MP4, WebM, AVI… ou un fichier de sous-titres pendant la lecture"),
-            );
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(gpui::white())
+                    .child(tr("Glisse une vidéo ici", "Drop a video here")),
+            )
+            .child(div().text_size(px(13.)).child(tr(
+                "MKV, MP4, WebM, AVI… ou un fichier de sous-titres pendant la lecture",
+                "MKV, MP4, WebM, AVI… or a subtitle file during playback",
+            )));
 
         let recents: Vec<AnyElement> = self
             .recents
@@ -120,30 +127,33 @@ impl Browser {
                 .max_w(px(850.))
                 .flex()
                 .flex_col()
-                .child(page_title("Fichiers locaux"))
-                .child(
-                    div()
-                        .mt_1()
-                        .text_color(secondary())
-                        .child("Lis une vidéo de cet ordinateur ou un flux réseau, sans passer par le serveur."),
-                )
+                .child(page_title(tr("Fichiers locaux", "Local files")))
+                .child(div().mt_1().text_color(secondary()).child(tr(
+                    "Lis une vidéo de cet ordinateur ou un flux réseau, sans passer par le serveur.",
+                    "Play a video from this computer or a network stream, without going through the server.",
+                )))
                 .child(
                     div()
                         .mt_5()
                         .flex()
                         .gap(px(10.))
                         .child(
-                            button("open-file", Btn::Primary, Some(Icon::Folder), "Ouvrir un fichier…")
-                                .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx))),
+                            button(
+                                "open-file",
+                                Btn::Primary,
+                                Some(Icon::Folder),
+                                tr("Ouvrir un fichier…", "Open a file…"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_file_dialog(cx))),
                         )
                         .child(
-                            button("paste-url", Btn::Secondary, Some(Icon::Link), "Coller une URL")
+                            button("paste-url", Btn::Secondary, Some(Icon::Link), tr("Coller une URL", "Paste a URL"))
                                 .on_click(cx.listener(|this, _, _, cx| this.paste_url(cx))),
                         ),
                 )
                 .child(drop_zone)
                 .when(!recents.is_empty(), |d| {
-                    d.child(div().mt_8().mb_2().child(section_title("Récents"))).children(recents)
+                    d.child(div().mt_8().mb_2().child(section_title(tr("Récents", "Recent")))).children(recents)
                 }),
         );
         self.scrolling(page, cx)

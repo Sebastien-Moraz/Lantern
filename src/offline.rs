@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
 use crate::jellyfin::{Client, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Session, TICKS_PER_SEC};
 
 /// Downloads under way at the same time; the others wait for their turn.
@@ -216,7 +217,7 @@ fn write_index(dir: &Path, downloads: &[Download]) -> Result<(), String> {
         file.sync_all()?;
         std::fs::rename(&temporary, index_file(dir))
     };
-    write().map_err(|e: std::io::Error| format!("liste des téléchargements : {e}"))
+    write().map_err(|e: std::io::Error| trf!("liste des téléchargements : {e}", "list of downloads: {e}"))
 }
 
 /// Text received from the server, safe in a file name.
@@ -514,15 +515,19 @@ impl Offline {
     fn download(&self, client: &Client, active: &Active, stem: &str) -> Result<(), String> {
         let Key { server, user_id, item_id, source_id } = &active.key;
         let dir = &self.0.dir;
-        std::fs::create_dir_all(dir).map_err(|e| format!("dossier des téléchargements : {e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| trf!("dossier des téléchargements : {e}", "downloads folder: {e}"))?;
         // the whole record: chapters, tracks, how far it was watched
         let item = client.item(item_id)?;
-        let source = item.media_sources.iter().find(|s| s.id == *source_id).ok_or("cette version n'existe plus")?;
+        let source = item
+            .media_sources
+            .iter()
+            .find(|s| s.id == *source_id)
+            .ok_or(tr("cette version n'existe plus", "this version no longer exists"))?;
         let mut written = Written::default();
         let mut write = |name: String, bytes: &[u8]| {
             let path = dir.join(name);
             written.files.push(path.clone());
-            std::fs::write(&path, bytes).map_err(|e| format!("écriture impossible : {e}"))?;
+            std::fs::write(&path, bytes).map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
             Ok::<_, String>((path, bytes.len() as u64))
         };
 
@@ -553,7 +558,8 @@ impl Offline {
 
         let part = dir.join(format!("{stem}.part"));
         written.files.push(part.clone());
-        let mut file = std::fs::File::create(&part).map_err(|e| format!("écriture impossible : {e}"))?;
+        let mut file =
+            std::fs::File::create(&part).map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
         let progress = |received: u64, total: Option<u64>| {
             active.received.store(received, Ordering::Relaxed);
             if let Some(t) = total {
@@ -561,7 +567,7 @@ impl Offline {
             }
         };
         size_bytes += client.download(item_id, source_id, &mut file, &progress, &active.cancel)?;
-        file.sync_all().map_err(|e| format!("écriture impossible : {e}"))?;
+        file.sync_all().map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
         drop(file);
 
         let data = item.user_data.clone().unwrap_or_default();
@@ -584,9 +590,10 @@ impl Offline {
         // from here on, nothing can be cancelled halfway: `cancel` needs the state too
         let mut state = self.state();
         if active.cancelled() {
-            return Err("téléchargement annulé".into());
+            return Err(tr("téléchargement annulé", "download canceled").into());
         }
-        std::fs::rename(&part, &download.file_path).map_err(|e| format!("écriture impossible : {e}"))?;
+        std::fs::rename(&part, &download.file_path)
+            .map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
         written.files.push(download.file_path.clone());
         self.change(&mut state, |list| {
             // watched here before, and deleted since: the server still has to be told
@@ -611,7 +618,7 @@ impl Offline {
         for f in d.files() {
             match std::fs::remove_file(f) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("suppression impossible : {e}"));
+                    return Err(trf!("suppression impossible : {e}", "could not delete: {e}"));
                 }
                 _ => {}
             }

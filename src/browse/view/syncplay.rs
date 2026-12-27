@@ -5,6 +5,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, s
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
 use crate::browse::{BrowseEvent, Browser};
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::SyncPlayGroup;
 use crate::ui::theme::{ERR, LINE, S1, S3, T2, c};
@@ -13,10 +14,10 @@ use crate::ui::widgets::{Btn, button, mini_spinner, tag};
 /// What a group is doing, in words.
 fn state_label(group: &SyncPlayGroup) -> &'static str {
     match group.state.as_str() {
-        "Playing" => "Lecture en cours",
-        "Paused" => "En pause",
-        "Waiting" => "En attente des participants",
-        _ => "Rien en lecture",
+        "Playing" => tr("Lecture en cours", "Playing"),
+        "Paused" => tr("En pause", "Paused"),
+        "Waiting" => tr("En attente des participants", "Waiting for participants"),
+        _ => tr("Rien en lecture", "Nothing playing"),
     }
 }
 
@@ -65,9 +66,10 @@ impl Browser {
                 .flex()
                 .flex_col()
                 .child(page_title("SyncPlay"))
-                .child(div().mt_1().text_color(secondary()).child(
+                .child(div().mt_1().text_color(secondary()).child(tr(
                     "Regarde une vidéo à plusieurs : lecture, pause et avancement sont les mêmes pour tout le groupe.",
-                ))
+                    "Watch a video together: playback, pause and position are the same for the whole group.",
+                )))
                 .children(
                     self.groups.error.clone().map(|e| div().mt_4().text_color(c(ERR)).text_size(px(13.)).child(e)),
                 )
@@ -84,18 +86,21 @@ impl Browser {
             .gap_4()
             .child(
                 div().flex().items_center().gap_4().child(heading(group, state_label(group).into())).child(
-                    button("leave-group", Btn::Secondary, Some(Icon::Close), "Quitter le groupe")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowseEvent::LeaveGroup))),
+                    button(
+                        "leave-group",
+                        Btn::Secondary,
+                        Some(Icon::Close),
+                        tr("Quitter le groupe", "Leave the group"),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowseEvent::LeaveGroup))),
                 ),
             )
             .child(section_title(format!("Participants · {}", group.participants.len())))
             .child(div().flex().flex_wrap().gap_2().children(group.participants.iter().map(|p| tag(p.clone()))))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(discreet())
-                    .child("Lance un film ou un épisode du catalogue : il démarre chez tout le monde."),
-            )
+            .child(div().text_size(px(13.)).text_color(discreet()).child(tr(
+                "Lance un film ou un épisode du catalogue : il démarre chez tout le monde.",
+                "Start a movie or an episode from the catalog: it starts for everyone.",
+            )))
             .into_any_element()
     }
 
@@ -108,7 +113,7 @@ impl Browser {
                 vec![
                     div()
                         .text_color(discreet())
-                        .child("Aucun groupe sur le serveur pour l'instant.")
+                        .child(tr("Aucun groupe sur le serveur pour l'instant.", "No group on the server for now."))
                         .into_any_element(),
                 ]
             }
@@ -123,9 +128,14 @@ impl Browser {
                         .gap_4()
                         .child(heading(g, detail))
                         .child(
-                            button(SharedString::from(format!("join-{id}")), Btn::Secondary, None, "Rejoindre")
-                                .when(joining, |d| d.opacity(0.38))
-                                .on_click(cx.listener(move |this, _, _, cx| this.join_group(id.clone(), cx))),
+                            button(
+                                SharedString::from(format!("join-{id}")),
+                                Btn::Secondary,
+                                None,
+                                tr("Rejoindre", "Join"),
+                            )
+                            .when(joining, |d| d.opacity(0.38))
+                            .on_click(cx.listener(move |this, _, _, cx| this.join_group(id.clone(), cx))),
                         )
                         .into_any_element()
                 })
@@ -141,13 +151,18 @@ impl Browser {
                     .items_center()
                     .gap_3()
                     .child(
-                        button("create-group", Btn::Primary, Some(Icon::Users), "Créer un groupe")
-                            .when(joining, |d| d.opacity(0.38))
-                            .on_click(cx.listener(|this, _, _, cx| this.create_group(cx))),
+                        button(
+                            "create-group",
+                            Btn::Primary,
+                            Some(Icon::Users),
+                            tr("Créer un groupe", "Create a group"),
+                        )
+                        .when(joining, |d| d.opacity(0.38))
+                        .on_click(cx.listener(|this, _, _, cx| this.create_group(cx))),
                     )
                     .when(joining, |d| d.child(mini_spinner("group-joining"))),
             )
-            .child(div().mt_8().mb_3().child(section_title("Groupes ouverts")))
+            .child(div().mt_8().mb_3().child(section_title(tr("Groupes ouverts", "Open groups"))))
             .child(div().flex().flex_col().gap_2().children(list))
             .into_any_element()
     }

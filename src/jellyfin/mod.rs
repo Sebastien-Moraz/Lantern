@@ -15,6 +15,7 @@ pub mod pending;
 pub mod syncplay;
 pub mod tracks;
 
+use crate::i18n::{Text, tr};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
@@ -172,7 +173,9 @@ pub struct Client(Arc<Inner>);
 pub type Result<T> = std::result::Result<T, String>;
 
 /// Text of 401 errors: the session is no longer valid (token revoked or expired).
-pub const UNAUTHORIZED: &str = "session expirée ou révoquée";
+const UNAUTHORIZED: Text = Text::new("session expirée ou révoquée", "session expired or revoked");
+/// Text of the other HTTP errors, before their code.
+const HTTP_ERROR: Text = Text::new("erreur HTTP", "HTTP error");
 
 /// Longest a single request of a download lasts: a connection gone silent is noticed by then,
 /// and the download goes on from where it was with another request.
@@ -195,7 +198,12 @@ fn content_range(header: &str) -> Option<(u64, u64)> {
 
 /// Does the error indicate a session that is no longer valid?
 pub fn is_unauthorized(e: &str) -> bool {
-    e.contains(UNAUTHORIZED)
+    UNAUTHORIZED.any(|text| e.contains(text))
+}
+
+/// Does the error say that the account lacks a right (403)?
+pub fn is_forbidden(e: &str) -> bool {
+    HTTP_ERROR.any(|text| e.contains(&format!("{text} 403")))
 }
 
 impl Client {
@@ -248,9 +256,11 @@ impl Client {
         let body = resp.body_mut().read_to_string().unwrap_or_default();
         let detail: String = body.chars().take(200).collect();
         Err(match code {
-            401 => format!("{what} : {UNAUTHORIZED}"),
-            _ if detail.trim().is_empty() => format!("{what} : erreur HTTP {code}"),
-            _ => format!("{what} : erreur HTTP {code} — {}", detail.trim()),
+            401 => trf!("{what} : {}", "{what}: {}", UNAUTHORIZED.get()),
+            _ if detail.trim().is_empty() => trf!("{what} : {} {code}", "{what}: {} {code}", HTTP_ERROR.get()),
+            _ => {
+                trf!("{what} : {} {code} — {}", "{what}: {} {code} — {}", HTTP_ERROR.get(), detail.trim())
+            }
         })
     }
 
@@ -259,11 +269,11 @@ impl Client {
         for (k, v) in query {
             req = req.query(*k, *v);
         }
-        let mut resp = req.call().map_err(|e| format!("{path} : {e}"))?;
+        let mut resp = req.call().map_err(|e| trf!("{path} : {e}", "{path}: {e}"))?;
         Self::check(&mut resp, path)?;
         // (10 MB by default: too little for the files of many films)
         let body = resp.body_mut().with_config().limit(64 << 20);
-        body.read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
+        body.read_json().map_err(|e| trf!("{path} : réponse illisible ({e})", "{path}: unreadable answer ({e})"))
     }
 
     fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
@@ -273,9 +283,11 @@ impl Client {
             .post(self.url(path))
             .header("Authorization", self.auth_header())
             .send_json(body)
-            .map_err(|e| format!("{path} : {e}"))?;
+            .map_err(|e| trf!("{path} : {e}", "{path}: {e}"))?;
         Self::check(&mut resp, path)?;
-        resp.body_mut().read_json().map_err(|e| format!("{path} : réponse illisible ({e})"))
+        resp.body_mut()
+            .read_json()
+            .map_err(|e| trf!("{path} : réponse illisible ({e})", "{path}: unreadable answer ({e})"))
     }
 
     /// POST with no response expected.
@@ -285,7 +297,7 @@ impl Client {
             Some(b) => req.send_json(b),
             None => req.send_empty(),
         }
-        .map_err(|e| format!("{path} : {e}"))?;
+        .map_err(|e| trf!("{path} : {e}", "{path}: {e}"))?;
         Self::check(&mut resp, path)
     }
 
@@ -521,12 +533,12 @@ impl Client {
         if types == "Series" {
             for (name, wanted) in TAG_GENRES {
                 let present = tags.iter().any(|t| wanted.iter().any(|w| t.eq_ignore_ascii_case(w)));
-                if present && !genres.iter().any(|g| g == name) {
-                    genres.push(name.to_string());
+                if present && !genres.iter().any(|g| name.is(g)) {
+                    genres.push(name.fr.to_string());
                 }
             }
             // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
-            genres.sort_by_key(|g| g.to_lowercase().replace(['é', 'è', 'ê'], "e"));
+            genres.sort_by_key(|g| genre_label(g).to_lowercase().replace(['é', 'è', 'ê'], "e"));
         }
         Ok(QueryFilters { genres, tags, years })
     }
@@ -652,7 +664,7 @@ impl Client {
 
     pub fn set_played(&self, item_id: &str, played: bool) -> Result<()> {
         let path = format!("/UserPlayedItems/{item_id}?userId={}", self.user());
-        if played { self.post(&path, None) } else { self.delete(&path, "non vu") }
+        if played { self.post(&path, None) } else { self.delete(&path, tr("non vu", "unwatched")) }
     }
 
     /// Adds an item to the user's favorites, or removes it.
@@ -783,10 +795,10 @@ impl Client {
     ) -> std::result::Result<(), Interrupted> {
         use std::io::{Read, Seek, Write};
         let stopped = || match stop.load(std::sync::atomic::Ordering::Relaxed) {
-            true => Err(Interrupted::Fatal("téléchargement annulé".into())),
+            true => Err(Interrupted::Fatal(tr("téléchargement annulé", "download canceled").into())),
             false => Ok(()),
         };
-        let disk = |e: std::io::Error| Interrupted::Fatal(format!("écriture impossible : {e}"));
+        let disk = |e: std::io::Error| Interrupted::Fatal(trf!("écriture impossible : {e}", "could not write: {e}"));
         stopped()?;
         let mut req = self
             .0
@@ -802,14 +814,22 @@ impl Client {
         }
         let mut resp = req.call().map_err(|e| Interrupted::Cut(e.to_string()))?;
         let code = resp.status().as_u16();
-        Self::check(&mut resp, "téléchargement").map_err(|e| match code {
+        Self::check(&mut resp, tr("téléchargement", "download")).map_err(|e| match code {
             400..500 => Interrupted::Fatal(e),
             _ => Interrupted::Cut(e),
         })?;
         let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
         let size = if code == 206 {
             let range = header("Content-Range").and_then(content_range).filter(|(start, _)| *start == *done);
-            Some(range.ok_or_else(|| Interrupted::Fatal("réponse inattendue du serveur".into()))?.1)
+            Some(
+                range
+                    .ok_or_else(|| {
+                        Interrupted::Fatal(
+                            tr("réponse inattendue du serveur", "unexpected answer from the server").into(),
+                        )
+                    })?
+                    .1,
+            )
         } else {
             // the whole file (also from a server that ignores the range): from the start
             *done = 0;
@@ -817,7 +837,9 @@ impl Client {
             header("Content-Length").and_then(|v| v.parse().ok())
         };
         if total.is_some() && size.is_some() && *total != size {
-            return Err(Interrupted::Fatal("le fichier a changé sur le serveur".into()));
+            return Err(Interrupted::Fatal(
+                tr("le fichier a changé sur le serveur", "the file has changed on the server").into(),
+            ));
         }
         *total = size.or(*total);
         progress(*done, *total);
@@ -834,8 +856,12 @@ impl Client {
             progress(*done, *total);
         }
         match *total {
-            Some(t) if *done < t => Err(Interrupted::Cut("connexion au serveur interrompue".into())),
-            Some(t) if *done > t => Err(Interrupted::Fatal("réponse inattendue du serveur".into())),
+            Some(t) if *done < t => {
+                Err(Interrupted::Cut(tr("connexion au serveur interrompue", "connection to the server lost").into()))
+            }
+            Some(t) if *done > t => {
+                Err(Interrupted::Fatal(tr("réponse inattendue du serveur", "unexpected answer from the server").into()))
+            }
             _ => Ok(()),
         }
     }
@@ -877,9 +903,11 @@ impl Client {
         let body = transcode_body(self.user(), media_source_id, quality, start, audio, burn);
         let path = format!("/Items/{item_id}/PlaybackInfo?userId={}", self.user());
         let info: PlaybackInfo = self.post_json(&path, &body)?;
-        let source = info.media_sources.into_iter().next().ok_or("aucune source")?;
+        let source = info.media_sources.into_iter().next().ok_or(tr("aucune source", "no source"))?;
         if source.transcoding_url.is_none() {
-            return Err("le serveur refuse de transcoder ce fichier".into());
+            return Err(
+                tr("le serveur refuse de transcoder ce fichier", "the server refuses to transcode this file").into()
+            );
         }
         Ok((source, info.play_session_id.unwrap_or_default()))
     }

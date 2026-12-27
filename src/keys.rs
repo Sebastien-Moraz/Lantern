@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{App, KeyBinding, Keystroke, Modifiers};
 
+use crate::i18n::{Text, tr};
 use crate::player;
 
 /// The user's keys, by `Shortcut::key`. A shortcut that is absent has its default keys;
@@ -21,10 +22,21 @@ pub type Table = BTreeMap<Shortcut, Vec<String>>;
 const KEYS: Option<&str> = Some("!TextInput");
 
 /// Fixed keys, shown in the help next to the shortcuts (`Player::on_key`, `Player::escape`).
-pub const FIXED: [(Category, &str, &str); 3] = [
-    (Category::Playback, "< / >", "Ralentir / accélérer la lecture"),
-    (Category::Navigation, "0–9", "Aller à 0–90 % de la vidéo"),
-    (Category::App, "Échap", "Fermer le menu, quitter le plein écran, revenir en arrière"),
+pub const FIXED: [(Category, Text, Text); 3] = [
+    (
+        Category::Playback,
+        Text::same("< / >"),
+        Text::new("Ralentir / accélérer la lecture", "Slow down / speed up playback"),
+    ),
+    (Category::Navigation, Text::same("0–9"), Text::new("Aller à 0–90 % de la vidéo", "Go to 0–90% of the video")),
+    (
+        Category::App,
+        Text::new("Échap", "Esc"),
+        Text::new(
+            "Fermer le menu, quitter le plein écran, revenir en arrière",
+            "Close the menu, leave fullscreen, go back",
+        ),
+    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,10 +52,10 @@ impl Category {
 
     pub fn label(self) -> &'static str {
         match self {
-            Category::Playback => "Lecture",
+            Category::Playback => tr("Lecture", "Playback"),
             Category::Navigation => "Navigation",
-            Category::Audio => "Audio & sous-titres",
-            Category::App => "Affichage & application",
+            Category::Audio => tr("Audio & sous-titres", "Audio & subtitles"),
+            Category::App => tr("Affichage & application", "Display & application"),
         }
     }
 }
@@ -94,23 +106,35 @@ impl Shortcut {
     fn spec(self) -> (&'static str, &'static str, Category, &'static [&'static str]) {
         use Category::*;
         match self {
-            Shortcut::PlayPause => ("play_pause", "Lecture / pause", Playback, &["space", "k"]),
-            Shortcut::SeekBack5 => ("seek_back_5", "Reculer de 5 s", Playback, &["left"]),
-            Shortcut::SeekFwd5 => ("seek_fwd_5", "Avancer de 5 s", Playback, &["right"]),
-            Shortcut::SeekBack10 => ("seek_back_10", "Reculer de 10 s", Playback, &["j"]),
-            Shortcut::SeekFwd10 => ("seek_fwd_10", "Avancer de 10 s", Playback, &["l"]),
-            Shortcut::PrevChapter => ("prev_chapter", "Chapitre précédent", Navigation, &["pageup", "["]),
-            Shortcut::NextChapter => ("next_chapter", "Chapitre suivant", Navigation, &["pagedown", "]"]),
-            Shortcut::SkipSegment => ("skip_segment", "Passer l'intro ou le générique", Navigation, &["s"]),
-            Shortcut::VolumeUp => ("volume_up", "Augmenter le volume", Audio, &["up"]),
-            Shortcut::VolumeDown => ("volume_down", "Baisser le volume", Audio, &["down"]),
-            Shortcut::ToggleMute => ("toggle_mute", "Couper / rétablir le son", Audio, &["m"]),
-            Shortcut::CycleSubs => ("cycle_subs", "Sous-titres suivants", Audio, &["c"]),
-            Shortcut::ToggleFullscreen => ("toggle_fullscreen", "Plein écran", App, &["f", "f11"]),
-            Shortcut::ToggleStats => ("toggle_stats", "Statistiques de lecture", App, &["i"]),
-            Shortcut::ShowHelp => ("show_help", "Aide des raccourcis clavier", App, &["?", "f1"]),
-            Shortcut::CloseMedia => ("close_media", "Fermer la vidéo", App, &["backspace", "ctrl-w"]),
-            Shortcut::Quit => ("quit", "Quitter Lantern", App, &["q", "ctrl-q"]),
+            Shortcut::PlayPause => ("play_pause", tr("Lecture / pause", "Play / pause"), Playback, &["space", "k"]),
+            Shortcut::SeekBack5 => ("seek_back_5", tr("Reculer de 5 s", "Back 5 s"), Playback, &["left"]),
+            Shortcut::SeekFwd5 => ("seek_fwd_5", tr("Avancer de 5 s", "Forward 5 s"), Playback, &["right"]),
+            Shortcut::SeekBack10 => ("seek_back_10", tr("Reculer de 10 s", "Back 10 s"), Playback, &["j"]),
+            Shortcut::SeekFwd10 => ("seek_fwd_10", tr("Avancer de 10 s", "Forward 10 s"), Playback, &["l"]),
+            Shortcut::PrevChapter => {
+                ("prev_chapter", tr("Chapitre précédent", "Previous chapter"), Navigation, &["pageup", "["])
+            }
+            Shortcut::NextChapter => {
+                ("next_chapter", tr("Chapitre suivant", "Next chapter"), Navigation, &["pagedown", "]"])
+            }
+            Shortcut::SkipSegment => {
+                ("skip_segment", tr("Passer l'intro ou le générique", "Skip intro or credits"), Navigation, &["s"])
+            }
+            Shortcut::VolumeUp => ("volume_up", tr("Augmenter le volume", "Volume up"), Audio, &["up"]),
+            Shortcut::VolumeDown => ("volume_down", tr("Baisser le volume", "Volume down"), Audio, &["down"]),
+            Shortcut::ToggleMute => ("toggle_mute", tr("Couper / rétablir le son", "Mute / unmute"), Audio, &["m"]),
+            Shortcut::CycleSubs => ("cycle_subs", tr("Sous-titres suivants", "Next subtitles"), Audio, &["c"]),
+            Shortcut::ToggleFullscreen => ("toggle_fullscreen", tr("Plein écran", "Fullscreen"), App, &["f", "f11"]),
+            Shortcut::ToggleStats => {
+                ("toggle_stats", tr("Statistiques de lecture", "Playback statistics"), App, &["i"])
+            }
+            Shortcut::ShowHelp => {
+                ("show_help", tr("Aide des raccourcis clavier", "Keyboard shortcuts help"), App, &["?", "f1"])
+            }
+            Shortcut::CloseMedia => {
+                ("close_media", tr("Fermer la vidéo", "Close the video"), App, &["backspace", "ctrl-w"])
+            }
+            Shortcut::Quit => ("quit", tr("Quitter Lantern", "Quit Lantern"), App, &["q", "ctrl-q"]),
         }
     }
 
@@ -311,7 +335,7 @@ pub fn format(key: &str) -> String {
     for (on, name) in [
         (m.control, "Ctrl+"),
         (m.alt, "Alt+"),
-        (m.shift, "Maj+"),
+        (m.shift, tr("Maj+", "Shift+")),
         (m.platform, if cfg!(windows) { "Win+" } else { "Super+" }),
         (m.function, "Fn+"),
     ] {
@@ -320,21 +344,21 @@ pub fn format(key: &str) -> String {
         }
     }
     out.push_str(match k.key.as_str() {
-        "space" => "Espace",
+        "space" => tr("Espace", "Space"),
         "left" => "←",
         "right" => "→",
         "up" => "↑",
         "down" => "↓",
-        "pageup" => "Page préc.",
-        "pagedown" => "Page suiv.",
-        "home" => "Début",
-        "end" => "Fin",
-        "insert" => "Inser",
-        "delete" => "Suppr",
-        "backspace" => "Retour arrière",
-        "enter" => "Entrée",
+        "pageup" => tr("Page préc.", "Page Up"),
+        "pagedown" => tr("Page suiv.", "Page Down"),
+        "home" => tr("Début", "Home"),
+        "end" => tr("Fin", "End"),
+        "insert" => tr("Inser", "Insert"),
+        "delete" => tr("Suppr", "Delete"),
+        "backspace" => tr("Retour arrière", "Backspace"),
+        "enter" => tr("Entrée", "Enter"),
         "tab" => "Tab",
-        "escape" => "Échap",
+        "escape" => tr("Échap", "Esc"),
         other => {
             let mut chars = other.chars();
             out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
@@ -348,6 +372,7 @@ pub fn format(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{UiLang, tests::with_lang};
     use crate::prefs::Prefs;
     use gpui::{KeyContext, Keymap};
 
@@ -451,6 +476,16 @@ mod tests {
         ] {
             assert_eq!(format(key), shown);
         }
+    }
+
+    #[test]
+    fn keys_and_shortcuts_are_shown_in_english() {
+        with_lang(UiLang::English, || {
+            let shown = ["space", "ctrl-shift-x", "pageup", "escape"].map(format);
+            assert_eq!(shown, ["Space", "Ctrl+Shift+X", "Page Up", "Esc"]);
+            assert_eq!(Shortcut::PlayPause.label(), "Play / pause");
+            assert_eq!(Category::Audio.label(), "Audio & subtitles");
+        });
     }
 
     #[test]

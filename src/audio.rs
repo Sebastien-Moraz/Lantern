@@ -13,6 +13,7 @@
 //! spatialised sound is as loud as the plain stereo mix, the night mode brings the
 //! loudness range from about 18 LU down to 7.
 
+use crate::i18n::tr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,14 @@ pub enum Output {
 }
 
 impl Output {
-    pub const ALL: [(Output, &'static str); 2] = [(Output::Speakers, "Enceintes"), (Output::Headphones, "Casque")];
+    pub const ALL: [Output; 2] = [Output::Speakers, Output::Headphones];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Output::Speakers => tr("Enceintes", "Speakers"),
+            Output::Headphones => tr("Casque", "Headphones"),
+        }
+    }
 }
 
 /// The "Son" setting, kept in the preferences.
@@ -45,16 +53,16 @@ impl Sound {
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
         if self.output == Output::Headphones {
-            parts.push("Casque");
+            parts.push(tr("Casque", "Headphones"));
         }
         if self.dialogue {
-            parts.push("dialogues");
+            parts.push(tr("dialogues", "dialogue"));
         }
         if self.night {
-            parts.push("nuit");
+            parts.push(tr("nuit", "night"));
         }
         if self.normalize {
-            parts.push("normalisé");
+            parts.push(tr("normalisé", "normalized"));
         }
         if parts.is_empty() { "Normal".into() } else { parts.join(" · ") }
     }

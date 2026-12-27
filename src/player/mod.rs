@@ -227,7 +227,7 @@ impl Player {
             parent,
         ) {
             Ok(m) => (Some(Arc::new(m)), None),
-            Err(e) => (None, Some(format!("Impossible de démarrer mpv : {e}").into())),
+            Err(e) => (None, Some(trf!("Impossible de démarrer mpv : {e}", "Could not start mpv: {e}").into())),
         };
 
         let desktop = mpv.clone().map(desktop::Desktop::start);
@@ -569,8 +569,9 @@ impl Player {
                 self.ended_naturally = true;
             } else {
                 self.playback_failed(
-                    format!(
+                    trf!(
                         "La lecture s'est arrêtée à {} sur {} : la connexion au serveur a sans doute été perdue.",
+                        "Playback stopped at {} of {}: the connection to the server was probably lost.",
                         crate::ui::format::fmt_time(pos),
                         crate::ui::format::fmt_time(duration)
                     ),
@@ -686,19 +687,19 @@ impl Player {
     /// resume (local files), shaders, fullscreen, statistics.
     /// `category`: kind of video, which picks the shader chain.
     pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, category: shaders::Category, window: &mut Window) {
-        use crate::prefs::SubPref;
+        use crate::prefs::SubMode;
         // a field of the catalogue (server address, search) no longer on screen would keep the keys
         window.focus(&self.focus);
         let p = crate::prefs::get();
-        m.set_string("alang", p.audio_lang.mpv_alang());
-        let (slang, sid, fallback, forced) = match p.subtitles {
-            SubPref::None => ("fr,fre,fra,en,eng", "no", "default", "yes"),
-            SubPref::French => ("fr,fre,fra,en,eng", "auto", "default", "yes"),
-            SubPref::English => ("en,eng,fr,fre,fra", "auto", "default", "yes"),
+        let alang = p.audio_lang.mpv_alang();
+        m.set_string("alang", &alang);
+        let (slang, sid, fallback, forced) = match p.subtitles.mode {
+            SubMode::Off => (p.subtitles.mpv_slang(), "no", "default", "yes"),
+            SubMode::Auto | SubMode::Full => (p.subtitles.mpv_slang(), "auto", "default", "yes"),
             // only the translated passages ("forced" track) in the audio language
-            SubPref::ForcedOnly => (p.audio_lang.mpv_alang(), "auto", "no", "always"),
+            SubMode::ForcedOnly => (alang, "auto", "no", "always"),
         };
-        m.set_string("slang", slang);
+        m.set_string("slang", &slang);
         m.set_string("sid", sid);
         m.set_string("subs-fallback", fallback);
         m.set_string("subs-fallback-forced", forced);

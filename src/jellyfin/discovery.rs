@@ -4,6 +4,7 @@
 //! on port 7359; each server replies with a small JSON (its name, its address).
 //! Nothing leaves the local network: broadcasts do not cross routers.
 
+use crate::i18n::tr;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -68,11 +69,12 @@ fn broadcast_addresses() -> Vec<Ipv4Addr> {
 
 /// Queries the local network and waits for replies for `wait`.
 pub fn discover(wait: Duration) -> Result<Vec<Found>, String> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("Réseau indisponible : {e}"))?;
-    socket.set_broadcast(true).map_err(|e| format!("Réseau indisponible : {e}"))?;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|e| trf!("Réseau indisponible : {e}", "Network unavailable: {e}"))?;
+    socket.set_broadcast(true).map_err(|e| trf!("Réseau indisponible : {e}", "Network unavailable: {e}"))?;
     let sent = broadcast_addresses().into_iter().filter(|ip| socket.send_to(QUESTION, (*ip, PORT)).is_ok()).count();
     if sent == 0 {
-        return Err("Aucun réseau local où chercher.".into());
+        return Err(tr("Aucun réseau local où chercher.", "No local network to search.").into());
     }
     let end = Instant::now() + wait;
     let mut found: Vec<(String, Found)> = Vec::new();

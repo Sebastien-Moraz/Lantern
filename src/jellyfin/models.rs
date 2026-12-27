@@ -1,6 +1,7 @@
 //! Objects returned by the Jellyfin API (only the fields in use).
 //! Jellyfin writes its fields in PascalCase; missing ones take their default value.
 
+use crate::i18n::{Text, decimal};
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -114,7 +115,7 @@ impl MediaSource {
         let resolution = self.resolution_label().filter(|_| known);
         let codec = self.video().and_then(|v| v.codec.as_ref()).map(|c| c.to_uppercase());
         let video = [resolution, codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let size = self.size.filter(|s| *s > 0).map(|s| format!("{:.1} Go", s as f64 / 1e9).replace('.', ","));
+        let size = self.size.filter(|s| *s > 0).map(|s| decimal(trf!("{:.1} Go", "{:.1} GB", s as f64 / 1e9)));
         [Some(video), size].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
     }
 }
@@ -292,7 +293,7 @@ pub fn previous_chapter(chapters: &[Chapter], pos: f64) -> Option<usize> {
 /// Name of the chapter `index`, "Chapitre 3" if it has none.
 pub fn chapter_label(chapters: &[Chapter], index: usize) -> String {
     let name = chapters.get(index).and_then(|c| c.name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
-    name.map_or_else(|| format!("Chapitre {}", index + 1), str::to_string)
+    name.map_or_else(|| trf!("Chapitre {}", "Chapter {}", index + 1), str::to_string)
 }
 
 /// A catalogue item: library, film, series, season, episode, folder…
@@ -486,7 +487,11 @@ fn decade_years(decade: i32) -> std::ops::RangeInclusive<i32> {
 
 /// "Années 2010", "Avant 1980".
 pub fn decade_label(decade: i32) -> String {
-    if decade == BEFORE_DECADES { format!("Avant {FIRST_DECADE}") } else { format!("Années {decade}") }
+    if decade == BEFORE_DECADES {
+        trf!("Avant {FIRST_DECADE}", "Before {FIRST_DECADE}")
+    } else {
+        trf!("Années {decade}", "{decade}s")
+    }
 }
 
 impl QueryFilters {
@@ -505,25 +510,31 @@ impl QueryFilters {
 }
 
 /// Genres TMDB does not offer for series (it has no "Romance", for instance), rebuilt
-/// from their tags: shown name, then the tags that put a series in it.
-pub const TAG_GENRES: &[(&str, &[&str])] = &[
-    ("Romance", &["romance", "romcom", "high school romance", "adult romance"]),
-    ("Tranche de vie", &["slice of life"]),
-    ("École", &["school", "school life", "high school", "japanese high school", "middle school"]),
-    ("Fantasy", &["fantasy", "magic", "fantasy world", "witch", "elves"]),
-    ("Isekai", &["isekai", "parallel world", "another world", "reincarnation"]),
-    ("Surnaturel", &["supernatural"]),
-    ("Super-héros", &["superhero", "super power"]),
-    ("Policier", &["crime investigation", "police procedural", "fbi"]),
-    ("Médical", &["medical", "medical drama", "hospital"]),
-    ("Historique", &["historical", "historical drama"]),
-    ("Post-apocalyptique", &["post-apocalyptic future", "dystopia"]),
-    ("Musique", &["music"]),
+/// from their tags: shown name (the French one identifies it in the queries), then the tags
+/// that put a series in it.
+pub const TAG_GENRES: &[(Text, &[&str])] = &[
+    (Text::same("Romance"), &["romance", "romcom", "high school romance", "adult romance"]),
+    (Text::new("Tranche de vie", "Slice of life"), &["slice of life"]),
+    (Text::new("École", "School"), &["school", "school life", "high school", "japanese high school", "middle school"]),
+    (Text::same("Fantasy"), &["fantasy", "magic", "fantasy world", "witch", "elves"]),
+    (Text::same("Isekai"), &["isekai", "parallel world", "another world", "reincarnation"]),
+    (Text::new("Surnaturel", "Supernatural"), &["supernatural"]),
+    (Text::new("Super-héros", "Superheroes"), &["superhero", "super power"]),
+    (Text::new("Policier", "Crime"), &["crime investigation", "police procedural", "fbi"]),
+    (Text::new("Médical", "Medical"), &["medical", "medical drama", "hospital"]),
+    (Text::new("Historique", "Historical"), &["historical", "historical drama"]),
+    (Text::new("Post-apocalyptique", "Post-apocalyptic"), &["post-apocalyptic future", "dystopia"]),
+    (Text::new("Musique", "Music"), &["music"]),
 ];
 
 /// Tags behind a genre rebuilt from tags, if `genre` is one.
 pub fn tag_genre(genre: &str) -> Option<&'static [&'static str]> {
-    TAG_GENRES.iter().find(|(name, _)| *name == genre).map(|(_, tags)| *tags)
+    TAG_GENRES.iter().find(|(name, _)| name.fr == genre).map(|(_, tags)| *tags)
+}
+
+/// Shown name of a genre: the server's own ones are left as they are.
+pub fn genre_label(genre: &str) -> &str {
+    TAG_GENRES.iter().find(|(name, _)| name.fr == genre).map_or(genre, |(name, _)| name.get())
 }
 
 /// Sort order of a library.

@@ -6,45 +6,185 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, UiLang, tr};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum AudioLang {
     #[default]
     French,
-    Japanese,
     English,
+    Japanese,
+    Spanish,
+    German,
+    Italian,
+    Portuguese,
+    Korean,
+    /// No language in particular: the track the file puts forward.
+    Original,
 }
 
 impl AudioLang {
-    pub const ALL: [(AudioLang, &'static str); 3] =
-        [(AudioLang::French, "Français"), (AudioLang::Japanese, "Japonais"), (AudioLang::English, "Anglais")];
+    pub const ALL: [AudioLang; 9] = [
+        AudioLang::French,
+        AudioLang::English,
+        AudioLang::Japanese,
+        AudioLang::Spanish,
+        AudioLang::German,
+        AudioLang::Italian,
+        AudioLang::Portuguese,
+        AudioLang::Korean,
+        AudioLang::Original,
+    ];
 
-    /// mpv's `alang` list: the chosen language first, then the others.
-    pub fn mpv_alang(self) -> &'static str {
+    /// The languages proper (all but `Original`), offered for the subtitles.
+    pub fn spoken() -> impl Iterator<Item = AudioLang> {
+        Self::ALL.into_iter().filter(|l| *l != AudioLang::Original)
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
-            AudioLang::French => "fr,fre,fra,ja,jpn,en,eng",
-            AudioLang::Japanese => "ja,jpn,fr,fre,fra,en,eng",
-            AudioLang::English => "en,eng,fr,fre,fra,ja,jpn",
+            AudioLang::French => tr("Français", "French"),
+            AudioLang::English => tr("Anglais", "English"),
+            AudioLang::Japanese => tr("Japonais", "Japanese"),
+            AudioLang::Spanish => tr("Espagnol", "Spanish"),
+            AudioLang::German => tr("Allemand", "German"),
+            AudioLang::Italian => tr("Italien", "Italian"),
+            AudioLang::Portuguese => tr("Portugais", "Portuguese"),
+            AudioLang::Korean => tr("Coréen", "Korean"),
+            AudioLang::Original => tr("Originale", "Original"),
+        }
+    }
+
+    /// ISO 639 codes, as mpv wants them.
+    fn codes(self) -> &'static str {
+        match self {
+            AudioLang::French => "fr,fre,fra",
+            AudioLang::English => "en,eng",
+            AudioLang::Japanese => "ja,jpn",
+            AudioLang::Spanish => "es,spa",
+            AudioLang::German => "de,ger,deu",
+            AudioLang::Italian => "it,ita",
+            AudioLang::Portuguese => "pt,por",
+            AudioLang::Korean => "ko,kor",
+            AudioLang::Original => "",
+        }
+    }
+
+    /// mpv's `alang` list: the chosen language first, then the usual ones. Empty for
+    /// `Original`: mpv then takes the default track of the file.
+    pub fn mpv_alang(self) -> String {
+        match self {
+            AudioLang::Original => String::new(),
+            l => code_list(&[l, AudioLang::French, AudioLang::Japanese, AudioLang::English]),
         }
     }
 }
 
+/// Codes of these languages, each language only once.
+fn code_list(langs: &[AudioLang]) -> String {
+    let mut codes: Vec<&str> = Vec::new();
+    for l in langs {
+        if !l.codes().is_empty() && !codes.contains(&l.codes()) {
+            codes.push(l.codes());
+        }
+    }
+    codes.join(",")
+}
+
+/// When subtitles are shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
-pub enum SubPref {
-    None,
+pub enum SubMode {
+    /// Full ones, or only the translated passages if the audio is already in that language.
     #[default]
-    French,
+    Auto,
+    /// Full ones, whatever the audio.
+    Full,
     /// Only "forced" subtitles (passages in another language).
+    ForcedOnly,
+    Off,
+}
+
+impl SubMode {
+    pub const ALL: [SubMode; 4] = [SubMode::Auto, SubMode::Full, SubMode::ForcedOnly, SubMode::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubMode::Auto => tr("Automatiques", "Automatic"),
+            SubMode::Full => tr("Complets", "Full"),
+            SubMode::ForcedOnly => tr("Forcés seuls", "Forced only"),
+            SubMode::Off => tr("Aucun", "None"),
+        }
+    }
+
+    /// Does the language chosen for the subtitles matter?
+    pub fn uses_lang(self) -> bool {
+        match self {
+            SubMode::Auto | SubMode::Full => true,
+            // (the forced ones are those of the language heard)
+            SubMode::ForcedOnly | SubMode::Off => false,
+        }
+    }
+}
+
+/// Subtitles wanted: when, and in which language.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(from = "SavedSubPref")]
+pub struct SubPref {
+    pub mode: SubMode,
+    pub lang: AudioLang,
+}
+
+/// What prefs.json may hold for the subtitles.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedSubPref {
+    /// Versions up to 0.2.0: a single word for the mode and the language.
+    Word(OldSubPref),
+    Full {
+        #[serde(default)]
+        mode: SubMode,
+        #[serde(default)]
+        lang: AudioLang,
+    },
+}
+
+#[derive(Deserialize)]
+enum OldSubPref {
+    None,
+    French,
     ForcedOnly,
     English,
 }
 
+impl From<SavedSubPref> for SubPref {
+    fn from(saved: SavedSubPref) -> Self {
+        let (mode, lang) = match saved {
+            SavedSubPref::Full { mode, lang } => (mode, lang),
+            SavedSubPref::Word(OldSubPref::None) => (SubMode::Off, AudioLang::French),
+            SavedSubPref::Word(OldSubPref::French) => (SubMode::Auto, AudioLang::French),
+            SavedSubPref::Word(OldSubPref::ForcedOnly) => (SubMode::ForcedOnly, AudioLang::French),
+            SavedSubPref::Word(OldSubPref::English) => (SubMode::Auto, AudioLang::English),
+        };
+        SubPref { mode, lang }
+    }
+}
+
 impl SubPref {
-    pub const ALL: [(SubPref, &'static str); 4] = [
-        (SubPref::None, "Aucun"),
-        (SubPref::French, "Français"),
-        (SubPref::ForcedOnly, "Forcés seuls"),
-        (SubPref::English, "Anglais"),
-    ];
+    /// Languages of full subtitles to take when there are none in the chosen one.
+    pub fn fallbacks(self) -> &'static [AudioLang] {
+        match self.lang {
+            AudioLang::French => &[AudioLang::English],
+            AudioLang::English => &[AudioLang::French],
+            _ => &[AudioLang::English, AudioLang::French],
+        }
+    }
+
+    /// mpv's `slang` list.
+    pub fn mpv_slang(self) -> String {
+        let mut langs = vec![self.lang];
+        langs.extend(self.fallbacks());
+        code_list(&langs)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -56,22 +196,33 @@ pub enum StartPage {
 }
 
 impl StartPage {
-    pub const ALL: [(StartPage, &'static str); 3] = [
-        (StartPage::Home, "Accueil"),
-        (StartPage::LastLibrary, "Dernière bibliothèque"),
-        (StartPage::Local, "Fichiers locaux"),
-    ];
+    pub const ALL: [StartPage; 3] = [StartPage::Home, StartPage::LastLibrary, StartPage::Local];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StartPage::Home => tr("Accueil", "Home"),
+            StartPage::LastLibrary => tr("Dernière bibliothèque", "Last library"),
+            StartPage::Local => tr("Fichiers locaux", "Local files"),
+        }
+    }
 }
 
 /// Accent colors on offer (the first one is the default).
 pub const ACCENTS: [u32; 7] = [0x3FD0F2, 0xE50914, 0xFF7A3D, 0xC8F03C, 0xA78BFA, 0xFF6FB5, 0xF3F5F7];
 
 /// Control-hiding delays on offer (ms).
-pub const HIDE_DELAYS: [(u32, &str); 3] = [(1500, "1,5 s"), (3000, "3 s"), (5000, "5 s")];
+pub const HIDE_DELAYS: [u32; 3] = [1500, 3000, 5000];
+
+/// "1,5 s" / "3 s".
+pub fn fmt_delay(ms: u32) -> String {
+    i18n::decimal(format!("{} s", f64::from(ms) / 1000.))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    /// Language of the interface.
+    pub ui_lang: UiLang,
     /// Player color (progress bar, main button, selection).
     pub accent: u32,
     pub audio_lang: AudioLang,
@@ -98,9 +249,10 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            ui_lang: UiLang::French,
             accent: ACCENTS[0],
             audio_lang: AudioLang::French,
-            subtitles: SubPref::French,
+            subtitles: SubPref::default(),
             speed: 1.,
             resume: true,
             auto_skip_intro: false,
@@ -143,6 +295,13 @@ pub fn sound() -> crate::audio::Sound {
     }
 }
 
+/// Language of the interface alone (read for every text shown).
+#[cfg_attr(test, allow(dead_code))]
+pub fn ui_lang() -> UiLang {
+    let known = PREFS.read().unwrap().as_ref().map(|p| p.ui_lang);
+    known.unwrap_or_else(|| get().ui_lang)
+}
+
 /// Modifies the preferences, saves them and applies the accent color.
 pub fn update(change: impl FnOnce(&mut Prefs)) -> Prefs {
     let mut p = get();
@@ -158,11 +317,11 @@ pub fn update(change: impl FnOnce(&mut Prefs)) -> Prefs {
     p
 }
 
-/// Default values (the last library is kept).
+/// Default values (the last library and the language of the interface are kept).
 pub fn reset() -> Prefs {
     update(|p| {
         let last = p.last_library.take();
-        *p = Prefs { last_library: last, ..Prefs::default() };
+        *p = Prefs { last_library: last, ui_lang: p.ui_lang, ..Prefs::default() };
     })
 }
 
@@ -170,5 +329,77 @@ pub fn reset() -> Prefs {
 pub fn fmt_speed(s: f64) -> String {
     let t = format!("{s:.2}");
     let t = t.trim_end_matches('0').trim_end_matches('.');
-    format!("{}×", t.replace('.', ","))
+    format!("{}×", i18n::decimal(t.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::tests::with_lang;
+
+    fn read(json: &str) -> Prefs {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_file_of_an_older_version_is_read_whole() {
+        for (word, mode, lang) in [
+            ("None", SubMode::Off, AudioLang::French),
+            ("French", SubMode::Auto, AudioLang::French),
+            ("ForcedOnly", SubMode::ForcedOnly, AudioLang::French),
+            ("English", SubMode::Auto, AudioLang::English),
+        ] {
+            let p = read(&format!(
+                r#"{{"accent": 15010068, "audio_lang": "Japanese", "subtitles": "{word}", "speed": 1.5,
+                    "resume": false, "start_page": "Local", "last_library": "abc"}}"#
+            ));
+            assert_eq!(p.subtitles, SubPref { mode, lang }, "{word}");
+            assert_eq!((p.accent, p.audio_lang, p.speed, p.resume), (15010068, AudioLang::Japanese, 1.5, false));
+            assert_eq!((p.start_page, p.last_library.as_deref()), (StartPage::Local, Some("abc")));
+            assert_eq!(p.ui_lang, UiLang::French);
+        }
+        assert_eq!(read("{}"), Prefs::default());
+        for lang in ["French", "Japanese", "English"] {
+            read(&format!(r#"{{"audio_lang": "{lang}"}}"#));
+        }
+    }
+
+    #[test]
+    fn every_choice_survives_a_round_trip() {
+        for lang in AudioLang::ALL {
+            for mode in SubMode::ALL {
+                for ui_lang in UiLang::ALL {
+                    let subtitles = SubPref { mode, lang };
+                    let p = Prefs { ui_lang, audio_lang: lang, subtitles, ..Default::default() };
+                    assert_eq!(read(&serde_json::to_string(&p).unwrap()), p);
+                }
+            }
+        }
+        // a part left out has its default value
+        assert_eq!(read(r#"{"subtitles": {"lang": "Korean"}}"#).subtitles.mode, SubMode::Auto);
+    }
+
+    #[test]
+    fn mpv_language_lists() {
+        assert_eq!(AudioLang::French.mpv_alang(), "fr,fre,fra,ja,jpn,en,eng");
+        assert_eq!(AudioLang::Japanese.mpv_alang(), "ja,jpn,fr,fre,fra,en,eng");
+        assert_eq!(AudioLang::English.mpv_alang(), "en,eng,fr,fre,fra,ja,jpn");
+        assert_eq!(AudioLang::German.mpv_alang(), "de,ger,deu,fr,fre,fra,ja,jpn,en,eng");
+        assert_eq!(AudioLang::Original.mpv_alang(), "");
+        let slang = |lang| SubPref { lang, ..Default::default() }.mpv_slang();
+        assert_eq!(slang(AudioLang::French), "fr,fre,fra,en,eng");
+        assert_eq!(slang(AudioLang::English), "en,eng,fr,fre,fra");
+        assert_eq!(slang(AudioLang::Spanish), "es,spa,en,eng,fr,fre,fra");
+    }
+
+    #[test]
+    fn labels_follow_the_language_of_the_interface() {
+        assert_eq!((AudioLang::Korean.label(), SubMode::ForcedOnly.label()), ("Coréen", "Forcés seuls"));
+        assert_eq!((fmt_delay(1500), fmt_delay(3000), fmt_speed(1.5)), ("1,5 s".into(), "3 s".into(), "1,5×".into()));
+        with_lang(UiLang::English, || {
+            assert_eq!((AudioLang::Korean.label(), SubMode::ForcedOnly.label()), ("Korean", "Forced only"));
+            assert_eq!((fmt_delay(1500), fmt_speed(1.5)), ("1.5 s".into(), "1.5×".into()));
+        });
+        assert_eq!(AudioLang::spoken().count(), 8);
+    }
 }

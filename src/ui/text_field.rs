@@ -18,7 +18,8 @@ pub enum TextFieldEvent {
 
 pub struct TextField {
     pub text: String,
-    placeholder: SharedString,
+    /// (asked for at every rendering: it follows the language of the interface)
+    placeholder: fn() -> &'static str,
     /// Password: shown as dots.
     secret: bool,
     /// No frame or background: embedded in a container (search bar).
@@ -37,10 +38,10 @@ impl Focusable for TextField {
 }
 
 impl TextField {
-    pub fn new(placeholder: impl Into<SharedString>, text: &str, cx: &mut Context<Self>) -> Self {
+    pub fn new(placeholder: fn() -> &'static str, text: &str, cx: &mut Context<Self>) -> Self {
         Self {
             text: text.to_string(),
-            placeholder: placeholder.into(),
+            placeholder,
             secret: false,
             bare: false,
             invalid: false,
@@ -113,7 +114,7 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let shown: SharedString = if self.text.is_empty() {
-            self.placeholder.clone()
+            (self.placeholder)().into()
         } else if self.secret {
             "•".repeat(self.text.chars().count()).into()
         } else {

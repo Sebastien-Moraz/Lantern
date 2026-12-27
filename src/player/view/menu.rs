@@ -2,6 +2,7 @@
 //! sound processing, audio tracks, subtitles and chapters.
 
 use super::*;
+use crate::i18n::tr;
 use crate::keys::Shortcut;
 
 impl Player {
@@ -92,30 +93,40 @@ impl Player {
                         this.toggle_stats(&ToggleStats, w, cx);
                     }))
                     .child(icon(Icon::Stats, 20.))
-                    .child(div().flex_none().child("Statistiques"))
-                    .child(value(if self.show_stats { "Affichées".into() } else { "Masquées".into() }))
+                    .child(div().flex_none().child(tr("Statistiques", "Statistics")))
+                    .child(value(if self.show_stats {
+                        tr("Affichées", "Shown").into()
+                    } else {
+                        tr("Masquées", "Hidden").into()
+                    }))
                     .into_any_element();
                 let shortcuts = crate::keys::table(&crate::prefs::get().shortcuts);
                 let help_key = shortcuts[&Shortcut::ShowHelp].first().map(|k| crate::keys::format(k));
                 let help_row = item("m-help".into())
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_help(&ShowHelp, w, cx)))
                     .child(icon(Icon::Keyboard, 20.))
-                    .child(div().flex_none().child("Raccourcis clavier"))
+                    .child(div().flex_none().child(tr("Raccourcis clavier", "Keyboard shortcuts")))
                     .child(value(help_key.unwrap_or_default()))
                     .into_any_element();
                 let restart_row = item("m-restart".into())
                     .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
                     .child(icon(Icon::Retry, 20.))
-                    .child(div().flex_none().child("Recommencer depuis le début"))
+                    .child(div().flex_none().child(tr("Recommencer depuis le début", "Start over")))
                     .into_any_element();
-                let quality_row = self
-                    .jellyfin
-                    .as_ref()
-                    .map(|_| row("m-quality", Icon::Hd, "Qualité", self.quality_label(), Menu::Quality, cx));
+                let quality_row = self.jellyfin.as_ref().map(|_| {
+                    row("m-quality", Icon::Hd, tr("Qualité", "Quality"), self.quality_label(), Menu::Quality, cx)
+                });
                 let chapters = self.chapters();
                 let chapters_row = (!chapters.is_empty()).then(|| {
                     let name = current_chapter(chapters, self.st.pos).map(|i| chapter_label(chapters, i));
-                    row("m-chapters", Icon::Chapters, "Chapitres", name.unwrap_or("—".into()), Menu::Chapters, cx)
+                    row(
+                        "m-chapters",
+                        Icon::Chapters,
+                        tr("Chapitres", "Chapters"),
+                        name.unwrap_or("—".into()),
+                        Menu::Chapters,
+                        cx,
+                    )
                 });
                 let group_row = self.group().map(|g| {
                     let value = format!("{} · {}", g.group_name, g.participants.len());
@@ -139,13 +150,20 @@ impl Player {
                         row(
                             "m-subs",
                             Icon::Subtitles,
-                            "Sous-titres",
-                            current(TrackKind::Sub).unwrap_or("Désactivés".into()),
+                            tr("Sous-titres", "Subtitles"),
+                            current(TrackKind::Sub).unwrap_or(tr("Désactivés", "Off").into()),
                             Menu::Subs,
                             cx,
                         ),
-                        row("m-sound", Icon::Headphones, "Son", crate::prefs::sound().label(), Menu::Sound, cx),
-                        row("m-speed", Icon::Speed, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
+                        row(
+                            "m-sound",
+                            Icon::Headphones,
+                            tr("Son", "Sound"),
+                            crate::prefs::sound().label(),
+                            Menu::Sound,
+                            cx,
+                        ),
+                        row("m-speed", Icon::Speed, tr("Vitesse", "Speed"), fmt_speed(self.st.speed), Menu::Speed, cx),
                         row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
                         stats_row,
                         help_row,
@@ -154,17 +172,17 @@ impl Player {
                     .collect()
             }
             Menu::Quality => {
-                let mut v = vec![header("Qualité de lecture", cx).into_any_element()];
+                let mut v = vec![header(tr("Qualité de lecture", "Playback quality"), cx).into_any_element()];
                 if let Some(j) = &self.jellyfin {
                     let note = |t: String| div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(t);
-                    let orig = format!("Originale · {}", j.source.resolution_label().unwrap_or_default());
+                    let orig = trf!("Originale · {}", "Original · {}", j.source.resolution_label().unwrap_or_default());
                     let orig_rate = j.source.bitrate.map(crate::jellyfin::fmt_bitrate).unwrap_or_default();
                     v.push(
                         item("q-orig".into())
                             .on_click(cx.listener(|this, _, w, cx| this.set_jellyfin_quality(None, w, cx)))
                             .child(check(j.transcoded.is_none()))
                             .child(div().flex_1().child(orig))
-                            .child(note(format!("{orig_rate} · direct")))
+                            .child(note(trf!("{orig_rate} · direct", "{orig_rate} · direct")))
                             .into_any_element(),
                     );
                     for (i, q) in crate::jellyfin::QUALITIES
@@ -178,7 +196,7 @@ impl Player {
                                 .on_click(cx.listener(move |this, _, w, cx| this.set_jellyfin_quality(Some(q), w, cx)))
                                 .child(check(j.transcoded == Some(q)))
                                 .child(div().flex_1().child(q.label()))
-                                .child(note("transcodé".into()))
+                                .child(note(tr("transcodé", "transcoded").into()))
                                 .into_any_element(),
                         );
                     }
@@ -214,44 +232,60 @@ impl Player {
                 use crate::audio::Output;
                 let headphones = sound.output == Output::Headphones;
                 let spatial = if self.spatial_available {
-                    "Les pistes 5.1 et 7.1 sont placées autour de toi"
+                    tr("Les pistes 5.1 et 7.1 sont placées autour de toi", "5.1 and 7.1 tracks are placed around you")
                 } else {
-                    "Spatialisation indisponible avec cette version de mpv"
+                    tr(
+                        "Spatialisation indisponible avec cette version de mpv",
+                        "Spatialization is not available with this version of mpv",
+                    )
                 };
                 vec![
-                    header("Son", cx).into_any_element(),
-                    section("SORTIE"),
+                    header(tr("Son", "Sound"), cx).into_any_element(),
+                    section(tr("SORTIE", "OUTPUT")),
                     choice(
                         "snd-spk",
                         !headphones,
-                        "Enceintes",
-                        "Le son sort tel qu'il est",
+                        tr("Enceintes", "Speakers"),
+                        tr("Le son sort tel qu'il est", "The sound is played as it is"),
                         |s| s.output = Output::Speakers,
                         cx,
                     ),
-                    choice("snd-hp", headphones, "Casque", spatial, |s| s.output = Output::Headphones, cx),
-                    section("TRAITEMENTS"),
+                    choice(
+                        "snd-hp",
+                        headphones,
+                        tr("Casque", "Headphones"),
+                        spatial,
+                        |s| s.output = Output::Headphones,
+                        cx,
+                    ),
+                    section(tr("TRAITEMENTS", "PROCESSING")),
                     choice(
                         "snd-dialogue",
                         sound.dialogue,
-                        "Renfort des dialogues",
-                        "Les voix des pistes 5.1 et 7.1 ressortent davantage",
+                        tr("Renfort des dialogues", "Dialogue boost"),
+                        tr(
+                            "Les voix des pistes 5.1 et 7.1 ressortent davantage",
+                            "Voices in 5.1 and 7.1 tracks stand out more",
+                        ),
                         |s| s.dialogue = !s.dialogue,
                         cx,
                     ),
                     choice(
                         "snd-night",
                         sound.night,
-                        "Mode nuit",
-                        "Moins d'écart entre passages faibles et forts",
+                        tr("Mode nuit", "Night mode"),
+                        tr(
+                            "Moins d'écart entre passages faibles et forts",
+                            "Less difference between quiet and loud passages",
+                        ),
                         |s| s.night = !s.night,
                         cx,
                     ),
                     choice(
                         "snd-norm",
                         sound.normalize,
-                        "Normalisation du volume",
-                        "Même niveau d'une vidéo à l'autre",
+                        tr("Normalisation du volume", "Volume normalization"),
+                        tr("Même niveau d'une vidéo à l'autre", "Same level from one video to the next"),
                         |s| s.normalize = !s.normalize,
                         cx,
                     ),
@@ -260,7 +294,7 @@ impl Player {
             Menu::Chapters => {
                 let chapters = self.chapters();
                 let current = current_chapter(chapters, self.st.pos);
-                let mut v = vec![header("Chapitres", cx).into_any_element()];
+                let mut v = vec![header(tr("Chapitres", "Chapters"), cx).into_any_element()];
                 for (i, c) in chapters.iter().enumerate() {
                     let on = current == Some(i);
                     v.push(
@@ -299,14 +333,14 @@ impl Player {
                                 this.leave_group(cx);
                             }))
                             .child(icon(Icon::Close, 20.))
-                            .child("Quitter le groupe")
+                            .child(tr("Quitter le groupe", "Leave the group"))
                             .into_any_element(),
                     );
                 }
                 v
             }
             Menu::Speed => {
-                let mut v = vec![header("Vitesse de lecture", cx).into_any_element()];
+                let mut v = vec![header(tr("Vitesse de lecture", "Playback speed"), cx).into_any_element()];
                 for (i, s) in SPEEDS.into_iter().enumerate() {
                     let on = (s - self.st.speed).abs() < 1e-3;
                     v.push(
@@ -331,16 +365,19 @@ impl Player {
                             .px_4()
                             .py_2()
                             .text_color(rgb(0xffb86b))
-                            .child("Rendu logiciel actif : les shaders nécessitent le rendu GPU (OpenGL).")
+                            .child(tr(
+                                "Rendu logiciel actif : les shaders nécessitent le rendu GPU (OpenGL).",
+                                "Software rendering is active: shaders require GPU rendering (OpenGL).",
+                            ))
                             .into_any_element(),
                     );
                 }
-                v.push(section("PRÉRÉGLAGES"));
+                v.push(section(tr("PRÉRÉGLAGES", "PRESETS")));
                 v.push(
                     item("sh-none".into())
                         .on_click(cx.listener(|this, _, _, cx| this.apply_shaders(Vec::new(), cx)))
                         .child(check(self.active_shaders.is_empty()))
-                        .child("Aucun")
+                        .child(tr("Aucun", "None"))
                         .into_any_element(),
                 );
                 for (i, p) in shaders::PRESETS.iter().enumerate() {
@@ -355,11 +392,11 @@ impl Player {
                         .py(px(6.))
                         .rounded(px(8.))
                         .child(check(on))
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(p.name).child(
+                        .child(div().flex_1().min_w_0().flex().flex_col().child(p.label.get()).child(
                             div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(if missing.is_empty() {
-                                p.desc.to_string()
+                                p.desc.get().to_string()
                             } else {
-                                format!("Fichiers manquants : {}", missing.join(", "))
+                                trf!("Fichiers manquants : {}", "Missing files: {}", missing.join(", "))
                             }),
                         ));
                     v.push(if missing.is_empty() {
@@ -373,14 +410,17 @@ impl Player {
                         el.opacity(0.4).into_any_element()
                     });
                 }
-                v.push(section("COMBINER : AJOUTER / RETIRER"));
+                v.push(section(tr("COMBINER : AJOUTER / RETIRER", "COMBINE: ADD / REMOVE")));
                 if self.available_shaders.is_empty() {
                     v.push(
                         div()
                             .px_4()
                             .py_2()
                             .text_color(theme::c(theme::T3))
-                            .child("Aucun shader intégré (dossier shaders/ du projet vide)")
+                            .child(tr(
+                                "Aucun shader intégré (dossier shaders/ du projet vide)",
+                                "No embedded shader (the project's shaders/ folder is empty)",
+                            ))
                             .into_any_element(),
                     );
                 }
@@ -426,9 +466,9 @@ impl Player {
             }
             Menu::Audio | Menu::Subs if self.jellyfin.is_some() => {
                 let (kind, title) = if self.menu == Menu::Audio {
-                    (TrackKind::Audio, "Piste audio")
+                    (TrackKind::Audio, tr("Piste audio", "Audio track"))
                 } else {
-                    (TrackKind::Sub, "Sous-titres")
+                    (TrackKind::Sub, tr("Sous-titres", "Subtitles"))
                 };
                 let list = self.jellyfin_tracks(kind);
                 let mut v = vec![header(title, cx).into_any_element()];
@@ -440,7 +480,7 @@ impl Player {
                                 cx.listener(|this, _, w, cx| this.select_jellyfin_track(TrackKind::Sub, None, w, cx)),
                             )
                             .child(check(none))
-                            .child("Désactivés")
+                            .child(tr("Désactivés", "Off"))
                             .into_any_element(),
                     );
                 }
@@ -466,9 +506,9 @@ impl Player {
             }
             Menu::Audio | Menu::Subs => {
                 let (kind, prop, title) = if self.menu == Menu::Audio {
-                    (TrackKind::Audio, "aid", "Piste audio")
+                    (TrackKind::Audio, "aid", tr("Piste audio", "Audio track"))
                 } else {
-                    (TrackKind::Sub, "sid", "Sous-titres")
+                    (TrackKind::Sub, "sid", tr("Sous-titres", "Subtitles"))
                 };
                 let list = tracks_of(kind);
                 let mut v = vec![header(title, cx).into_any_element()];
@@ -485,13 +525,18 @@ impl Player {
                                 cx.notify();
                             }))
                             .child(check(none))
-                            .child("Désactivés")
+                            .child(tr("Désactivés", "Off"))
                             .into_any_element(),
                     );
                 }
                 if list.is_empty() && kind == TrackKind::Audio {
                     v.push(
-                        div().px_4().py_2().text_color(theme::c(theme::T3)).child("Aucune piste").into_any_element(),
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_color(theme::c(theme::T3))
+                            .child(tr("Aucune piste", "No track"))
+                            .into_any_element(),
                     );
                 }
                 for t in list {

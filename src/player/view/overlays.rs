@@ -3,6 +3,7 @@
 //! error dialog, keyboard shortcuts.
 
 use super::*;
+use crate::i18n::tr;
 use crate::keys::{self, Category, Shortcut};
 
 impl Player {
@@ -96,14 +97,22 @@ impl Player {
                     .gap_2()
                     .mb(px(6.))
                     .child(icon(Icon::Stats, 16.))
-                    .child(div().flex_1().text_size(px(14.)).font_weight(FontWeight::BOLD).child("Statistiques"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(tr("Statistiques", "Statistics")),
+                    )
                     .child(
                         icon_button("stats-close", Icon::Close, false)
                             .size(px(28.))
                             .on_click(cx.listener(|this, _, w, cx| this.toggle_stats(&ToggleStats, w, cx))),
                     ),
             )
-            .when(self.stats.is_empty(), |d| d.child(div().text_color(theme::c(theme::T3)).child("Mesure en cours…")))
+            .when(self.stats.is_empty(), |d| {
+                d.child(div().text_color(theme::c(theme::T3)).child(tr("Mesure en cours…", "Measuring…")))
+            })
             .child(div().flex().flex_col().gap(px(5.)).children(self.stats.iter().map(|(k, v)| {
                 div()
                     .flex()
@@ -262,14 +271,14 @@ impl Player {
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme::accent())
-                                        .child("Épisode suivant"),
+                                        .child(tr("Épisode suivant", "Next episode")),
                                 )
                                 .child(div().font_weight(FontWeight::BOLD).truncate().child(title))
                                 .child(
                                     div()
                                         .text_size(px(13.))
                                         .text_color(theme::c(theme::T2))
-                                        .child(format!("Dans {left} s")),
+                                        .child(trf!("Dans {left} s", "In {left} s")),
                                 ),
                         ),
                 )
@@ -285,7 +294,7 @@ impl Player {
                         .flex()
                         .gap_2()
                         .child(
-                            button("up-next-play", Btn::Primary, Some(Icon::Play), "Lire maintenant")
+                            button("up-next-play", Btn::Primary, Some(Icon::Play), tr("Lire maintenant", "Play now"))
                                 .flex_1()
                                 .on_click(
                                     cx.listener(move |this, _, w, cx| {
@@ -293,14 +302,14 @@ impl Player {
                                     }),
                                 ),
                         )
-                        .child(button("up-next-cancel", Btn::Secondary, None, "Annuler").on_click(cx.listener(
-                            |this, _, _, cx| {
+                        .child(button("up-next-cancel", Btn::Secondary, None, tr("Annuler", "Cancel")).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 if let Some(j) = &mut this.jellyfin {
                                     j.up_next.cancel();
                                     cx.notify();
                                 }
-                            },
-                        ))),
+                            }),
+                        )),
                 ),
         )
     }
@@ -310,12 +319,17 @@ impl Player {
         let detail = self.error.clone()?;
         let transcoded = self.jellyfin_quality.is_some() && matches!(self.retry, Some(Retry::Jellyfin(..)));
         let message = match &self.retry {
-            Some(Retry::Jellyfin(..)) if transcoded => {
-                "Le serveur n'a pas pu préparer cette vidéo à la qualité choisie. La lecture directe du fichier d'origine peut encore fonctionner."
+            Some(Retry::Jellyfin(..)) if transcoded => tr(
+                "Le serveur n'a pas pu préparer cette vidéo à la qualité choisie. La lecture directe du fichier d'origine peut encore fonctionner.",
+                "The server could not prepare this video at the chosen quality. Direct playback of the original file may still work.",
+            ),
+            Some(Retry::Jellyfin(..)) => {
+                tr("Le serveur n'a pas pu fournir cette vidéo.", "The server could not provide this video.")
             }
-            Some(Retry::Jellyfin(..)) => "Le serveur n'a pas pu fournir cette vidéo.",
-            Some(Retry::Local(_)) => "Ce fichier ou ce flux n'a pas pu être ouvert.",
-            None => "La lecture s'est arrêtée sur une erreur.",
+            Some(Retry::Local(_)) => {
+                tr("Ce fichier ou ce flux n'a pas pu être ouvert.", "This file or stream could not be opened.")
+            }
+            None => tr("La lecture s'est arrêtée sur une erreur.", "Playback stopped on an error."),
         };
         Some(
             div()
@@ -354,7 +368,12 @@ impl Player {
                                 .justify_center()
                                 .child(icon(Icon::Warning, 26.).text_color(theme::c(theme::ERR))),
                         )
-                        .child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child("Lecture impossible"))
+                        .child(
+                            div()
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(tr("Lecture impossible", "Playback failed")),
+                        )
                         .child(div().text_color(theme::c(theme::T2)).child(message))
                         .child(div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(detail))
                         .child(
@@ -365,30 +384,44 @@ impl Player {
                                 .flex_col()
                                 .gap_2()
                                 .child(
-                                    button("err-retry", Btn::Primary, Some(Icon::Retry), "Réessayer")
+                                    button("err-retry", Btn::Primary, Some(Icon::Retry), tr("Réessayer", "Retry"))
                                         .w_full()
                                         .h(px(44.))
                                         .on_click(cx.listener(|this, _, w, cx| this.retry_playback(w, cx))),
                                 )
                                 .when(transcoded, |d| {
                                     d.child(
-                                        button("err-direct", Btn::Secondary, None, "Essayer en lecture directe")
-                                            .w_full()
-                                            .h(px(44.))
-                                            .on_click(cx.listener(|this, _, w, cx| {
+                                        button(
+                                            "err-direct",
+                                            Btn::Secondary,
+                                            None,
+                                            tr("Essayer en lecture directe", "Try direct playback"),
+                                        )
+                                        .w_full()
+                                        .h(px(44.))
+                                        .on_click(cx.listener(
+                                            |this, _, w, cx| {
                                                 // for this playback only: the preference is not changed
                                                 this.jellyfin_quality = None;
                                                 this.retry_playback(w, cx);
-                                            })),
+                                            },
+                                        )),
                                     )
                                 })
-                                .child(button("err-back", Btn::Ghost, None, "Retour au catalogue").w_full().on_click(
-                                    cx.listener(|this, _, w, cx| {
+                                .child(
+                                    button(
+                                        "err-back",
+                                        Btn::Ghost,
+                                        None,
+                                        tr("Retour au catalogue", "Back to the catalog"),
+                                    )
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _, w, cx| {
                                         this.error = None;
                                         this.retry = None;
                                         this.close_media(&CloseMedia, w, cx);
-                                    }),
-                                )),
+                                    })),
+                                ),
                         ),
                 ),
         )
@@ -405,7 +438,9 @@ impl Player {
                 .gap_3()
                 .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::c(theme::T2)).child(label))
                 .when(keys.is_empty(), |d| {
-                    d.child(div().text_size(px(12.)).text_color(theme::c(theme::T3)).child("Aucune touche"))
+                    d.child(
+                        div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(tr("Aucune touche", "No key")),
+                    )
                 })
                 .children(keys.into_iter().map(key_badge))
         };
@@ -422,7 +457,7 @@ impl Player {
                     keys::FIXED
                         .into_iter()
                         .filter(|(c, ..)| *c == category)
-                        .map(|(_, key, label)| line(label, vec![key.into()])),
+                        .map(|(_, key, label)| line(label.get(), vec![key.get().into()])),
                 )
         });
         div()
@@ -466,7 +501,7 @@ impl Player {
                                     .flex_1()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Raccourcis clavier"),
+                                    .child(tr("Raccourcis clavier", "Keyboard shortcuts")),
                             )
                             .child(
                                 icon_button("help-close", Icon::Close, false)
@@ -474,14 +509,10 @@ impl Player {
                             ),
                     )
                     .child(div().flex_none().flex().flex_wrap().gap_x(px(40.)).gap_y(px(20.)).children(sections))
-                    .child(
-                        div()
-                            .flex_none()
-                            .mt_4()
-                            .text_size(px(12.))
-                            .text_color(theme::c(theme::T3))
-                            .child("Les touches se changent dans Préférences › Raccourcis clavier."),
-                    ),
+                    .child(div().flex_none().mt_4().text_size(px(12.)).text_color(theme::c(theme::T3)).child(tr(
+                        "Les touches se changent dans Préférences › Raccourcis clavier.",
+                        "Keys can be changed in Preferences › Keyboard shortcuts.",
+                    ))),
             )
     }
 

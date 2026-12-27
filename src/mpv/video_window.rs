@@ -126,7 +126,7 @@ impl VideoWindow {
                 instance,
                 std::ptr::null(),
             );
-            if hwnd == 0 { Err("CreateWindowEx a échoué".into()) } else { Ok(Self { hwnd }) }
+            if hwnd == 0 { Err("CreateWindowEx failed".into()) } else { Ok(Self { hwnd }) }
         }
     }
 

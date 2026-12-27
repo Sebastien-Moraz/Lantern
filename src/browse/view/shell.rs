@@ -5,6 +5,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelud
 
 use super::{COMPACT_BELOW, SIDE_W, SIDE_W_COMPACT};
 use crate::browse::{Browser, Nav};
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::Item;
 use crate::ui::theme::{ERR, LANTERN, LINE, OK, S0, S2, S3, T1, T2, T3, accent, c};
@@ -107,11 +108,11 @@ impl Browser {
         let user = self.session.user_name.clone();
         let initial = user.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or("?".into());
         let status = if !connected {
-            "pas de serveur".to_string()
+            tr("pas de serveur", "no server").to_string()
         } else if online {
-            format!("{} · connecté", self.session.server_name)
+            trf!("{} · connecté", "{} · connected", self.session.server_name)
         } else {
-            format!("{} · hors ligne", self.session.server_name)
+            trf!("{} · hors ligne", "{} · offline", self.session.server_name)
         };
 
         div()
@@ -149,12 +150,27 @@ impl Browser {
                 )
             })
             .child({
-                let i = nav_item("nav-home", Icon::Home, "Accueil", None, current == Nav::Home, connected, compact);
+                let i = nav_item(
+                    "nav-home",
+                    Icon::Home,
+                    tr("Accueil", "Home"),
+                    None,
+                    current == Nav::Home,
+                    connected,
+                    compact,
+                );
                 if connected { i.on_click(go(Nav::Home)) } else { i }
             })
             .child({
-                let i =
-                    nav_item("nav-search", Icon::Search, "Rechercher", None, current == Nav::Search, online, compact);
+                let i = nav_item(
+                    "nav-search",
+                    Icon::Search,
+                    tr("Rechercher", "Search"),
+                    None,
+                    current == Nav::Search,
+                    online,
+                    compact,
+                );
                 if online { i.on_click(go(Nav::Search)) } else { i }
             })
             .child({
@@ -164,13 +180,13 @@ impl Browser {
                 let i = nav_item("nav-syncplay", Icon::Users, "SyncPlay", members, on, online, compact);
                 if online { i.on_click(go(Nav::SyncPlay)) } else { i }
             })
-            .when(!libs.is_empty(), |d| d.child(section("Bibliothèques", compact)).children(libs))
-            .child(section("Cet ordinateur", compact))
+            .when(!libs.is_empty(), |d| d.child(section(tr("Bibliothèques", "Libraries"), compact)).children(libs))
+            .child(section(tr("Cet ordinateur", "This computer"), compact))
             .child(
                 nav_item(
                     "nav-downloads",
                     Icon::Download,
-                    "Téléchargements",
+                    tr("Téléchargements", "Downloads"),
                     None,
                     current == Nav::Downloads,
                     true,
@@ -179,8 +195,16 @@ impl Browser {
                 .on_click(go(Nav::Downloads)),
             )
             .child(
-                nav_item("nav-local", Icon::Folder, "Fichiers locaux", None, current == Nav::Local, true, compact)
-                    .on_click(go(Nav::Local)),
+                nav_item(
+                    "nav-local",
+                    Icon::Folder,
+                    tr("Fichiers locaux", "Local files"),
+                    None,
+                    current == Nav::Local,
+                    true,
+                    compact,
+                )
+                .on_click(go(Nav::Local)),
             )
             .child(
                 div()
@@ -193,7 +217,7 @@ impl Browser {
                         nav_item(
                             "nav-prefs",
                             Icon::Settings,
-                            "Préférences",
+                            tr("Préférences", "Preferences"),
                             None,
                             current == Nav::Prefs,
                             true,
@@ -223,13 +247,9 @@ impl Browser {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::BOLD)
-                                                .truncate()
-                                                .child(if connected { user } else { "Hors connexion".into() }),
-                                        )
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).truncate().child(
+                                            if connected { user } else { tr("Hors connexion", "Offline").into() },
+                                        ))
                                         .child(
                                             div()
                                                 .flex()

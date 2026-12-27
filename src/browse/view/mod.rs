@@ -344,7 +344,7 @@ pub(super) fn fmt_runtime(secs: f64) -> String {
 pub(super) fn left_text(item: &Item) -> Option<String> {
     let p = item.progress()?;
     let left = item.runtime_secs().map(|d| (d - item.resume_secs()).max(0.))?;
-    Some(format!("{:.0} % · reste {}", p * 100., fmt_runtime(left)))
+    Some(trf!("{:.0} % · reste {}", "{:.0}% · {} left", p * 100., fmt_runtime(left)))
 }
 
 /// Page title (28 px, weight 800).

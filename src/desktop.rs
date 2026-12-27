@@ -14,6 +14,7 @@ use zbus::blocking::Connection;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
+use crate::i18n::tr;
 use crate::mpv::{Mpv, PlayerState};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -290,7 +291,7 @@ fn screensaver_inhibit(conn: &Connection) -> Option<u32> {
             "/org/freedesktop/ScreenSaver",
             Some("org.freedesktop.ScreenSaver"),
             "Inhibit",
-            &("lantern", "Lecture vidéo"),
+            &("lantern", tr("Lecture vidéo", "Video playback")),
         )
         .map_err(|e| eprintln!("Could not inhibit sleep: {e}"))
         .ok()?;

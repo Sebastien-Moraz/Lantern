@@ -6,6 +6,7 @@ use gpui::{AnyElement, Context, FontWeight, SharedString, Stateful, Window, div,
 use super::library::grid_columns;
 use super::{GAP, PAD_BOTTOM, PAD_TOP, PAD_X, ROW_GAP, Shape, cover, discreet, page_title, secondary};
 use crate::browse::{Browser, Page};
+use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::{Item, Person};
 use crate::ui::theme::{S2, c};
@@ -29,13 +30,13 @@ impl Browser {
     pub(super) fn cast_row(&self, item: &Item, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cards: Vec<AnyElement> =
             item.cast().into_iter().map(|p| self.person_card(p, cx).into_any_element()).collect();
-        self.scroll_row(&format!("cast-{}", item.id), "Distribution".into(), None, CARDS_STEP, cards, cx)
+        self.scroll_row(&format!("cast-{}", item.id), tr("Distribution", "Cast").into(), None, CARDS_STEP, cards, cx)
     }
 
     /// Row of the people found by a search.
     pub(super) fn people_row(&self, people: &[Person], cx: &mut Context<Self>) -> Option<AnyElement> {
         let cards = people.iter().map(|p| self.person_card(p, cx).into_any_element()).collect();
-        self.scroll_row("people", "Personnes".into(), None, CARDS_STEP, cards, cx)
+        self.scroll_row("people", tr("Personnes", "People").into(), None, CARDS_STEP, cards, cx)
     }
 
     /// Round portrait (the initials without one), name, role: a click opens the page.
@@ -44,7 +45,7 @@ impl Browser {
         let group: SharedString = format!("person-{}", person.id).into();
         let picture = self.picture(&target, Shape::Portrait);
         let role = match person.kind.as_str() {
-            "Director" => "Réalisation".to_string(),
+            "Director" => tr("Réalisation", "Director").to_string(),
             _ => person.role.clone().unwrap_or_default(),
         };
         div()
@@ -105,9 +106,9 @@ impl Browser {
         let Some(Page::Person { person, items }) = self.stack.last() else { return div().into_any_element() };
         let (cols, card) = grid_columns(self.content_width(window));
         let count = match items {
-            None => "Chargement…".to_string(),
-            Some(v) if v.len() > 1 => format!("{} titres", v.len()),
-            Some(v) => format!("{} titre", v.len()),
+            None => tr("Chargement…", "Loading…").to_string(),
+            Some(v) if v.len() > 1 => trf!("{} titres", "{} titles", v.len()),
+            Some(v) => trf!("{} titre", "{} title", v.len()),
         };
         let rows: Vec<AnyElement> = items
             .as_deref()

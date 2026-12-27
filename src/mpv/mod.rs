@@ -40,6 +40,7 @@ use events::{OBSERVED, event_loop};
 use ffi::*;
 use render::render_loop;
 
+use crate::i18n::tr;
 use crate::jellyfin::{Chapter, TICKS_PER_SEC};
 
 #[cfg(target_os = "linux")]
@@ -157,7 +158,7 @@ impl Mpv {
     pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<ParentWindow>) -> Result<Self, String> {
         let raw = unsafe { mpv_create() };
         if raw.is_null() {
-            return Err("mpv_create a échoué".into());
+            return Err(tr("mpv_create a échoué", "mpv_create failed").into());
         }
         let handle = Handle(raw);
         let opt = |k: &str, v: &str| {
@@ -296,7 +297,7 @@ impl Mpv {
             backend: Mutex::new(String::new()),
             #[cfg(windows)]
             backend: Mutex::new(if video_window.is_some() {
-                "GPU Direct3D 11 direct, sans copie".into()
+                "GPU Direct3D 11 direct, zero-copy".into()
             } else {
                 String::new()
             }),
@@ -449,7 +450,7 @@ impl Mpv {
                     (Some(title), Some(l)) => format!("{title} ({l})"),
                     (Some(title), None) => title,
                     (None, Some(l)) => l,
-                    (None, None) => format!("Piste {}", t.id),
+                    (None, None) => trf!("Piste {}", "Track {}", t.id),
                 };
                 Some(Track { kind, id: t.id, label, selected: t.selected, external: t.external })
             })
