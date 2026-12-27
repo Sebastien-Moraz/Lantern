@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lantern
+GenericName=Video player
+GenericName[fr]=Lecteur vidéo
+Comment=Video player for Jellyfin and local files
+Comment[fr]=Lecteur vidéo pour Jellyfin et les fichiers locaux
+Exec=lantern %U
+Icon=lantern
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=lantern
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;

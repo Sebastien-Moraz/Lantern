@@ -24,6 +24,7 @@ mod recent;
 mod shaders;
 mod system;
 mod ui;
+mod update;
 
 use gpui::{
     App, Application, Bounds, KeyBinding, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,

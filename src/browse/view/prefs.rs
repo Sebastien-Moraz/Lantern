@@ -4,13 +4,14 @@
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px};
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
-use crate::browse::Browser;
+use crate::browse::{Browser, UpdateStatus};
 use crate::icons::Icon;
 use crate::jellyfin::Quality;
 use crate::prefs::{self, ACCENTS, AudioLang, HIDE_DELAYS, StartPage, SubPref};
 use crate::shaders;
 use crate::ui::theme::{ERR, LINE, OK, S1, T2, accent, c};
 use crate::ui::widgets::{Btn, button, chip, count_badge, icon, overline, progress, segment, segmented, toggle};
+use crate::update::{self, Check};
 
 /// Default qualities offered (`None`: original).
 const QUALITY_CHOICES: [(Option<Quality>, &str); 4] = [
@@ -106,6 +107,40 @@ impl Browser {
             prefs::update(|p| apply(p, !on));
             this.prefs_changed(cx);
         }))
+    }
+
+    /// "À propos": the version, and whether GitHub has a newer one.
+    fn about_card(&self, cx: &mut Context<Self>) -> Div {
+        let checking = matches!(self.update, UpdateStatus::Checking);
+        let (status, download) = match &self.update {
+            UpdateStatus::Idle => (None, None),
+            UpdateStatus::Checking => (Some("Recherche d'une nouvelle version…".into()), None),
+            UpdateStatus::Done(result) => {
+                let url = match result {
+                    Check::Available { url, .. } => Some(url.clone()),
+                    _ => None,
+                };
+                (Some(result.message(update::VERSION)), url)
+            }
+        };
+        let label = if checking { "Vérification…" } else { "Vérifier les mises à jour" };
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                button("prefs-update", Btn::Secondary, Some(Icon::Retry), label)
+                    .on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx))),
+            )
+            .children(download.map(|url| {
+                button("prefs-download", Btn::Primary, None, "Télécharger").on_click(move |_, _, cx| cx.open_url(&url))
+            }));
+        card().child(row(
+            concat!("Lantern ", env!("CARGO_PKG_VERSION")),
+            Some(status.as_deref().unwrap_or("Lecteur Jellyfin · lecture par libmpv")),
+            controls,
+            true,
+        ))
     }
 
     pub(super) fn prefs_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -367,12 +402,7 @@ impl Browser {
                 )
         }));
 
-        let about = card().child(row(
-            concat!("Lantern ", env!("CARGO_PKG_VERSION")),
-            Some("Lecteur Jellyfin · lecture par libmpv"),
-            div(),
-            true,
-        ));
+        let about = self.about_card(cx);
 
         let page = div()
             .id("prefs")

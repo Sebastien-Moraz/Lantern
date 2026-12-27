@@ -12,15 +12,8 @@ use std::path::Path;
 pub const APP_ID: &str = "lantern";
 
 #[cfg(target_os = "linux")]
-/// The icon: the logo's orange lantern, on a dark rounded square.
-const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-<rect x="8" y="8" width="112" height="112" rx="26" fill="#14181D"/>
-<g transform="translate(22 20) scale(3.5)" fill="none" stroke="#FF8C2B" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-<path d="M9.5 6a2.5 2.5 0 0 1 5 0"/><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M8.5 20h7"/>
-<path d="M10.4 9.4v5.2l4.5-2.6z" fill="#FF8C2B" stroke="none"/>
-</g>
-</svg>
-"##;
+/// The icon: the logo's orange lantern, on a dark rounded square (also used by the packages).
+const ICON: &str = include_str!("../assets/lantern.svg");
 
 #[cfg(target_os = "linux")]
 /// Writes `content` to `path` if it is not already there. Returns `true` if it changed.
@@ -34,7 +27,12 @@ fn write_if_changed(path: &Path, content: &str) -> bool {
 #[cfg(target_os = "linux")]
 /// Drops (or updates) the launcher and the icon. No effect if they are already up to date.
 pub fn desktop_entry() {
-    let (Some(data), Ok(exe)) = (crate::paths::user_data_home(), std::env::current_exe()) else { return };
+    // inside an AppImage the executable lives in a temporary mount: launch the image itself
+    let appimage = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from);
+    let (Some(data), Some(exe)) = (crate::paths::user_data_home(), appimage.or_else(|| std::env::current_exe().ok()))
+    else {
+        return;
+    };
     let entry = format!(
         "[Desktop Entry]\n\
          Type=Application\n\

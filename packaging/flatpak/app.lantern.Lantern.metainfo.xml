@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- No project_license yet: the repository has no licence file. -->
+<component type="desktop-application">
+  <id>app.lantern.Lantern</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Lantern</name>
+  <summary>Video player for Jellyfin and local files</summary>
+  <summary xml:lang="fr">Lecteur vidéo pour Jellyfin et les fichiers locaux</summary>
+  <developer id="app.lantern">
+    <name>Lantern</name>
+  </developer>
+
+  <description>
+    <p>Lantern plays the films and series of a Jellyfin server, and local files, with libmpv.
+    Its interface is in French.</p>
+    <p xml:lang="fr">Lantern lit les films et séries d'un serveur Jellyfin, ainsi que les fichiers
+    locaux, avec libmpv.</p>
+  </description>
+
+  <launchable type="desktop-id">app.lantern.Lantern.desktop</launchable>
+  <url type="homepage">https://github.com/Sebastien-Moraz/Lantern</url>
+  <url type="bugtracker">https://github.com/Sebastien-Moraz/Lantern/issues</url>
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.2.0" date="2026-12-27"/>
+  </releases>
+</component>

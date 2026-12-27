@@ -3,6 +3,11 @@
 // A row has its title and explanation on the left, its choices on the right.
 package app.lantern.tv.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.background
@@ -45,6 +50,7 @@ import app.lantern.tv.BuildConfig
 import app.lantern.tv.SettingsScreen
 import app.lantern.tv.StartPage
 import app.lantern.tv.SubPref
+import app.lantern.tv.UpdateCheck
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.player.PASSTHROUGH_IN_MPV
@@ -245,6 +251,7 @@ fun Settings(screen: SettingsScreen) {
                 }
 
                 item("about") { Section("À propos") }
+                item("update") { UpdateRow(screen) }
                 item("version") {
                     Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -257,6 +264,41 @@ fun Settings(screen: SettingsScreen) {
             }
         }
         SideNav(NavPlace.Settings)
+    }
+}
+
+/** Whether GitHub has a newer release; its page opens in a browser, when the TV has one. */
+@Composable
+private fun UpdateRow(screen: SettingsScreen) {
+    val context = LocalContext.current
+    val result = screen.update
+    val available = (result as? UpdateCheck.Available)?.takeUnless { screen.checkingUpdate }
+    val status = when {
+        screen.checkingUpdate -> "Recherche d'une nouvelle version…"
+        result == null -> "Version installée : ${BuildConfig.VERSION_NAME}"
+        else -> result.message(BuildConfig.VERSION_NAME)
+    }
+    ChoiceRow("Mises à jour", status) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PillButton(
+                if (screen.checkingUpdate) "Vérification…" else "Vérifier les mises à jour",
+                { screen.searchUpdate() },
+                Modifier.screenFocus(screen, "update"),
+                icon = Icon.Retry,
+            )
+            if (available != null) {
+                PillButton("Voir sur GitHub", { openRelease(context, available.url) }, Modifier.screenFocus(screen, "release"), primary = true)
+            }
+        }
+    }
+}
+
+/** Android TV often ships without a browser: then the address stays on screen. */
+private fun openRelease(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(context, "Aucun navigateur : $url", Toast.LENGTH_LONG).show()
     }
 }
 

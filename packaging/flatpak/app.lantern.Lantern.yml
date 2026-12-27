@@ -1,0 +1,100 @@
+# Flatpak of Lantern (Wayland only, as the Linux build).
+#
+#   flatpak-builder --user --install --force-clean \
+#       --install-deps-from=flathub target/flatpak packaging/flatpak/app.lantern.Lantern.yml
+#
+# The crates are downloaded during the build (`--share=network` below), which is fine for
+# a local build but not for Flathub: there, generate the list of sources with
+# flatpak-cargo-generator and build with `cargo --offline`.
+id: app.lantern.Lantern
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lantern
+
+finish-args:
+  - --socket=wayland
+  - --device=dri
+  - --socket=pulseaudio
+  # Jellyfin server, discovery on the local network, update check
+  - --share=network
+  # local files
+  - --filesystem=xdg-videos:ro
+  - --filesystem=xdg-download:ro
+  # media keys (MPRIS) and sleep inhibition during playback
+  - --own-name=org.mpris.MediaPlayer2.lantern
+  - --talk-name=org.freedesktop.ScreenSaver
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - '*.a'
+  - '*.la'
+
+modules:
+  # libmpv and the two libraries the runtime lacks; ffmpeg is the runtime's
+  - name: libmpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dbuild-date=false
+      - -Dlua=disabled
+      - -Djavascript=disabled
+      - -Dx11=disabled
+      - -Dwayland=enabled
+      - -Degl=enabled
+      - -Dgl=enabled
+      - -Dpulse=enabled
+    sources:
+      - type: git
+        url: https://github.com/mpv-player/mpv.git
+        tag: v0.42.0
+        commit: b0841e8c4d156b8403dc1876c4cbd9011eb583f3
+    modules:
+      - name: libass
+        config-opts:
+          - --disable-static
+        sources:
+          - type: git
+            url: https://github.com/libass/libass.git
+            tag: 0.17.5
+            commit: 4a05d8127f525943ebf45fdc6497c9e665947f0d
+      - name: libplacebo
+        buildsystem: meson
+        config-opts:
+          - -Dvulkan=enabled
+          - -Dshaderc=enabled
+          - -Ddemos=false
+        sources:
+          - type: git
+            url: https://code.videolan.org/videolan/libplacebo.git
+            tag: v7.387.0
+            commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
+
+  - name: lantern
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      build-args:
+        - --share=network
+      env:
+        CARGO_HOME: /run/build/lantern/cargo
+        MPV_LIB_DIR: /app/lib
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/lantern /app/bin/lantern
+      - install -Dm644 assets/lantern.svg /app/share/icons/hicolor/scalable/apps/app.lantern.Lantern.svg
+      - sed 's/^Icon=.*/Icon=app.lantern.Lantern/' packaging/linux/lantern.desktop > app.lantern.Lantern.desktop
+      - install -Dm644 app.lantern.Lantern.desktop /app/share/applications/app.lantern.Lantern.desktop
+      - install -Dm644 packaging/flatpak/app.lantern.Lantern.metainfo.xml /app/share/metainfo/app.lantern.Lantern.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - android
+          - graphify-out

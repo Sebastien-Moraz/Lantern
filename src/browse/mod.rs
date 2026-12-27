@@ -64,6 +64,15 @@ pub enum Nav {
     Prefs,
 }
 
+/// Where the search for a newer release stands.
+#[derive(Default)]
+enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    Done(crate::update::Check),
+}
+
 #[derive(Clone, PartialEq)]
 enum LoginStep {
     /// Entering the server.
@@ -187,6 +196,8 @@ pub struct Browser {
     pref_quality: Option<crate::jellyfin::Quality>,
     /// Shader chains: anime, then live-action films and series.
     pref_shaders: [Vec<String>; 2],
+    /// Newer release on GitHub ("À propos" card of the preferences).
+    update: UpdateStatus,
     /// The start page (preference) has been applied.
     started: bool,
     /// No server: local files only (chosen from the login screen).
@@ -317,6 +328,7 @@ impl Browser {
             accent_field,
             pref_quality: None,
             pref_shaders: Default::default(),
+            update: UpdateStatus::Idle,
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
@@ -333,6 +345,7 @@ impl Browser {
         };
         this.live = this.client.as_ref().map(|c| crate::jellyfin::live::Live::start(c.session()));
         this.load_home(cx);
+        this.check_update(false, cx);
         // not logged in yet: the cursor is in the server field
         if this.client.is_none() {
             this.login.server.read(cx).focus(window);
@@ -352,6 +365,31 @@ impl Browser {
         if let Some(handle) = self.row_scroll.borrow().get(&key) {
             handle.set_offset(gpui::Point::default());
         }
+    }
+
+    /// Asks GitHub for a newer release, in the background. `asked`: the user pressed the
+    /// button and gets an answer; otherwise (startup) only a newer release is reported.
+    fn check_update(&mut self, asked: bool, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdateStatus::Checking) {
+            return;
+        }
+        if asked {
+            self.update = UpdateStatus::Checking;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { crate::update::check() }).await;
+            let _ = this.update(cx, |this, cx| {
+                // (startup: never replaces what the button asked for)
+                let wanted = asked
+                    || matches!((&this.update, &result), (UpdateStatus::Idle, crate::update::Check::Available { .. }));
+                if wanted {
+                    this.update = UpdateStatus::Done(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn client(&self) -> Option<Client> {

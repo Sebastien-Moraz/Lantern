@@ -129,6 +129,20 @@ class AddAccountScreen : Screen()
 
 class SettingsScreen : Screen() {
     val page = LazyListState()
+
+    /** Answer to "Vérifier les mises à jour"; `null` until asked. */
+    var update by mutableStateOf<UpdateCheck?>(null)
+    var checkingUpdate by mutableStateOf(false)
+        private set
+
+    fun searchUpdate() {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        App.scope.launch {
+            update = checkUpdate(BuildConfig.VERSION_NAME)
+            checkingUpdate = false
+        }
+    }
 }
 
 /** Subtitles chosen at the start of a playback. */

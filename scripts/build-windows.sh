@@ -2,7 +2,8 @@
 # Cross-compiles Lantern for Windows (x86_64) from Linux.
 #
 # Output: target/windows-dist/Lantern/ (lantern.exe + the DLLs it needs): copy the
-# whole folder to a Windows PC and run lantern.exe.
+# whole folder to a Windows PC and run lantern.exe. When Inno Setup's compiler (iscc)
+# is on the PATH, also builds the installer: target/windows-dist/Lantern-<version>-setup.exe.
 #
 # The toolchain is downloaded once into target/windows-sdk/ (nothing is installed
 # system-wide):
@@ -52,3 +53,11 @@ cp "target/$TARGET/release/lantern.exe" "$sdk/mpv/libmpv-2.dll" "$dist/"
 cp "$sdk/llvm-mingw/x86_64-w64-mingw32/bin/libunwind.dll" "$dist/"
 echo "Done: $dist"
 ls -la "$dist"
+
+if command -v iscc >/dev/null; then
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+    iscc "/DAppVersion=$version" packaging/windows/lantern.iss
+    echo "Done: target/windows-dist/Lantern-$version-setup.exe"
+else
+    echo "Installer: not built, iscc (Inno Setup 6) not found (see packaging/windows/lantern.iss)"
+fi
