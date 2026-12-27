@@ -577,8 +577,10 @@ fun PosterCard(
             CardProgress(item.progress.takeIf { item.kind != "Series" })
         }
         Spacer(Modifier.height(8.dp))
-        Txt(item.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
-        val sub = cardSubtitle(item, withKind)
+        // among titles of all kinds (search), an episode is told apart by its series
+        val series = item.seriesName?.takeIf { withKind && item.kind == "Episode" }
+        Txt(series ?: item.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
+        val sub = if (series != null) listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else cardSubtitle(item, withKind)
         if (sub.isNotEmpty()) Txt(sub, size = 12.sp, color = T3, maxLines = 1)
     }
 }

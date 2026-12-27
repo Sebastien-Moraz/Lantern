@@ -5,6 +5,9 @@ package app.lantern.tv.jellyfin
 
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -14,13 +17,19 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 private const val CLIENT_NAME = "Lantern"
 private const val CLIENT_VERSION = "0.1.0"
@@ -31,7 +40,26 @@ private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
 private const val DETAIL_FIELDS =
-    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,People,RemoteTrailers"
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers"
+
+private const val MIB = 1L shl 20
+
+/**
+ * Byte ranges of a file of `size` bytes that mpv reads to start at `at` seconds: the header,
+ * the end (MKV index) and around the resume position (as `warm_up` on the desktop).
+ */
+internal fun warmUpRanges(size: Long, duration: Double, at: Double): List<LongRange> {
+    val pos = if (duration > 0) (size * (at / duration).coerceIn(0.0, 1.0)).toLong() else 0L
+    // the position is estimated at the average bitrate, which varies along the film:
+    // margin of about ±40 s of video
+    val perSecond = if (duration > 0) (size / duration).toLong() else MIB
+    val margin = (perSecond * 40).coerceIn(8 * MIB, 48 * MIB)
+    return listOf(
+        0L..minOf(4 * MIB, size - 1),
+        maxOf(size - 16 * MIB, 0L)..size - 1,
+        maxOf(pos - margin, 0L)..minOf(pos + margin, size - 1),
+    )
+}
 
 /** Accents, once a text is decomposed (NFD): removed to sort while ignoring them. */
 private val MARKS = Regex("\\p{Mn}+")
@@ -282,10 +310,10 @@ class Client(val session: Session) {
         "userId" to user, "seasonId" to seasonId, "fields" to "PrimaryImageAspectRatio,ChildCount,Overview",
     ).items
 
-    /** Search for films and series. */
+    /** Search for films, series and episodes. */
     suspend fun search(term: String, limit: Int): List<Item> = get<ItemsResult>(
         "/Items",
-        "userId" to user, "searchTerm" to term, "includeItemTypes" to "Movie,Series",
+        "userId" to user, "searchTerm" to term, "includeItemTypes" to "Movie,Series,Episode",
         "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS,
     ).items
 
@@ -358,6 +386,52 @@ class Client(val session: Session) {
         "/Videos/$itemId/stream?static=true&mediaSourceId=$mediaSourceId&playSessionId=$playSessionId" +
             "&deviceId=${session.deviceId}&api_key=${session.token}",
     )
+
+    /**
+     * Makes the server read, ahead of time, the parts of the file mpv needs to start: the
+     * first read of a file on the server's disk takes seconds. The three ranges are read at
+     * the same time and thrown away. Cancelling the coroutine stops the reads at once;
+     * errors are ignored.
+     */
+    suspend fun warmUp(item: Item, at: Double) {
+        val source = item.mediaSources.firstOrNull() ?: return
+        val size = source.size?.takeIf { it > 0 } ?: return
+        val target = url("/Videos/${item.id}/stream?static=true&mediaSourceId=${source.id}").toHttpUrlOrNull() ?: return
+        coroutineScope {
+            for (range in warmUpRanges(size, item.runtimeSecs ?: 0.0, at)) {
+                val request = Request.Builder().url(target)
+                    .header("Authorization", authHeader())
+                    .header("Range", "bytes=${range.first}-${range.last}")
+                    .build()
+                launch { drain(request) }
+            }
+        }
+    }
+
+    /** Reads an answer to a range request to its end, keeping nothing. */
+    private suspend fun drain(request: Request) = suspendCancellableCoroutine { done ->
+        val call = http.newCall(request)
+        done.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = done.resume(Unit)
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use {
+                        // (a server ignoring the range would send the whole film)
+                        if (it.code != 206) return@use
+                        val stream = it.body.byteStream()
+                        val buffer = ByteArray(256 shl 10)
+                        while (!call.isCanceled() && stream.read(buffer) >= 0) {}
+                    }
+                } catch (e: IOException) {
+                    // only a warm-up: playback does without it
+                } finally {
+                    done.resume(Unit)
+                }
+            }
+        })
+    }
 
     /** URL of a subtitle delivered as a separate file. */
     fun subtitleUrl(itemId: String, mediaSourceId: String, stream: MediaStream): String {

@@ -4,6 +4,7 @@ package app.lantern.tv.jellyfin
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.util.Locale
 
 /** Jellyfin durations: in "ticks" of 100 ns. */
 const val TICKS_PER_SEC = 10_000_000.0
@@ -49,6 +50,9 @@ data class MediaStream(
     val height: Int? = null,
     /** "SDR", "HDR10", "DOVI"… */
     val videoRangeType: String? = null,
+    val profile: String? = null,
+    val realFrameRate: Float? = null,
+    val bitRate: Long? = null,
 ) {
     val label: String get() = displayTitle ?: language ?: "Piste $index"
 
@@ -61,6 +65,8 @@ data class MediaStream(
 data class MediaSource(
     val id: String = "",
     val container: String? = null,
+    /** Path of the file on the server. */
+    val path: String? = null,
     val size: Long? = null,
     val bitrate: Long? = null,
     val mediaStreams: List<MediaStream> = emptyList(),
@@ -90,6 +96,56 @@ data class MediaSource(
                 else -> "${v.height ?: 0}p"
             }
         }
+}
+
+/** A row of the technical information: its name, then one or several lines. */
+data class TechRow(val label: String, val lines: List<String>)
+
+private fun decimal(value: String) = value.replace('.', ',')
+
+/** "23,976 i/s". */
+private fun frameRate(rate: Float): String =
+    decimal(String.format(Locale.ROOT, "%.3f", rate).trimEnd('0').trimEnd('.')) + " i/s"
+
+private fun videoLine(v: MediaStream): String {
+    val width = v.width ?: 0
+    val height = v.height ?: 0
+    val resolution = when {
+        width >= 3800 -> "4K"
+        width >= 2500 -> "1440p"
+        width >= 1900 -> "1080p"
+        width >= 1200 -> "720p"
+        height > 0 -> "${height}p"
+        else -> ""
+    }
+    var first = "$resolution ${v.codec.orEmpty().uppercase()}".trim()
+    v.profile?.let { first = "$first ($it)".trim() }
+    val range = v.videoRangeType?.takeIf { it.isNotEmpty() && it != "SDR" }
+    return listOfNotNull(
+        first.takeIf { it.isNotEmpty() },
+        range?.let { if (it.startsWith("DOVI")) "Dolby Vision" else it },
+        v.realFrameRate?.let(::frameRate),
+        v.bitRate?.let { String.format(Locale.ROOT, "%.0f Mbit/s", it / 1e6) },
+    ).joinToString(" · ")
+}
+
+private fun trackLine(s: MediaStream): String {
+    val name = s.displayTitle ?: s.language ?: "Inconnue"
+    return if (s.isForced && !name.lowercase().contains("forc")) "$name (forcés)" else name
+}
+
+/** "Informations techniques" of a file: video, audio tracks, subtitles, file (as on the desktop). */
+fun techRows(source: MediaSource): List<TechRow> = buildList {
+    source.video?.let(::videoLine)?.takeIf { it.isNotEmpty() }?.let { add(TechRow("Vidéo", listOf(it))) }
+    val audio = source.mediaStreams.filter { it.kind == "Audio" }.map(::trackLine)
+    if (audio.isNotEmpty()) add(TechRow("Audio", audio))
+    val subtitles = source.mediaStreams.filter { it.kind == "Subtitle" }.map(::trackLine)
+    if (subtitles.isNotEmpty()) add(TechRow("Sous-titres", listOf(subtitles.joinToString(" · "))))
+    val file = listOfNotNull(
+        (source.path ?: source.container)?.takeIf { it.isNotEmpty() },
+        source.size?.let { decimal(String.format(Locale.ROOT, "%.1f Go", it / 1e9)) },
+    ).joinToString(" · ")
+    if (file.isNotEmpty()) add(TechRow("Fichier", listOf(file)))
 }
 
 /** Someone who took part in a film or a series. */

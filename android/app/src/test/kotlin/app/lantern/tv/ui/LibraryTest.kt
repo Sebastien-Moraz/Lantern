@@ -11,6 +11,12 @@ class LibraryTest {
     private fun titles(ids: IntRange, name: String) = ids.map { Item(id = "$it", name = name) }
 
     @Test
+    fun `a collection or a folder has the folder icon`() {
+        for (kind in listOf("BoxSet", "Folder")) assertEquals(Icon.Folder, libraryIcon(Item(name = "Animaux", kind = kind)))
+        assertEquals(Icon.Star, libraryIcon(Item(name = "Animés", kind = "CollectionFolder")))
+    }
+
+    @Test
     fun `only the blocks on screen are loaded again`() {
         assertEquals(0, staleBlock(setOf(0, 1, 2), -2, 20))
         assertEquals(1, staleBlock(setOf(1, 2), PAGE - 5, PAGE + 10))

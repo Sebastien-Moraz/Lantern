@@ -1,8 +1,14 @@
 package app.lantern.tv.jellyfin
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,6 +92,65 @@ class ClientTest {
         answer("{}")
         client.setPlayed("i", false)
         assertEquals(listOf("POST", "DELETE"), List(2) { server.takeRequest().method })
+    }
+
+    @Test
+    fun `search covers films, series and episodes`() = runBlocking {
+        answer("""{"Items":[]}""")
+        client.search("lost", 60)
+        val url = server.takeRequest().url
+        assertEquals("Movie,Series,Episode", url.queryParameter("includeItemTypes"))
+        assertEquals("lost", url.queryParameter("searchTerm"))
+    }
+
+    private val mib = 1L shl 20
+
+    @Test
+    fun `warm-up reads the header, the end and around the resume point`() {
+        // 7200 MiB over 7200 s: 1 MiB a second, 40 s of margin
+        val size = 7200 * mib
+        assertEquals(
+            listOf(0L..4 * mib, size - 16 * mib..size - 1, 3560 * mib..3640 * mib),
+            warmUpRanges(size, 7200.0, 3600.0),
+        )
+    }
+
+    @Test
+    fun `warm-up ranges stay in the file, with a bounded margin`() {
+        assertEquals(listOf(0L..999L, 0L..999L, 0L..999L), warmUpRanges(1000, 100.0, 50.0))
+        val size = 1000 * mib
+        // low and high bitrate: margin of 8 to 48 MiB; unknown duration: from the start
+        assertEquals(0L..8 * mib, warmUpRanges(size, 100_000.0, 0.0)[2])
+        assertEquals(size - 48 * mib..size - 1, warmUpRanges(size, 100.0, 500.0)[2])
+        assertEquals(0L..40 * mib, warmUpRanges(size, 0.0, 50.0)[2])
+    }
+
+    private fun film(size: Long?) = Item(id = "f", runTimeTicks = 1_000_000_000, mediaSources = listOf(MediaSource(id = "s", size = size)))
+
+    @Test
+    fun `warm-up asks for the three ranges and ignores errors`() = runBlocking {
+        repeat(3) { answer("gone", 404) }
+        client.warmUp(film(1000), 0.0)
+        val requests = List(3) { server.takeRequest() }
+        for (request in requests) {
+            assertEquals("/Videos/f/stream?static=true&mediaSourceId=s", request.target)
+            assertEquals("bytes=0-999", request.headers["Range"])
+            assertTrue(request.headers["Authorization"]!!.contains("Token=\"secret\""))
+        }
+        // nothing to read without a size
+        client.warmUp(film(null), 0.0)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun `cancelling the warm-up stops the reads at once`() = runBlocking {
+        // answers that never come
+        repeat(3) { server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build()) }
+        val job = launch(Dispatchers.Default) { client.warmUp(film(1000), 0.0) }
+        repeat(3) { server.takeRequest() }
+        withTimeout(2_000) { job.cancelAndJoin() }
+        // the connections are closed, not left to time out
+        withTimeout(2_000) { while (http.dispatcher.runningCallsCount() > 0) delay(10) }
     }
 
     @Test

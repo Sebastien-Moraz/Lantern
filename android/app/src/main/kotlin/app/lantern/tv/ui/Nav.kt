@@ -52,6 +52,8 @@ private val RAIL_OPEN_W = 250.dp
 
 /** Icon of a library: films, series, anime (star), otherwise a folder (as on the desktop). */
 fun libraryIcon(lib: Item): Icon = when {
+    // (a collection or a folder opened as a library, whatever its name)
+    lib.kind == "BoxSet" || lib.kind == "Folder" -> Icon.Folder
     lib.name.lowercase().contains("anim") -> Icon.Star
     lib.collectionType == "movies" -> Icon.Film
     lib.collectionType == "tvshows" -> Icon.Tv
@@ -77,6 +79,8 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
     val labels by animateFloatAsState(if (open) 1f else 0f, tween(if (open) 180 else 80), label = "labels")
     // the entry of the page shown: takes the focus when it enters the navigation
     val current = remember { FocusRequester() }
+    // a collection or a folder has no entry of its own: the home one stands in
+    val unlisted = place is NavPlace.Library && App.views.none { it.id == place.id }
 
     Box(Modifier.fillMaxHeight().width(RAIL_OPEN_W + 200.dp)) {
         // veil over the page: the closed navigation keeps its icons readable over the
@@ -110,7 +114,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 Txt("Lantern", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
             }
             Spacer(Modifier.height(18.dp))
-            NavEntry(Icon.Home, "Accueil", place == NavPlace.Home, labels, current) { App.navigate(HomeScreen()) }
+            NavEntry(Icon.Home, "Accueil", place == NavPlace.Home, labels, current, entry = unlisted) { App.navigate(HomeScreen()) }
             NavEntry(Icon.Search, "Rechercher", place == NavPlace.Search, labels, current) { App.navigate(SearchScreen()) }
             if (App.views.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
@@ -141,12 +145,21 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
 
 /** An entry: icon, then the label once the navigation is open. The page shown has its icon in the accent. */
 @Composable
-private fun NavEntry(icon: Icon, label: String, here: Boolean, labels: Float, current: FocusRequester, onClick: () -> Unit) {
+private fun NavEntry(
+    icon: Icon,
+    label: String,
+    here: Boolean,
+    labels: Float,
+    current: FocusRequester,
+    // takes the focus when it enters the navigation
+    entry: Boolean = false,
+    onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(8.dp)
     Focusable(
         // (the home page is not entered again from itself)
         onClick = { if (!(here && icon == Icon.Home)) onClick() },
-        modifier = Modifier.fillMaxWidth().then(if (here) Modifier.focusRequester(current) else Modifier),
+        modifier = Modifier.fillMaxWidth().then(if (here || entry) Modifier.focusRequester(current) else Modifier),
         shape = shape,
         scale = 1f,
     ) { focused ->

@@ -52,6 +52,8 @@ import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.Lang
+import app.lantern.tv.jellyfin.TechRow
+import app.lantern.tv.jellyfin.techRows
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 
@@ -82,6 +84,8 @@ fun Detail(screen: DetailScreen) {
         if (screen.similar.isEmpty()) attempt { screen.similar = App.client.similar(screen.itemId, 14) }
     }
 
+    WarmUp(screen)
+
     val item = screen.item
     if (item == null) {
         screen.error?.let { Notice("Chargement impossible : $it", error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
@@ -105,6 +109,8 @@ fun Detail(screen: DetailScreen) {
 
         MinimalScroll(top = 140.dp) { LazyColumn(state = screen.page, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 48.dp)) {
             item(key = "header") { Header(screen, item) }
+            val tech = if (item.isPlayable) item.mediaSources.firstOrNull()?.let(::techRows).orEmpty() else emptyList()
+            if (tech.isNotEmpty()) item(key = "tech") { TechInfo(screen, tech) }
             if (item.kind == "Series") {
                 if (screen.seasons.size > 1) item(key = "seasons") { SeasonTabs(screen, item) }
                 val next = screen.nextUp?.id
@@ -125,6 +131,58 @@ fun Detail(screen: DetailScreen) {
                 }
             }
         } }
+    }
+}
+
+/**
+ * Warms up the file the play button would start (see `Client.warmUp`), while the page is on
+ * display: leaving it, or playing, cancels the reads.
+ */
+@Composable
+private fun WarmUp(screen: DetailScreen) {
+    val item = screen.item ?: return
+    val onTop = App.stack.lastOrNull() === screen
+    val target = if (item.kind == "Series") nextEpisodeOf(screen)?.id else item.id.takeIf { item.isPlayable }
+    LaunchedEffect(target, onTop) {
+        if (target == null || !onTop) return@LaunchedEffect
+        attempt {
+            // (an episode of the series page comes without its files)
+            val full = if (item.id == target) item else App.client.item(target)
+            App.client.warmUp(full, if (App.prefs.resume) full.resumeSecs else 0.0)
+        }
+    }
+}
+
+/** Episode the play button of a series starts. */
+private fun nextEpisodeOf(screen: DetailScreen): Item? =
+    screen.nextUp ?: screen.episodes.firstOrNull { !it.played } ?: screen.episodes.firstOrNull()
+
+/**
+ * Video, audio, subtitles and file. Focusable, though pressing it does nothing: with a
+ * remote, the page only scrolls to what takes the focus.
+ */
+@Composable
+private fun TechInfo(screen: DetailScreen, rows: List<TechRow>) {
+    Focusable(
+        {},
+        Modifier.padding(horizontal = EDGE - 12.dp).fillMaxWidth().screenFocus(screen, "tech"),
+        RoundedCornerShape(10.dp),
+        scale = 1f,
+    ) { focused ->
+        Column(
+            Modifier.fillMaxWidth().background(if (focused) S2 else Color.Transparent).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SectionTitle("Informations techniques")
+            for (row in rows) {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Txt(row.label, Modifier.width(110.dp), size = 13.sp, color = T3, weight = FontWeight.SemiBold)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        row.lines.forEach { Txt(it, size = 13.sp, color = T2, lineHeight = 19.sp) }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -220,7 +278,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
     val context = LocalContext.current
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (item.kind == "Series") {
-            val next = screen.nextUp ?: screen.episodes.firstOrNull { !it.played } ?: screen.episodes.firstOrNull()
+            val next = nextEpisodeOf(screen)
             if (next != null) {
                 val code = next.episodeCode.orEmpty()
                 val label = when {

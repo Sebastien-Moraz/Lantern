@@ -76,6 +76,41 @@ class ModelsTest {
     }
 
     @Test
+    fun `technical information of a file`() {
+        val source = JSON.decodeFromString<MediaSource>(
+            """{"Path":"/films/a.mkv","Size":12400000000,"MediaStreams":[
+               {"Type":"Video","Codec":"hevc","Profile":"Main 10","Width":3840,"Height":1600,
+                "VideoRangeType":"DOVIWithHDR10","RealFrameRate":23.976,"BitRate":24600000},
+               {"Type":"Audio","DisplayTitle":"Français - E-AC3 5.1"},
+               {"Type":"Audio","Language":"eng"},
+               {"Type":"Subtitle","DisplayTitle":"Français","IsForced":true},
+               {"Type":"Subtitle"}]}""",
+        )
+        assertEquals(
+            listOf(
+                TechRow("Vidéo", listOf("4K HEVC (Main 10) · Dolby Vision · 23,976 i/s · 25 Mbit/s")),
+                TechRow("Audio", listOf("Français - E-AC3 5.1", "eng")),
+                TechRow("Sous-titres", listOf("Français (forcés) · Inconnue")),
+                TechRow("Fichier", listOf("/films/a.mkv · 12,4 Go")),
+            ),
+            techRows(source),
+        )
+    }
+
+    @Test
+    fun `technical information with little known`() {
+        val source = MediaSource(
+            container = "mp4",
+            mediaStreams = listOf(MediaStream(kind = "Video", codec = "h264", width = 640, height = 360, videoRangeType = "SDR", realFrameRate = 25f)),
+        )
+        assertEquals(
+            listOf(TechRow("Vidéo", listOf("360p H264 · 25 i/s")), TechRow("Fichier", listOf("mp4"))),
+            techRows(source),
+        )
+        assertTrue(techRows(MediaSource()).isEmpty())
+    }
+
+    @Test
     fun `server addresses`() {
         assertEquals("http://192.168.1.10:8096", normalizeServer(" 192.168.1.10:8096/ "))
         assertEquals("https://jelly.example", normalizeServer("https://jelly.example"))

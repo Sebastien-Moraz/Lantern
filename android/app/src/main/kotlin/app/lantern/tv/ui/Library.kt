@@ -279,6 +279,7 @@ fun Library(screen: LibraryScreen) {
     }
 
     LaunchedEffect(screen) {
+        if (App.views.any { it.id == screen.library.id }) App.rememberLibrary(screen.library.id)
         if (screen.genres.isEmpty()) attempt { screen.genres = App.client.libraryGenres(screen.library) }
         // next page when the end of the loaded posters comes close
         snapshotFlow { screen.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
@@ -384,7 +385,7 @@ fun Search(screen: SearchScreen) {
                 Field(
                     screen.term,
                     { screen.term = it },
-                    "Titre d'un film ou d'une série",
+                    "Titre d'un film, d'une série ou d'un épisode",
                     Modifier.width(460.dp).screenFocus(screen, "field", default = true),
                     icon = Icon.Search,
                 )

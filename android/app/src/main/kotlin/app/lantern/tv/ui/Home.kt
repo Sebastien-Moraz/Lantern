@@ -53,7 +53,9 @@ import app.lantern.tv.DetailScreen
 import app.lantern.tv.HomeData
 import app.lantern.tv.HomeRow
 import app.lantern.tv.HomeScreen
+import app.lantern.tv.LibraryScreen
 import app.lantern.tv.PlayerScreen
+import app.lantern.tv.StartPage
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
@@ -81,9 +83,15 @@ private suspend fun loadHome(): HomeData = coroutineScope {
     HomeData(views.await().filter { it.collectionType !in setOf("music", "books", "photos", "playlists", "livetv") }, rows)
 }
 
+/** Items that hold other items. */
+private val CONTAINER_KINDS = setOf("CollectionFolder", "UserView", "BoxSet", "Folder")
+
 /** What pressing OK on a card does: plays an episode or a film in progress, opens the rest. */
 fun openItem(item: Item, play: Boolean = false) {
-    if (item.isPlayable && (play || item.kind == "Episode")) {
+    if (item.kind in CONTAINER_KINDS) {
+        // a collection or a folder is browsed as a library
+        App.open(LibraryScreen(item))
+    } else if (item.isPlayable && (play || item.kind == "Episode")) {
         App.open(PlayerScreen(item.id, null))
     } else {
         App.open(DetailScreen(item.id))
@@ -112,6 +120,12 @@ fun Home(screen: HomeScreen) {
             screen.error = null
             screen.data = data
             App.views = data.views
+            if (!screen.startPageApplied) {
+                screen.startPageApplied = true
+                if (App.prefs.startPage == StartPage.LastLibrary && App.stack.size == 1) {
+                    data.views.firstOrNull { it.id == App.prefs.lastLibraryId }?.let { App.navigate(LibraryScreen(it)) }
+                }
+            }
             fun row(key: String) = data.rows.firstOrNull { it.key == key }?.items.orEmpty()
             App.showOnTv(row("resume"), row("nextup"))
             // (nothing described yet: the first card)
