@@ -19,4 +19,3 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 
 - **Langues d'interface supplémentaires** : français et anglais sont déjà disponibles ; l'architecture est prête pour d'autres traductions (espagnol, allemand, etc.).
 - **Nouvelles plateformes** : Linux sous X11, macOS, smartphones / tablettes Android et iOS.
-- **Licence** : ajouter un fichier `LICENSE` selon la licence choisie.

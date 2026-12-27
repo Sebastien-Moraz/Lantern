@@ -138,5 +138,8 @@ Sous Linux, les comptes, les préférences et les fichiers récents sont dans `~
 - Mesures de tête KEMAR, W. G. Gardner et K. D. Martin, MIT Media Lab : voir [assets/audio/README.md](assets/audio/README.md).
 - Police Figtree, sous licence OFL : voir [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 
-Lantern est un projet indépendant, sans lien avec Jellyfin. Le dépôt ne contient pas encore de licence
-pour son propre code.
+Lantern est un projet indépendant, sans lien avec Jellyfin. Le code propre à Lantern est publié sous
+licence [PolyForm Noncommercial 1.0.0](LICENSE) (utilisation, modification et redistribution autorisées
+à des fins non commerciales uniquement). Les bibliothèques FFmpeg optionnelles compilées par
+`scripts/build-android-ffmpeg.sh` sont sous GPLv3 et ne doivent pas être redistribuées sous des termes
+plus restrictifs.

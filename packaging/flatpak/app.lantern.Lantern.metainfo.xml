@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- No project_license yet: the repository has no licence file. -->
 <component type="desktop-application">
   <id>app.lantern.Lantern</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
   <name>Lantern</name>
   <summary>Video player for Jellyfin and local files</summary>
   <summary xml:lang="fr">Lecteur vidéo pour Jellyfin et les fichiers locaux</summary>
@@ -12,9 +12,9 @@
 
   <description>
     <p>Lantern plays the films and series of a Jellyfin server, and local files, with libmpv.
-    Its interface is in French.</p>
+    Its interface is available in French and English.</p>
     <p xml:lang="fr">Lantern lit les films et séries d'un serveur Jellyfin, ainsi que les fichiers
-    locaux, avec libmpv.</p>
+    locaux, avec libmpv. L'interface est disponible en français et en anglais.</p>
   </description>
 
   <launchable type="desktop-id">app.lantern.Lantern.desktop</launchable>
