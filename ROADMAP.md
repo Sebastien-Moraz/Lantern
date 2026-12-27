@@ -7,7 +7,6 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
 - **Favoris** : bouton favori sur les fiches (le champ `is_favorite` est déjà désérialisé), filtre « Favoris » en bibliothèque et/ou section dédiée.
 - **Choix de version (`MediaSources` multiples)** : permettre de sélectionner une version lorsqu'un film possède plusieurs fichiers (ex. 4K / 1080p, Director's Cut / Theatrical) au lieu de prendre systématiquement `media_sources.first()`.
 - **Actions par épisode sur la fiche série** : marquer un épisode individuel vu / non vu, ouvrir sa fiche détaillée ou le recommencer depuis le début sans lancer directement la lecture.
-- **Chapitres** : marqueurs sur la barre de progression, liste des chapitres et saut chapitre précédent / suivant.
 - **Sagas / Collections liées et Playlists** : affichage de la collection sur la fiche d'un film, accès et gestion des playlists (actuellement masquées de la navigation).
 - **Recherche et filtres avancés** :
   - recherche par acteur / réalisateur depuis la barre de recherche ;

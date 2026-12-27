@@ -1,5 +1,5 @@
 //! Bottom controls ("Lantern" design): seek bar (buffered, position,
-//! picture preview and time on hover), play, ±10 s, next episode, volume, time,
+//! chapters, picture preview, time and chapter name on hover), play, ±10 s, next episode, volume, time,
 //! subtitles, settings, fullscreen.
 
 use super::*;
@@ -18,13 +18,15 @@ impl Player {
         let record = self.seek_bounds.clone();
         let width = bounds.size.width;
 
+        let chapters = self.chapters();
         // preview (Jellyfin) above the time
         let preview = self.jellyfin.as_ref().and_then(|j| j.trickplay.as_ref());
         let hover = self.seek_hover_x.filter(|_| st.duration > 0.).map(|x| {
             let f = Self::fraction_at(bounds, x);
             let secs = f as f64 * st.duration;
             let h = preview.map_or(0., |t| PREVIEW_W * t.info.height as f32 / t.info.width.max(1) as f32);
-            let w = if preview.is_some() { PREVIEW_W } else { 80. };
+            let chapter = current_chapter(chapters, secs).map(|i| chapter_label(chapters, i));
+            let w = if preview.is_some() || chapter.is_some() { PREVIEW_W } else { 80. };
             let left = (x - bounds.origin.x - px(w / 2.)).max(px(0.)).min(width - px(w));
             div()
                 .absolute()
@@ -52,16 +54,34 @@ impl Player {
                 .child(
                     div()
                         .h(px(26.))
+                        .max_w_full()
                         .px(px(10.))
                         .flex()
                         .items_center()
+                        .gap(px(8.))
                         .rounded(px(6.))
                         .bg(theme::c(theme::BG).opacity(0.9))
                         .text_size(px(13.))
                         .font_weight(FontWeight::BOLD)
-                        .child(fmt_time(secs)),
+                        .child(div().flex_none().child(fmt_time(secs)))
+                        .children(chapter.map(|name| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::c(theme::T2))
+                                .child(name)
+                        })),
                 )
         });
+        // start of each chapter (the first one, at the very beginning, needs no marker)
+        let chapter_marks = chapters
+            .iter()
+            .map(|c| (c.start_secs() / dur) as f32)
+            .filter(|f| st.duration > 0. && *f > 0. && *f < 1.)
+            .map(|f| {
+                div().absolute().top_0().left(relative(f)).ml(px(-1.)).w(px(2.)).h_full().bg(white().opacity(0.8))
+            });
         // vertical marker at the hovered position
         let marker = self.seek_hover_x.filter(|_| self.scrubbing.is_none()).map(|x| {
             div()
@@ -111,7 +131,8 @@ impl Player {
                     .bg(white().opacity(0.26))
                     .overflow_hidden()
                     .child(div().absolute().top_0().left_0().h_full().w(relative(cached)).bg(white().opacity(0.42)))
-                    .child(div().absolute().top_0().left_0().h_full().w(relative(played)).bg(accent())),
+                    .child(div().absolute().top_0().left_0().h_full().w(relative(played)).bg(accent()))
+                    .children(chapter_marks),
             )
             .children(marker)
             // white knob (hover, drag)

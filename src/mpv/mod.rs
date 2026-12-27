@@ -40,6 +40,8 @@ use events::{OBSERVED, event_loop};
 use ffi::*;
 use render::render_loop;
 
+use crate::jellyfin::{Chapter, TICKS_PER_SEC};
+
 #[cfg(target_os = "linux")]
 use subsurface::VideoSurface;
 #[cfg(target_os = "linux")]
@@ -448,6 +450,11 @@ impl Mpv {
             .collect()
     }
 
+    /// Chapters of the current file, in order.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        self.get_string("chapter-list").map(|json| parse_chapters(&json)).unwrap_or_default()
+    }
+
     /// Size (physical pixels) of the area where the video is displayed.
     /// Rendering is done at this size (capped), then redrawn if it changes.
     fn set_target_size(&self, w: u32, h: u32) {
@@ -576,6 +583,19 @@ impl Mpv {
     }
 }
 
+/// mpv's `chapter-list`, as JSON.
+fn parse_chapters(json: &str) -> Vec<Chapter> {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        title: Option<String>,
+        time: f64,
+    }
+    let raw: Vec<Raw> = serde_json::from_str(json).unwrap_or_default();
+    raw.into_iter()
+        .map(|c| Chapter { start_position_ticks: (c.time * TICKS_PER_SEC).round() as i64, name: c.title })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum TrackKind {
     Audio,
@@ -634,5 +654,18 @@ impl Drop for Mpv {
         unsafe {
             av_log_set_level(AV_LOG_QUIET)
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_chapters_of_a_file() {
+        let c = parse_chapters(r#"[{"title":"Intro","time":0.000000},{"time":90.5}]"#);
+        assert_eq!(c.iter().map(Chapter::start_secs).collect::<Vec<_>>(), [0., 90.5]);
+        assert_eq!((c[0].name.as_deref(), c[1].name.as_deref()), (Some("Intro"), None));
+        assert!(parse_chapters("").is_empty());
     }
 }

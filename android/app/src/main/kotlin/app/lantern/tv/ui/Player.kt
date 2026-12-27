@@ -94,6 +94,7 @@ import app.lantern.tv.SubPref
 import app.lantern.tv.jellyfin.Carry
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.SubWish
+import app.lantern.tv.jellyfin.Chapter
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.MediaSegment
@@ -105,6 +106,10 @@ import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.TICKS_PER_SEC
 import app.lantern.tv.jellyfin.Tracks
+import app.lantern.tv.jellyfin.currentAt
+import app.lantern.tv.jellyfin.label
+import app.lantern.tv.jellyfin.nextAfter
+import app.lantern.tv.jellyfin.previousBefore
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.leftScreen
 import app.lantern.tv.player.Mpv
@@ -280,10 +285,10 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
-private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed }
+private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters }
 
 /** Menus opened from "Réglages": back returns to it. */
-private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed)
+private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters)
 
 /** Playback speeds on offer. */
 internal val SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
@@ -577,6 +582,16 @@ fun Player(screen: PlayerScreen) {
         controls = true
     }
 
+    /** Goes to the chapter `index` of the item, and names it. */
+    fun seekToChapter(index: Int) {
+        val chapters = current?.item?.chapters ?: return
+        val chapter = chapters.getOrNull(index) ?: return
+        if (!mpv.loaded) return
+        seekTarget = null
+        mpv.seekTo(chapter.startSecs)
+        notice = chapters.label(index)
+    }
+
     fun skipSegment() {
         val s = segment ?: return
         skipFresh = false
@@ -676,6 +691,15 @@ fun Player(screen: PlayerScreen) {
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (event.type == KeyEventType.KeyDown) seekBy(30.0); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { if (event.type == KeyEventType.KeyDown) seekBy(-30.0); true }
             AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) current?.next?.let { play(it.id, null) }; true }
+            // chapters: only on remotes (or keyboards) that have these keys, the others use the menu
+            AndroidKeyEvent.KEYCODE_PAGE_UP, AndroidKeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> {
+                if (event.type == KeyEventType.KeyDown) current?.item?.chapters?.previousBefore(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
+                true
+            }
+            AndroidKeyEvent.KEYCODE_PAGE_DOWN, AndroidKeyEvent.KEYCODE_MEDIA_SKIP_FORWARD -> {
+                if (event.type == KeyEventType.KeyDown) current?.item?.chapters?.nextAfter(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
+                true
+            }
             else -> false
         }
         if (handled) {
@@ -898,9 +922,14 @@ fun Player(screen: PlayerScreen) {
                         },
                     )
                 }
-                Menu.Settings -> "Réglages" to listOf(
+                Menu.Settings -> "Réglages" to listOfNotNull(
                     Choice("Qualité", false, quality?.label ?: "Originale · ${current.source.resolutionLabel.orEmpty()}", opens = true) {
                         menu = Menu.Quality
+                    },
+                    current.item.chapters.takeIf { it.isNotEmpty() }?.let { chapters ->
+                        Choice("Chapitres", false, chapters.currentAt(mpv.pos)?.let { chapters.label(it) } ?: "${chapters.size}", opens = true) {
+                            menu = Menu.Chapters
+                        }
                     },
                     Choice("Son", false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
                         menu = Menu.Sound
@@ -911,6 +940,13 @@ fun Player(screen: PlayerScreen) {
                     Choice("Recommencer depuis le début", false) { mpv.seekTo(0.0) },
                     Choice("Statistiques de lecture", showStats, if (showStats) "Affichées" else "Masquées") { showStats = !showStats },
                 )
+                Menu.Chapters -> {
+                    val chapters = current.item.chapters
+                    val now = chapters.currentAt(mpv.pos)
+                    "Chapitres" to chapters.mapIndexed { i, c ->
+                        Choice(chapters.label(i), i == now, fmtTime(c.startSecs)) { seekToChapter(i) }
+                    }
+                }
                 Menu.Speed -> "Vitesse" to SPEEDS.map { s ->
                     Choice(fmtSpeed(s), s == mpv.speed) { mpv.setSpeed(s) }
                 }
@@ -999,7 +1035,7 @@ private fun Controls(
         }
 
         Column(Modifier.align(Alignment.BottomStart).padding(start = EDGE, end = EDGE, bottom = 22.dp)) {
-            SeekBar(shown, mpv.duration, active = barFocused, seeking = seeking, preview = preview)
+            SeekBar(shown, mpv.duration, active = barFocused, seeking = seeking, preview = preview, chapters = playback?.item?.chapters.orEmpty())
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Txt(fmtTime(shown), size = 12.sp, weight = FontWeight.SemiBold)
@@ -1051,16 +1087,26 @@ private fun Controls(
 
 /**
  * Progress bar: thicker with a knob while left/right act on it (`active`); while a seek
- * is being chosen, the time aimed at above the knob, with the picture there (`preview`).
+ * is being chosen, the time aimed at above the knob, with the picture there (`preview`)
+ * and the name of the chapter.
  */
 @Composable
-private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boolean, preview: ImageBitmap?) {
+private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boolean, preview: ImageBitmap?, chapters: List<Chapter>) {
     val fraction = if (duration > 0) (pos / duration).toFloat().coerceIn(0f, 1f) else 0f
     val thick by animateDpAsState(if (active) 6.dp else 4.dp, tween(120), label = "bar")
     BoxWithConstraints(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.CenterStart) {
         val width = maxWidth
         Box(Modifier.fillMaxWidth().height(thick).background(Color(0x40FFFFFF), RoundedCornerShape(50)))
         Box(Modifier.fillMaxWidth(fraction).height(thick).background(ACCENT, RoundedCornerShape(50)))
+        // start of each chapter (the first one, at the very beginning, needs no marker)
+        if (duration > 0) {
+            for (chapter in chapters) {
+                val at = (chapter.startSecs / duration).toFloat()
+                if (at > 0f && at < 1f) {
+                    Box(Modifier.offset(x = width * at - 1.dp).width(2.dp).height(thick).background(Color(0xCCFFFFFF)))
+                }
+            }
+        }
         if (active) {
             Box(
                 Modifier
@@ -1070,7 +1116,8 @@ private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boo
             )
         }
         if (seeking) {
-            val w = if (preview != null) PREVIEW_W else 72.dp
+            val chapter = chapters.currentAt(pos)?.let { chapters.label(it) }
+            val w = if (preview != null || chapter != null) PREVIEW_W else 72.dp
             val h = if (preview != null) PREVIEW_W * preview.height / preview.width.coerceAtLeast(1) else 0.dp
             Column(
                 Modifier
@@ -1092,8 +1139,14 @@ private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boo
                     )
                     Spacer(Modifier.height(6.dp))
                 }
-                Box(Modifier.background(T1, RoundedCornerShape(5.dp)).padding(horizontal = 9.dp, vertical = 3.dp)) {
+                Row(
+                    Modifier.background(T1, RoundedCornerShape(5.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
                     Txt(fmtTime(pos), size = 13.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
+                    if (chapter != null) {
+                        Txt(chapter, Modifier.weight(1f, fill = false), size = 13.sp, color = Color(0xFF4A515C), weight = FontWeight.Medium, maxLines = 1)
+                    }
                 }
             }
         }

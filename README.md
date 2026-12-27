@@ -92,6 +92,7 @@ Sans cette première étape, l'APK fonctionne normalement mais le son reste déc
 | `F`, `F11` | Plein écran |
 | `C` | Sous-titres suivants |
 | `S` | Passer le générique |
+| `Page préc.` `Page suiv.`, `[` `]` | Chapitre précédent / suivant |
 | `I` | Statistiques de lecture |
 | `Retour arrière`, `Ctrl+W` | Fermer la vidéo |
 | `Q`, `Ctrl+Q` | Quitter |

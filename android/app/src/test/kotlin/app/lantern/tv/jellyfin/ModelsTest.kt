@@ -58,6 +58,38 @@ class ModelsTest {
         assertNull(Item(remoteTrailers = listOf(Trailer("file:///etc/passwd"), Trailer("intent://x"))).trailerUrl(french = false))
     }
 
+    private val chapters = JSON.decodeFromString<Item>(
+        """{"Id":"f","Chapters":[
+           {"StartPositionTicks":0,"Name":"Prologue","ImageDateModified":"0001-01-01T00:00:00Z"},
+           {"StartPositionTicks":1000000000,"Name":" "},
+           {"StartPositionTicks":2005000000}]}""",
+    ).chapters
+
+    @Test
+    fun `reads chapters`() {
+        assertEquals(listOf(0.0, 100.0, 200.5), chapters.map { it.startSecs })
+        assertEquals(listOf("Prologue", "Chapitre 2", "Chapitre 3"), chapters.indices.map { chapters.label(it) })
+        assertTrue(JSON.decodeFromString<Item>("""{"Id":"f"}""").chapters.isEmpty())
+    }
+
+    @Test
+    fun `finds the chapters around a position`() {
+        fun around(pos: Double) = Triple(chapters.previousBefore(pos), chapters.currentAt(pos), chapters.nextAfter(pos))
+        assertEquals(Triple(0, 0, 1), around(0.0))
+        assertEquals(Triple(0, 0, 1), around(50.0))
+        // just reached (or the frame before): the previous one, then back to its start
+        assertEquals(Triple(0, 1, 2), around(99.96))
+        assertEquals(Triple(0, 1, 2), around(102.0))
+        assertEquals(Triple(1, 1, 2), around(110.0))
+        assertEquals(Triple(2, 2, null), around(500.0))
+        // nothing before a first chapter that starts late, nothing without chapters
+        assertNull(chapters.drop(1).previousBefore(20.0))
+        assertEquals(0, chapters.drop(1).nextAfter(20.0))
+        assertNull(emptyList<Chapter>().currentAt(5.0))
+        assertNull(emptyList<Chapter>().nextAfter(5.0))
+        assertNull(emptyList<Chapter>().previousBefore(5.0))
+    }
+
     @Test
     fun `transcoding only below the original`() {
         val source = MediaSource(bitrate = 12_000_000, mediaStreams = listOf(MediaStream(kind = "Video", width = 1920, height = 800)))

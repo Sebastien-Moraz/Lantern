@@ -41,7 +41,7 @@ private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
 private const val DETAIL_FIELDS =
-    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers"
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers,Chapters"
 
 private const val MIB = 1L shl 20
 

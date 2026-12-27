@@ -140,6 +140,8 @@ impl Render for Player {
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::cycle_subs))
             .on_action(cx.listener(Self::skip_segment))
+            .on_action(cx.listener(Self::go_to_previous_chapter))
+            .on_action(cx.listener(Self::go_to_next_chapter))
             .on_action(cx.listener(Self::close_media))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_stats))

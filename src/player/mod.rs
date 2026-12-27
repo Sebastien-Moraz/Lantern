@@ -22,11 +22,12 @@ use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
     FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, RenderImage, SharedString, Transformation, Window, actions, black, canvas, div, img,
-    linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
+    ObjectFit, Pixels, RenderImage, ScrollHandle, SharedString, Transformation, Window, actions, black, canvas, div,
+    img, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
 };
 
 use crate::icons::Icon;
+use crate::jellyfin::{Chapter, chapter_label, current_chapter, next_chapter, previous_chapter};
 use crate::mpv::{Change, Mpv, Track, TrackKind};
 use crate::ui::format::*;
 use crate::ui::theme;
@@ -88,6 +89,7 @@ enum Menu {
     Shaders,
     Quality,
     Sound,
+    Chapters,
 }
 
 #[derive(Clone, Copy)]
@@ -120,7 +122,11 @@ pub struct Player {
     frame: Option<Arc<RenderImage>>,
     st: Status,
     tracks: Vec<Track>,
+    /// Chapters read by mpv in the current file (used without Jellyfin, see `chapters`).
+    local_chapters: Vec<Chapter>,
     menu: Menu,
+    /// Scroll position of the chapter list.
+    chapters_scroll: ScrollHandle,
     show_remaining: bool,
 
     // --- auto-hiding of the controls
@@ -328,7 +334,9 @@ impl Player {
             frame: None,
             st: Status { idle: true, volume: 100., speed: 1., ..Default::default() },
             tracks: Vec::new(),
+            local_chapters: Vec::new(),
             menu: Menu::Closed,
+            chapters_scroll: ScrollHandle::new(),
             show_remaining: false,
             last_activity: Instant::now(),
             controls_visible: true,
@@ -581,6 +589,9 @@ impl Player {
             }
             self.sound_applied = Some(sound);
         }
+        if ps.file_gen != self.file_gen {
+            self.local_chapters = m.chapters();
+        }
         // back cache: recomputed for each file, then every ~5 s (estimated bitrate)
         if ps.file_gen != self.file_gen || (self.ticks % 33 == 0 && !st.idle) {
             self.file_gen = ps.file_gen;
@@ -620,6 +631,7 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         self.stop_jellyfin(cx);
         self.preparing = false;
+        self.local_chapters.clear();
         self.clear_frame(window, cx);
         // local file: the library is unknown, the folder or file name may tell
         let anime = source.to_lowercase().contains("anime");

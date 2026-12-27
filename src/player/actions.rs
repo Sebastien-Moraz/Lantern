@@ -18,6 +18,8 @@ actions!(
         Escape,
         CycleSubs,
         SkipSegment,
+        PreviousChapter,
+        NextChapter,
         CloseMedia,
         Quit,
         ToggleStats,
@@ -119,6 +121,51 @@ impl Player {
             self.flash(if secs < 0. { Flash::Back } else { Flash::Fwd }, cx);
             self.poke(cx);
         }
+    }
+
+    /// Chapters of the video: the server's, or those mpv reads in a local file.
+    pub(super) fn chapters(&self) -> &[Chapter] {
+        self.jellyfin.as_ref().map_or(&self.local_chapters, |j| &j.item.chapters)
+    }
+
+    pub(super) fn seek_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(start) = self.chapters().get(index).map(Chapter::start_secs) else { return };
+        let label = chapter_label(self.chapters(), index);
+        if let Some(m) = &self.mpv {
+            let _ = m.command(&["seek", &format!("{start:.3}"), "absolute"]);
+            // (at once: pressing again before mpv is there goes one chapter further)
+            self.st.pos = start;
+            self.osd(label, cx);
+            self.poke(cx);
+        }
+    }
+
+    pub(super) fn go_to_previous_chapter(&mut self, _: &PreviousChapter, _: &mut Window, cx: &mut Context<Self>) {
+        self.jump_chapter(previous_chapter, cx)
+    }
+
+    pub(super) fn go_to_next_chapter(&mut self, _: &NextChapter, _: &mut Window, cx: &mut Context<Self>) {
+        self.jump_chapter(next_chapter, cx)
+    }
+
+    fn jump_chapter(&mut self, find: fn(&[Chapter], f64) -> Option<usize>, cx: &mut Context<Self>) {
+        if self.st.idle {
+            return;
+        }
+        if let Some(i) = find(self.chapters(), self.st.pos) {
+            self.seek_to_chapter(i, cx);
+        }
+    }
+
+    /// Opens a submenu of the settings.
+    pub(super) fn open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = menu;
+        if menu == Menu::Chapters {
+            // the list can be long: opened on the current chapter (after the title)
+            let current = current_chapter(self.chapters(), self.st.pos).unwrap_or(0);
+            self.chapters_scroll.scroll_to_item(current + 1);
+        }
+        cx.notify();
     }
 
     /// "Recommencer depuis le début" (menu).

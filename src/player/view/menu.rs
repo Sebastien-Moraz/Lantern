@@ -1,5 +1,5 @@
 //! Settings menu: quality (Jellyfin), statistics, shaders, speed, sound processing,
-//! audio tracks and subtitles.
+//! audio tracks, subtitles and chapters.
 
 use super::*;
 
@@ -78,10 +78,7 @@ impl Player {
                            to: Menu,
                            cx: &mut Context<Self>| {
                     item(id.into())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = to;
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_menu(to, cx)))
                         .child(icon(i, 20.))
                         .child(div().flex_none().child(label))
                         .child(value(value_text))
@@ -106,10 +103,16 @@ impl Player {
                     .jellyfin
                     .as_ref()
                     .map(|_| row("m-quality", Icon::Hd, "Qualité", self.quality_label(), Menu::Quality, cx));
+                let chapters = self.chapters();
+                let chapters_row = (!chapters.is_empty()).then(|| {
+                    let name = current_chapter(chapters, self.st.pos).map(|i| chapter_label(chapters, i));
+                    row("m-chapters", Icon::Chapters, "Chapitres", name.unwrap_or("—".into()), Menu::Chapters, cx)
+                });
                 // order from the mockup: quality, audio, subtitles, speed, shaders, statistics,
-                // then starting over
+                // then starting over (the chapters, if any, come after the quality)
                 quality_row
                     .into_iter()
+                    .chain(chapters_row)
                     .chain([
                         row(
                             "m-audio",
@@ -238,6 +241,33 @@ impl Player {
                         cx,
                     ),
                 ]
+            }
+            Menu::Chapters => {
+                let chapters = self.chapters();
+                let current = current_chapter(chapters, self.st.pos);
+                let mut v = vec![header("Chapitres", cx).into_any_element()];
+                for (i, c) in chapters.iter().enumerate() {
+                    let on = current == Some(i);
+                    v.push(
+                        item(format!("chapter-{i}").into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.menu = Menu::Closed;
+                                this.seek_to_chapter(i, cx);
+                            }))
+                            .when(on, |d| d.font_weight(FontWeight::BOLD))
+                            .child(check(on))
+                            .child(div().flex_1().min_w_0().truncate().child(chapter_label(chapters, i)))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(theme::c(theme::T3))
+                                    .child(fmt_time(c.start_secs())),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                v
             }
             Menu::Speed => {
                 let mut v = vec![header("Vitesse de lecture", cx).into_any_element()];
@@ -458,9 +488,14 @@ impl Player {
             .absolute()
             .bottom(px(112.))
             .right(px(24.))
-            .w(px(if matches!(self.menu, Menu::Shaders | Menu::Sound) { 360. } else { 328. }))
-            .max_h(px(if matches!(self.menu, Menu::Shaders | Menu::Sound) { 520. } else { 420. }))
+            .w(px(if matches!(self.menu, Menu::Shaders | Menu::Sound | Menu::Chapters) { 360. } else { 328. }))
+            .max_h(px(match self.menu {
+                Menu::Shaders | Menu::Sound | Menu::Chapters => 520.,
+                Menu::Main => 470., // all its rows, chapters included
+                _ => 420.,
+            }))
             .overflow_y_scroll()
+            .when(self.menu == Menu::Chapters, |d| d.track_scroll(&self.chapters_scroll))
             .p_2()
             .rounded(px(12.))
             .bg(theme::c(theme::S1).opacity(0.97))

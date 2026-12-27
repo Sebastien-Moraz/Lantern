@@ -34,7 +34,7 @@ const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
 /// Episodes show their overview in the list.
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
 /// Fields requested for a detail page.
-const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers";
+const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers,Chapters";
 
 /// What is remembered between two launches.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
