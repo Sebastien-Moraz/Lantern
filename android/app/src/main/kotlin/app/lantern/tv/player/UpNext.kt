@@ -21,6 +21,13 @@ fun triggerStart(duration: Double, segments: List<MediaSegment>): Double? {
     return credits?.start ?: (duration - LAST_SECONDS).coerceAtLeast(0.0)
 }
 
+/** The next episode is made ready this long before the end of the file, at the latest. */
+private const val PREPARE_SECONDS = 60.0
+
+/** Position from which the next episode is made ready: the last minute, or the credits if they start before. */
+fun prepareStart(duration: Double, segments: List<MediaSegment>): Double? =
+    triggerStart(duration, segments)?.let { minOf(it, duration - PREPARE_SECONDS).coerceAtLeast(0.0) }
+
 /** State of the card for the episode being played (a new one for each playback). */
 data class UpNext(
     val visible: Boolean = false,
@@ -48,8 +55,8 @@ data class UpNext(
      */
     fun tick(pos: Double, trigger: Double?, dt: Double, running: Boolean): UpNext {
         val shown = !cancelled && !started && trigger != null && pos >= trigger
-        // (seeking back: the countdown starts over)
-        return copy(visible = shown, elapsed = if (!shown) 0.0 else if (running) elapsed + dt else elapsed)
+        // (seeking back: the countdown starts over; and it starts whole: `dt` was before the card)
+        return copy(visible = shown, elapsed = if (!shown || !visible) 0.0 else if (running) elapsed + dt else elapsed)
     }
 
     fun cancel() = copy(visible = false, cancelled = true)

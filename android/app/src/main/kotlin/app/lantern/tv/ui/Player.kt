@@ -11,6 +11,26 @@ package app.lantern.tv.ui
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.EnterTransition
 import android.app.Activity
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.lantern.tv.freeImages
+import app.lantern.tv.player.COUNTDOWN
+import app.lantern.tv.player.CutRetry
+import app.lantern.tv.player.MediaNow
+import app.lantern.tv.player.SystemMedia
+import app.lantern.tv.player.prepareStart
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -24,7 +44,6 @@ import androidx.compose.ui.layout.ContentScale
 import app.lantern.tv.decimal
 import app.lantern.tv.jellyfin.trickplayFor
 import app.lantern.tv.player.Trickplay
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
@@ -50,17 +69,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import android.os.SystemClock
-import coil3.compose.AsyncImage
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -158,6 +173,10 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
     var opensAt = 0.0
     var segments by mutableStateOf<List<MediaSegment>>(emptyList())
     var next by mutableStateOf<Item?>(null)
+
+    /** The next episode with its files, made ready near the end of this one. */
+    var nextFiles: Item? = null
+
     /** Card announcing the next episode. */
     var upNext by mutableStateOf(UpNext())
     val audio = source.streams("Audio")
@@ -304,7 +323,19 @@ private class Work {
     /** The server is being told that a stream is over. */
     var closing: Job? = null
     var asked: Asked? = null
+
+    /** Paused since the last title was asked for (by the user, the system, or left): what is being opened starts paused. */
+    var stayPaused = false
 }
+
+private val HOUR = DateTimeFormatter.ofPattern("HH:mm")
+
+/** Segments with a "Passer" button, and those skipped by themselves (setting). */
+private val SKIPPABLE = setOf("Intro", "Outro", "Recap")
+private val AUTO_SKIPPED = setOf("Intro", "Recap")
+
+/** Subtitles with a style of their own (see `Mpv.drawSubtitles`). */
+private val STYLED = setOf("ass", "ssa")
 
 private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters, Group }
 
@@ -319,13 +350,15 @@ internal fun fmtSpeed(speed: Double) = decimal(speed.toString().removeSuffix(".0
 
 /**
  * A line of a menu. `detail`: second line (current value); `opens`: leads to another
- * menu instead of closing.
+ * menu (`id`: which one) instead of closing; `stays`: a switch, the menu stays open.
  */
 internal class Choice(
     val label: String,
     val current: Boolean,
     val detail: String? = null,
     val opens: Boolean = false,
+    val id: Any? = null,
+    val stays: Boolean = false,
     val onClick: () -> Unit,
 )
 
@@ -339,9 +372,13 @@ fun Player(screen: PlayerScreen) {
     var playback by remember { mutableStateOf<Playback?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val work = remember { Work() }
+    val cutRetry = remember { CutRetry() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     var controls by remember { mutableStateOf(true) }
     var menu by remember { mutableStateOf<Menu?>(null) }
+    // the menu just left for the settings: its line has the focus there
+    var menuLeft by remember { mutableStateOf<Menu?>(null) }
     // any key press restarts the delay before the controls hide
     var activity by remember { mutableIntStateOf(0) }
     // position being chosen with left/right, applied once the presses stop
@@ -415,10 +452,10 @@ fun Player(screen: PlayerScreen) {
         // the output chosen before the file opens: switching it after starts the decoder again
         mpv.closeFile()
         mpv.drawSubtitles(stream.quality == null && stream.burned == null && p.gpuCanDraw &&
-            wish.subtitle?.codec?.lowercase() in setOf("ass", "ssa"))
+            wish.subtitle?.codec?.lowercase() in STYLED)
         val shared = followed()
         shared?.opening(again = old != null)
-        mpv.load(stream.url, pos, p.startTracks(stream, wish), startPaused = shared != null)
+        mpv.load(stream.url, pos, p.startTracks(stream, wish), startPaused = shared != null || work.stayPaused)
         // (the end of the stream before must not reach the server after this start)
         work.closing?.join()
         runCatching { p.client.reportStart(p.report(mpv)) }
@@ -432,6 +469,8 @@ fun Player(screen: PlayerScreen) {
         work.opening?.cancel()
         work.extras?.cancel()
         work.asked = Asked(itemId, start, sourceId)
+        work.stayPaused = false
+        cutRetry.reset()
         error = null
         val previous = playback
         val ending = previous?.stream?.let { previous.report(mpv, finished) }
@@ -490,10 +529,11 @@ fun Player(screen: PlayerScreen) {
         if (p.upNext.started) return
         p.upNext = p.upNext.start()
         mpv.pause(true)
-        play(next.id, null, finished = finished)
+        play(next.id, null, finished = finished, known = p.nextFiles)
     }
 
     fun pause(value: Boolean) {
+        work.stayPaused = value
         val shared = followed()
         if (shared != null) shared.askPause(value) else mpv.pause(value)
     }
@@ -511,6 +551,8 @@ fun Player(screen: PlayerScreen) {
         // (the next episode is on its way)
         if (p.upNext.started && App.sync == null) return
         notice = message
+        work.stayPaused = false
+        cutRetry.opened()
         val pos = if (p.stream != null) mpv.pos else p.opensAt
         work.opening?.cancel()
         work.opening = App.scope.launch {
@@ -518,6 +560,36 @@ fun Player(screen: PlayerScreen) {
                 open(p, quality, pos, audio, burn, Wish(audio, subtitle), force)
             }
         }
+    }
+
+    fun cutMessage() = tr("la lecture s'est arrêtée à ${fmtTime(mpv.pos)} : la connexion au serveur a sans doute été perdue", "playback stopped at ${fmtTime(mpv.pos)}: the connection to the server was probably lost")
+
+    /**
+     * The stream was cut (or could not be opened again after a cut): opened again in a moment
+     * where it stopped, with the same tracks. `false` when it has been tried enough (see `CutRetry`).
+     */
+    fun recover(): Boolean {
+        val p = playback ?: return false
+        val stream = p.stream ?: return false
+        // (the next episode is on its way)
+        if (leaving || (p.upNext.started && App.sync == null)) return false
+        // (paused between two tries: it stays so)
+        val first = !cutRetry.pending
+        val wait = cutRetry.next(mpv.pos) ?: return false
+        if (first) work.stayPaused = false
+        val wish = p.wish ?: Wish(p.currentAudio(mpv.tracks), p.currentSubtitle(mpv.tracks)?.takeIf { !it.isImageSubtitle })
+        followed()?.opening(again = true)
+        mpv.buffering = true
+        notice = tr("Connexion perdue, reprise de la lecture…", "Connection lost, resuming playback…") + " (${cutRetry.tries}/${cutRetry.max})"
+        work.opening?.cancel()
+        work.opening = App.scope.launch {
+            delay(wait)
+            attempt({ if (!recover()) error = cutMessage() }) {
+                // (`mpv.pos`: the user may have moved meanwhile)
+                open(p, stream.quality, mpv.pos, wish.audio, stream.burned, wish, force = stream.quality != null)
+            }
+        }
+        return true
     }
 
     // the surface is given back first (a moment), then the page closes
@@ -533,12 +605,45 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
+    /** A command that does not come from the remote: another Jellyfin client, or the system. */
+    fun obey(command: RemoteCommand) {
+        if (leaving) return
+        when (command) {
+            RemoteCommand.PlayPause -> pause(!mpv.paused)
+            RemoteCommand.Pause -> pause(true)
+            RemoteCommand.Unpause -> pause(false)
+            RemoteCommand.Stop -> leave()
+            RemoteCommand.NextTrack -> playNext()
+            is RemoteCommand.Seek -> if (mpv.loaded) {
+                // (takes the place of a position being chosen with left/right)
+                seekTarget = null
+                seekTo(if (mpv.duration > 0) command.secs.coerceAtMost((mpv.duration - 1).coerceAtLeast(0.0)) else command.secs)
+                seekPulse++
+            }
+            else -> {} // (see `App.onRemote`)
+        }
+        activity++
+        controls = true
+    }
+
+    val system = remember {
+        SystemMedia(context) { command ->
+            // (nothing starts while another app is on the screen, nor behind an error)
+            val allowed = when (command) {
+                RemoteCommand.Pause, RemoteCommand.Stop -> true
+                else -> error == null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            }
+            if (allowed) obey(command)
+        }
+    }
+
     // the "Son" setting, applied before the first file and each time it changes
     val formats = remember { passthroughFormats(context) }
     LaunchedEffect(App.sound) { mpv.applySound(App.sound, formats) }
 
     LaunchedEffect(Unit) {
         runCatching { root.requestFocus() }
+        freeImages(context)
         mpv.applySound(App.sound, formats)
         // (once: the next episodes keep the speed chosen in the menu)
         // (a group plays at the normal speed)
@@ -558,6 +663,7 @@ fun Player(screen: PlayerScreen) {
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val hold = ScreenHold(
             release = {
+                work.stayPaused = true
                 // (a group would take the pause for its own: it is left in a moment)
                 if (followed() == null) mpv.pause(true)
                 mpv.releaseSurface()
@@ -570,6 +676,7 @@ fun Player(screen: PlayerScreen) {
             if (screenHold === hold) screenHold = null
             work.opening?.cancel()
             work.extras?.cancel()
+            system.release()
             val last = playback
             val report = last?.stream?.let { last.report(mpv, finished = mpv.ended) }
             mpv.destroy()
@@ -589,13 +696,36 @@ fun Player(screen: PlayerScreen) {
     }
 
     // the app leaves the screen (home button, standby): pause
+    // (not for the times it did before this playback)
+    val leftBefore = remember { leftScreen }
     LaunchedEffect(leftScreen) {
-        if (leftScreen > 0) mpv.pause(true)
+        if (leftScreen > leftBefore) {
+            work.stayPaused = true
+            mpv.pause(true)
+        }
     }
 
     // once the stream is opened: the tracks asked for (the server's preferences at first)
     val current = playback
     val stream = current?.stream
+
+    // what the system shows and drives (its position moves every second: followed out of the composition)
+    LaunchedEffect(current) {
+        val item = current?.item ?: return@LaunchedEffect
+        snapshotFlow {
+            MediaNow(
+                title = item.seriesName ?: item.name,
+                subtitle = if (item.kind == "Episode") listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else null,
+                duration = mpv.duration,
+                pos = mpv.pos,
+                speed = mpv.speed,
+                paused = mpv.paused || error != null,
+                waiting = !mpv.loaded || mpv.buffering,
+                hasNext = current.next != null,
+            )
+        }.collect { system.update(it) }
+    }
+
     LaunchedEffect(stream, mpv.loaded) {
         if (current == null || stream == null || !mpv.loaded) return@LaunchedEffect
         current.wish?.let { wish ->
@@ -617,7 +747,7 @@ fun Player(screen: PlayerScreen) {
     // and a picture the GPU can take (1080p at most, SDR)
     val shownSub = current?.currentSubtitle(mpv.tracks)
     val styled = stream != null && stream.quality == null && shownSub != null &&
-        shownSub.codec?.lowercase() in setOf("ass", "ssa") && current.gpuCanDraw
+        shownSub.codec?.lowercase() in STYLED && current.gpuCanDraw
     // only for the file opened and its own tracks: while the next one opens, the tracks of the
     // last one (or none yet) would switch the output back and forth, which can lock the
     // hardware decoder up; `open` has already chosen the output of the new file
@@ -630,7 +760,9 @@ fun Player(screen: PlayerScreen) {
     }
     DisposableEffect(trickplay) { onDispose { trickplay?.close() } }
     var preview by remember(trickplay) { mutableStateOf<ImageBitmap?>(null) }
-    val previewIndex = if (seeking) trickplay?.index(seekTarget ?: mpv.pos) else null
+    // (what follows the position goes through `derivedStateOf`: this whole page is not to be
+    // composed again every second, only when the result changes)
+    val previewIndex = remember(trickplay) { derivedStateOf { if (seeking) trickplay?.index(seekTarget ?: mpv.pos) else null } }.value
     LaunchedEffect(previewIndex) {
         val t = trickplay ?: return@LaunchedEffect
         val i = previewIndex ?: return@LaunchedEffect
@@ -665,11 +797,28 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
-    // the "Épisode suivant" card and its countdown
+    // near the end: the next episode is made ready, to start at once
+    val preparing = remember(current) {
+        derivedStateOf {
+            current?.next != null && mpv.loaded && mpv.url == current.stream?.url &&
+                prepareStart(mpv.duration, current.segments)?.let { mpv.pos >= it } == true
+        }
+    }.value
+    LaunchedEffect(current, preparing) {
+        val next = current?.next
+        if (!preparing || next == null) return@LaunchedEffect
+        runCatching {
+            val files = current.nextFiles ?: current.client.playerItem(next.id).also { current.nextFiles = it }
+            current.client.warmUp(files, if (App.prefs.resume) files.resumeSecs else 0.0)
+        }
+    }
+
+    // the "Épisode suivant" card and its countdown, in whole seconds (its bar moves by itself,
+    // see `UpNextCard`)
     LaunchedEffect(Unit) {
         var last = SystemClock.elapsedRealtime()
         while (true) {
-            delay(200)
+            delay(1000)
             val now = SystemClock.elapsedRealtime()
             val dt = (now - last) / 1000.0
             last = now
@@ -684,12 +833,19 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
-    LaunchedEffect(mpv.failed) {
-        if (mpv.failed) error = tr("le fichier n'a pas pu être ouvert", "the file could not be opened")
+    // (`mpv.url`: a second failure may follow the first too fast for `failed` to be seen changing)
+    LaunchedEffect(mpv.failed, mpv.url) {
+        if (!mpv.failed) return@LaunchedEffect
+        val afterCut = cutRetry.pending
+        if (afterCut && recover()) return@LaunchedEffect
+        error = if (afterCut) cutMessage() else tr("le fichier n'a pas pu être ouvert", "the file could not be opened")
     }
 
-    LaunchedEffect(mpv.cutOff) {
-        if (mpv.cutOff) error = tr("la lecture s'est arrêtée à ${fmtTime(mpv.pos)} : la connexion au serveur a sans doute été perdue", "playback stopped at ${fmtTime(mpv.pos)}: the connection to the server was probably lost")
+    LaunchedEffect(mpv.cutOff, mpv.url) {
+        if (mpv.cutOff && !recover()) error = cutMessage()
+    }
+    LaunchedEffect(mpv.loaded, mpv.url) {
+        if (mpv.loaded) cutRetry.opened()
     }
 
     // statistics refreshed every second while shown (read off the main thread)
@@ -724,7 +880,9 @@ fun Player(screen: PlayerScreen) {
     }
 
     // the card takes the place of the "Passer" button, and the focus when it shows
-    val upNextShown = current?.upNext?.visible == true && current.next != null && menu == null && error == null
+    val upNextShown = remember(current) {
+        derivedStateOf { current?.upNext?.visible == true && current.next != null && menu == null && error == null }
+    }.value
 
     // the controls hide on their own while the video plays
     LaunchedEffect(activity, mpv.paused, menu, seekTarget) {
@@ -742,9 +900,11 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
-    val segment = current?.segments?.firstOrNull {
-        it.kind in setOf("Intro", "Outro", "Recap") && mpv.pos >= it.start && mpv.pos < it.end - 1
-    }
+    val segment = remember(current) {
+        derivedStateOf { current?.segments?.firstOrNull { it.kind in SKIPPABLE && mpv.pos >= it.start && mpv.pos < it.end - 1 } }
+    }.value
+    // (read by the menus only)
+    val chapterNow = remember(current) { derivedStateOf { current?.item?.chapters?.currentAt(mpv.pos) } }
     // credits running to the end of the file: skipping them ends the item
     val segmentEndsFile = segment != null && segment.kind == "Outro" && mpv.duration > 0 && segment.end >= mpv.duration - 3
 
@@ -814,7 +974,7 @@ fun Player(screen: PlayerScreen) {
         val id = (current?.item?.id ?: "") to s.start
         // (in a group, one player skips them for all)
         val mine = followed() == null || App.sync?.leader == true
-        if (App.prefs.autoSkip && mine && s.kind in setOf("Intro", "Recap") && id !in autoSkipped) {
+        if (App.prefs.autoSkip && mine && s.kind in AUTO_SKIPPED && id !in autoSkipped) {
             autoSkipped += id
             notice = if (s.kind == "Intro") tr("Intro passée", "Intro skipped") else tr("Résumé passé", "Recap skipped")
             seekTo(s.end)
@@ -834,25 +994,7 @@ fun Player(screen: PlayerScreen) {
 
     // commands of another Jellyfin client (web, phone) driving this one
     LaunchedEffect(Unit) {
-        App.remoteCommands.collect { command ->
-            if (leaving) return@collect
-            when (command) {
-                RemoteCommand.PlayPause -> pause(!mpv.paused)
-                RemoteCommand.Pause -> pause(true)
-                RemoteCommand.Unpause -> pause(false)
-                RemoteCommand.Stop -> leave()
-                RemoteCommand.NextTrack -> playNext()
-                is RemoteCommand.Seek -> if (mpv.loaded) {
-                    // (takes the place of a position being chosen with left/right)
-                    seekTarget = null
-                    seekTo(if (mpv.duration > 0) command.secs.coerceAtMost((mpv.duration - 1).coerceAtLeast(0.0)) else command.secs)
-                    seekPulse++
-                }
-                else -> {} // (see `App.onRemote`)
-            }
-            activity++
-            controls = true
-        }
+        App.remoteCommands.collect { obey(it) }
     }
 
     /** Keys while the video itself has the focus (no button, no menu). */
@@ -919,7 +1061,10 @@ fun Player(screen: PlayerScreen) {
 
     BackHandler {
         when {
-            menu in SUBMENUS -> menu = Menu.Settings
+            menu in SUBMENUS -> {
+                menuLeft = menu
+                menu = Menu.Settings
+            }
             menu != null -> {
                 menu = null
                 wantButtons = true
@@ -959,21 +1104,7 @@ fun Player(screen: PlayerScreen) {
         }
 
         // the subtitle is drawn here, unless mpv draws it (styled subtitles)
-        if (mpv.subtitle.isNotBlank() && error == null && !mpv.drawsSubtitles) {
-            BasicText(
-                mpv.subtitle.trim(),
-                Modifier.align(Alignment.BottomCenter).padding(start = 110.dp, end = 110.dp, bottom = if (controls) 150.dp else 40.dp),
-                style = TextStyle(
-                    color = Color.White,
-                    fontSize = 25.sp,
-                    lineHeight = 31.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = figtree(),
-                    textAlign = TextAlign.Center,
-                    shadow = Shadow(Color.Black, Offset(0f, 2f), blurRadius = 8f),
-                ),
-            )
-        }
+        if (error == null) SubtitleText(mpv, Modifier.align(Alignment.BottomCenter), raised = controls)
 
         val message = error
         if (message != null) {
@@ -999,12 +1130,15 @@ fun Player(screen: PlayerScreen) {
             Box(lightFade()) { Controls(
                 playback = current,
                 mpv = mpv,
-                seekTarget = seekTarget,
+                position = { seekTarget ?: mpv.pos },
                 seeking = seeking,
-                preview = preview.takeIf { seeking },
+                preview = { preview },
                 barFocused = rootFocused,
                 buttons = buttons,
-                onMenu = { menu = it },
+                onMenu = {
+                    menuLeft = null
+                    menu = it
+                },
                 onNext = { playNext() },
                 onPlayPause = { pause(!mpv.paused) },
                 onSeek = { seekBy(it) },
@@ -1012,30 +1146,14 @@ fun Player(screen: PlayerScreen) {
             ) }
         }
 
-        stats?.let { lines ->
-            Column(
-                Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = EDGE, top = 96.dp)
-                    .background(Color(0xD912151A), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                for ((label, value) in lines) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Txt(label, Modifier.width(110.dp), size = 12.sp, color = T3)
-                        Txt(value, size = 12.sp, color = T1, maxLines = 1)
-                    }
-                }
-            }
-        }
+        StatsPanel({ stats }, Modifier.align(Alignment.TopStart))
 
         val nextEpisode = current?.next
         if (upNextShown && nextEpisode != null) {
             Box(Modifier.align(Alignment.BottomEnd).padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp)) {
                 UpNextCard(
                     nextEpisode,
-                    current.upNext,
+                    { current.upNext },
                     playFocus = upNextFocus,
                     onPlay = { playNext(finished = true) },
                     onCancel = { cancelUpNext() },
@@ -1045,26 +1163,17 @@ fun Player(screen: PlayerScreen) {
         }
 
         if (segment != null && menu == null && !upNextShown) {
-            val label = when {
-                segment.kind == "Intro" -> tr("Passer l'intro", "Skip intro")
-                segment.kind == "Recap" -> tr("Passer le résumé", "Skip recap")
-                segmentEndsFile && current?.next != null -> tr("Épisode suivant", "Next episode")
-                segmentEndsFile -> tr("Terminer", "Finish")
-                else -> tr("Passer le générique", "Skip credits")
-            }
-            val icon = if (segmentEndsFile && current?.next != null) Icon.Next else Icon.ChevronRight
-            AnimatedVisibility(
-                controls || skipFresh,
-                Modifier.align(Alignment.BottomEnd).padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp),
-                enter = EnterTransition.None,
-                exit = ExitTransition.None,
-            ) {
-                Box(lightFade()) {
-                    SkipButton(label, icon, reachable = controls, hint = !controls, focus = skipFocus, onClick = { skipSegment() }) {
-                        runCatching { root.requestFocus() }
-                    }
-                }
-            }
+            SkipOverlay(
+                segment.kind,
+                endsFile = segmentEndsFile,
+                hasNext = current?.next != null,
+                visible = controls || skipFresh,
+                controls = controls,
+                focus = skipFocus,
+                modifier = Modifier.align(Alignment.BottomEnd),
+                onSkip = { skipSegment() },
+                onDown = { runCatching { root.requestFocus() } },
+            )
         }
 
         notice?.let {
@@ -1139,16 +1248,17 @@ fun Player(screen: PlayerScreen) {
                     // (without the audio filters, the treatments go through a stereo mix)
                     val stereo = if (PASSTHROUGH_IN_MPV) "" else tr(" (stéréo)", " (stereo)")
                     tr("Son", "Sound") to output + listOf(
-                        Choice(tr("Renfort des dialogues$stereo", "Dialogue boost$stereo"), sound.dialogue) {
+                        Choice(tr("Renfort des dialogues$stereo", "Dialogue boost$stereo"), sound.dialogue, stays = true) {
                             App.chooseSound(sound.copy(dialogue = !sound.dialogue))
                         },
-                        Choice(tr("Mode nuit$stereo", "Night mode$stereo"), sound.night) {
+                        Choice(tr("Mode nuit$stereo", "Night mode$stereo"), sound.night, stays = true) {
                             App.chooseSound(sound.copy(night = !sound.night))
                         },
                         Choice(
                             tr("Normalisation du volume", "Volume normalization"),
                             sound.normalize,
                             if (PASSTHROUGH_IN_MPV) null else tr("Sans effet dans cette version de l'application", "No effect in this version of the app"),
+                            stays = true,
                         ) {
                             App.chooseSound(sound.copy(normalize = !sound.normalize))
                         },
@@ -1156,21 +1266,21 @@ fun Player(screen: PlayerScreen) {
                 }
                 Menu.Settings -> tr("Réglages", "Settings") to listOfNotNull(
                     App.sync?.group?.let { g ->
-                        Choice("SyncPlay", false, groupBadge(g), opens = true) { menu = Menu.Group }
+                        Choice("SyncPlay", false, groupBadge(g), opens = true, id = Menu.Group) { menu = Menu.Group }
                     },
-                    Choice(tr("Qualité", "Quality"), false, quality?.label ?: tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), opens = true) {
+                    Choice(tr("Qualité", "Quality"), false, quality?.label ?: tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), opens = true, id = Menu.Quality) {
                         menu = Menu.Quality
                     },
                     current.item.chapters.takeIf { it.isNotEmpty() }?.let { chapters ->
-                        Choice(tr("Chapitres", "Chapters"), false, chapters.currentAt(mpv.pos)?.let { chapters.label(it) } ?: "${chapters.size}", opens = true) {
+                        Choice(tr("Chapitres", "Chapters"), false, chapterNow.value?.let { chapters.label(it) } ?: "${chapters.size}", opens = true, id = Menu.Chapters) {
                             menu = Menu.Chapters
                         }
                     },
-                    Choice(tr("Son", "Sound"), false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
+                    Choice(tr("Son", "Sound"), false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true, id = Menu.Sound) {
                         menu = Menu.Sound
                     },
                     // (a group plays at the normal speed)
-                    if (followed() != null) null else Choice(tr("Vitesse", "Speed"), false, fmtSpeed(mpv.speed), opens = true) {
+                    if (followed() != null) null else Choice(tr("Vitesse", "Speed"), false, fmtSpeed(mpv.speed), opens = true, id = Menu.Speed) {
                         menu = Menu.Speed
                     },
                     Choice(tr("Recommencer depuis le début", "Start over"), false) { seekTo(0.0) },
@@ -1178,7 +1288,7 @@ fun Player(screen: PlayerScreen) {
                 )
                 Menu.Chapters -> {
                     val chapters = current.item.chapters
-                    val now = chapters.currentAt(mpv.pos)
+                    val now = chapterNow.value
                     tr("Chapitres", "Chapters") to chapters.mapIndexed { i, c ->
                         Choice(chapters.label(i), i == now, fmtTime(c.startSecs)) { seekToChapter(i) }
                     }
@@ -1203,7 +1313,7 @@ fun Player(screen: PlayerScreen) {
                 }
             }
             key(open) {
-                ChoiceMenu(title, choices, wide = open == Menu.Sound || open == Menu.Settings) {
+                ChoiceMenu(title, choices, wide = open == Menu.Sound || open == Menu.Settings, focusOn = menuLeft.takeIf { open == Menu.Settings }) {
                     menu = null
                     wantButtons = true
                 }
@@ -1221,9 +1331,9 @@ fun Player(screen: PlayerScreen) {
 private fun Controls(
     playback: Playback?,
     mpv: Mpv,
-    seekTarget: Double?,
+    position: () -> Double,
     seeking: Boolean,
-    preview: ImageBitmap?,
+    preview: () -> ImageBitmap?,
     barFocused: Boolean,
     buttons: FocusRequester,
     onMenu: (Menu) -> Unit,
@@ -1232,25 +1342,14 @@ private fun Controls(
     onSeek: (Double) -> Unit,
     onUp: () -> Unit,
 ) {
-    val shown = seekTarget ?: mpv.pos
-    // the clock, and when the video ends at this pace
-    var now by remember { mutableStateOf(LocalTime.now()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = LocalTime.now()
-            delay(5_000)
-        }
-    }
-    val clock = DateTimeFormatter.ofPattern("HH:mm")
-
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth().height(140.dp).background(Brush.verticalGradient(listOf(Color(0xB8000000), Color.Transparent))))
+        Box(Modifier.fillMaxWidth().height(140.dp).background(TOP_VEIL))
         Box(
             Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
                 .height(220.dp)
-                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x8C000000), Color(0xD9000000)))),
+                .background(BOTTOM_VEIL),
         )
 
         Row(Modifier.fillMaxWidth().padding(start = EDGE, end = EDGE, top = 26.dp), verticalAlignment = Alignment.Top) {
@@ -1266,11 +1365,7 @@ private fun Controls(
                 }
             }
             Column(horizontalAlignment = Alignment.End) {
-                Txt(now.format(clock), size = 19.sp, weight = FontWeight.Bold)
-                if (mpv.duration > 0) {
-                    val end = now.plusSeconds(((mpv.duration - shown) / mpv.speed).coerceAtLeast(0.0).toLong())
-                    Txt(tr("Fin à ${end.format(clock)}", "Ends at ${end.format(clock)}"), size = 12.sp, color = T2, weight = FontWeight.Medium)
-                }
+                Clock(mpv, position)
                 App.sync?.group?.let { g ->
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1282,15 +1377,9 @@ private fun Controls(
         }
 
         Column(Modifier.align(Alignment.BottomStart).padding(start = EDGE, end = EDGE, bottom = 22.dp)) {
-            SeekBar(shown, mpv.duration, active = barFocused, seeking = seeking, preview = preview, chapters = playback?.item?.chapters.orEmpty())
+            SeekBar(position, mpv.duration, active = barFocused, seeking = seeking, preview = preview, chapters = playback?.item?.chapters.orEmpty())
             Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Txt(fmtTime(shown), size = 12.sp, weight = FontWeight.SemiBold)
-                Spacer(Modifier.weight(1f))
-                if (mpv.duration > 0) {
-                    Txt("−" + fmtTime((mpv.duration - shown).coerceAtLeast(0.0)), size = 12.sp, color = T2, weight = FontWeight.Medium)
-                }
-            }
+            TimeLabels(position, mpv.duration)
             Spacer(Modifier.height(10.dp))
             Row(
                 Modifier
@@ -1332,68 +1421,161 @@ private fun Controls(
     }
 }
 
+/** Shades behind the texts at the top of the video, and behind the controls at the bottom. */
+private val TOP_VEIL = Brush.verticalGradient(listOf(Color(0xB8000000), Color.Transparent))
+private val BOTTOM_VEIL = Brush.verticalGradient(listOf(Color.Transparent, Color(0x8C000000), Color(0xD9000000)))
+
+// What follows is all that is composed again as the position moves: each piece reads it for
+// itself (`position`), and as late as possible.
+
+/** The clock, and when the video ends at this pace. */
+@Composable
+private fun Clock(mpv: Mpv, position: () -> Double) {
+    var now by remember { mutableStateOf(LocalTime.now()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = LocalTime.now()
+            delay(5_000)
+        }
+    }
+    // (the texts change once a minute)
+    val time by remember { derivedStateOf { now.format(HOUR) } }
+    val end by remember(position) {
+        derivedStateOf {
+            if (mpv.duration <= 0) null
+            else now.plusSeconds(((mpv.duration - position()) / mpv.speed).coerceAtLeast(0.0).toLong()).format(HOUR)
+        }
+    }
+    Txt(time, size = 19.sp, weight = FontWeight.Bold)
+    end?.let { Txt(tr("Fin à $it", "Ends at $it"), size = 12.sp, color = T2, weight = FontWeight.Medium) }
+}
+
+/** Time gone by and time left, under the progress bar. */
+@Composable
+private fun TimeLabels(position: () -> Double, duration: Double) {
+    val pos = position()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Txt(fmtTime(pos), size = 12.sp, weight = FontWeight.SemiBold)
+        Spacer(Modifier.weight(1f))
+        if (duration > 0) {
+            Txt("−" + fmtTime((duration - pos).coerceAtLeast(0.0)), size = 12.sp, color = T2, weight = FontWeight.Medium)
+        }
+    }
+}
+
+/** The subtitle of the moment, above the controls when they show (`raised`); nothing when mpv draws it. */
+@Composable
+private fun SubtitleText(mpv: Mpv, modifier: Modifier, raised: Boolean) {
+    if (mpv.subtitle.isBlank() || mpv.drawsSubtitles) return
+    BasicText(
+        mpv.subtitle.trim(),
+        modifier.padding(start = 110.dp, end = 110.dp, bottom = if (raised) 150.dp else 40.dp),
+        style = TextStyle(
+            color = Color.White,
+            fontSize = 25.sp,
+            lineHeight = 31.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = figtree(),
+            textAlign = TextAlign.Center,
+            // (a small blur: it is worked out again for each subtitle, over the video)
+            shadow = Shadow(Color.Black, Offset(0f, 2f), blurRadius = 3f),
+        ),
+    )
+}
+
+/** Statistics of the playback (label, value), renewed every second. */
+@Composable
+private fun StatsPanel(stats: () -> List<Pair<String, String>>?, modifier: Modifier) {
+    val lines = stats() ?: return
+    Column(
+        modifier
+            .padding(start = EDGE, top = 96.dp)
+            .background(Color(0xD912151A), RoundedCornerShape(10.dp))
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        for ((label, value) in lines) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Txt(label, Modifier.width(110.dp), size = 12.sp, color = T3)
+                Txt(value, size = 12.sp, color = T1, maxLines = 1)
+            }
+        }
+    }
+}
+
 /**
  * Progress bar: thicker with a knob while left/right act on it (`active`); while a seek
  * is being chosen, the time aimed at above the knob, with the picture there (`preview`)
- * and the name of the chapter.
+ * and the name of the chapter. The position is read when drawing: the bar moves without
+ * being composed again.
  */
 @Composable
-private fun SeekBar(pos: Double, duration: Double, active: Boolean, seeking: Boolean, preview: ImageBitmap?, chapters: List<Chapter>) {
-    val fraction = if (duration > 0) (pos / duration).toFloat().coerceIn(0f, 1f) else 0f
-    val thick by animateDpAsState(if (active) 6.dp else 4.dp, tween(120), label = "bar")
-    BoxWithConstraints(Modifier.fillMaxWidth().height(18.dp), contentAlignment = Alignment.CenterStart) {
-        val width = maxWidth
-        Box(Modifier.fillMaxWidth().height(thick).background(Color(0x40FFFFFF), RoundedCornerShape(50)))
-        Box(Modifier.fillMaxWidth(fraction).height(thick).background(ACCENT, RoundedCornerShape(50)))
-        // start of each chapter (the first one, at the very beginning, needs no marker)
-        if (duration > 0) {
-            for (chapter in chapters) {
-                val at = (chapter.startSecs / duration).toFloat()
-                if (at > 0f && at < 1f) {
-                    Box(Modifier.offset(x = width * at - 1.dp).width(2.dp).height(thick).background(Color(0xCCFFFFFF)))
+private fun SeekBar(position: () -> Double, duration: Double, active: Boolean, seeking: Boolean, preview: () -> ImageBitmap?, chapters: List<Chapter>) {
+    val thick = animateDpAsState(if (active) 6.dp else 4.dp, tween(120), label = "bar")
+    Box(
+        Modifier.fillMaxWidth().height(18.dp).drawBehind {
+            val h = thick.value.toPx()
+            val top = (size.height - h) / 2
+            val round = CornerRadius(h / 2)
+            val x = size.width * playedPart(position(), duration)
+            drawRoundRect(Color(0x40FFFFFF), Offset(0f, top), Size(size.width, h), round)
+            drawRoundRect(ACCENT, Offset(0f, top), Size(x, h), round)
+            // start of each chapter (the first one, at the very beginning, needs no marker)
+            if (duration > 0) {
+                for (chapter in chapters) {
+                    val at = (chapter.startSecs / duration).toFloat()
+                    if (at > 0f && at < 1f) drawRect(Color(0xCCFFFFFF), Offset(size.width * at - 1.dp.toPx(), top), Size(2.dp.toPx(), h))
                 }
             }
-        }
-        if (active) {
-            Box(
-                Modifier
-                    .offset(x = (width * fraction - 7.dp).coerceIn(0.dp, width - 14.dp))
-                    .size(14.dp)
-                    .background(T1, RoundedCornerShape(50)),
-            )
-        }
-        if (seeking) {
-            val chapter = chapters.currentAt(pos)?.let { chapters.label(it) }
-            val w = if (preview != null || chapter != null) PREVIEW_W else 72.dp
-            val h = if (preview != null) PREVIEW_W * preview.height / preview.width.coerceAtLeast(1) else 0.dp
-            Column(
-                Modifier
-                    .offset(x = (width * fraction - w / 2).coerceIn(0.dp, width - w), y = (-22).dp)
-                    // (taller than the bar: it rises above it)
-                    .wrapContentHeight(Alignment.Bottom, unbounded = true)
-                    .width(w),
-                horizontalAlignment = Alignment.CenterHorizontally,
+            if (active) {
+                val r = 7.dp.toPx()
+                drawCircle(T1, r, Offset(x.coerceIn(r, size.width - r), size.height / 2))
+            }
+        },
+    ) {
+        if (seeking) SeekPreview(position(), duration, preview(), chapters)
+    }
+}
+
+/** Part of the video gone by (0..1). */
+private fun playedPart(pos: Double, duration: Double) = if (duration > 0) (pos / duration).toFloat().coerceIn(0f, 1f) else 0f
+
+/** Above the progress bar while seeking: the picture at `pos`, the time and the chapter. */
+@Composable
+private fun SeekPreview(pos: Double, duration: Double, preview: ImageBitmap?, chapters: List<Chapter>) {
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+        val width = maxWidth
+        val fraction = playedPart(pos, duration)
+        val chapter = chapters.currentAt(pos)?.let { chapters.label(it) }
+        val w = if (preview != null || chapter != null) PREVIEW_W else 72.dp
+        val h = if (preview != null) PREVIEW_W * preview.height / preview.width.coerceAtLeast(1) else 0.dp
+        Column(
+            Modifier
+                .offset(x = (width * fraction - w / 2).coerceIn(0.dp, width - w), y = (-22).dp)
+                // (taller than the bar: it rises above it)
+                .wrapContentHeight(Alignment.Bottom, unbounded = true)
+                .width(w),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (preview != null) {
+                Image(
+                    preview,
+                    null,
+                    Modifier
+                        .size(w, h)
+                        .clip(RoundedCornerShape(6.dp))
+                        .border(2.dp, T1, RoundedCornerShape(6.dp)),
+                    contentScale = ContentScale.Crop,
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            Row(
+                Modifier.background(T1, RoundedCornerShape(5.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                if (preview != null) {
-                    Image(
-                        preview,
-                        null,
-                        Modifier
-                            .size(w, h)
-                            .clip(RoundedCornerShape(6.dp))
-                            .border(2.dp, T1, RoundedCornerShape(6.dp)),
-                        contentScale = ContentScale.Crop,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                }
-                Row(
-                    Modifier.background(T1, RoundedCornerShape(5.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Txt(fmtTime(pos), size = 13.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
-                    if (chapter != null) {
-                        Txt(chapter, Modifier.weight(1f, fill = false), size = 13.sp, color = Color(0xFF4A515C), weight = FontWeight.Medium, maxLines = 1)
-                    }
+                Txt(fmtTime(pos), size = 13.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
+                if (chapter != null) {
+                    Txt(chapter, Modifier.weight(1f, fill = false), size = 13.sp, color = Color(0xFF4A515C), weight = FontWeight.Medium, maxLines = 1)
                 }
             }
         }
@@ -1413,7 +1595,6 @@ private fun RoundButton(icon: Icon, label: String, onClick: () -> Unit, modifier
                 .height(size)
                 .widthIn(min = size)
                 .background(if (focused) T1 else Color(0x2EFFFFFF))
-                .animateContentSize(tween(140))
                 .padding(horizontal = if (focused) 13.dp else 0.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
@@ -1434,12 +1615,16 @@ private fun RoundButton(icon: Icon, label: String, onClick: () -> Unit, modifier
 @Composable
 private fun UpNextCard(
     next: Item,
-    state: UpNext,
+    state: () -> UpNext,
     playFocus: FocusRequester,
     onPlay: () -> Unit,
     onCancel: () -> Unit,
     onDown: () -> Unit,
 ) {
+    // Moves on to where the next second ends, and no further: a pause stops it there.
+    val bar = remember { Animatable(0f) }
+    val elapsed = state().elapsed
+    LaunchedEffect(elapsed) { bar.animateTo(((elapsed + 1) / COUNTDOWN).toFloat().coerceAtMost(1f), tween(1000, easing = LinearEasing)) }
     Column(
         Modifier
             .width(380.dp)
@@ -1449,16 +1634,16 @@ private fun UpNextCard(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(128.dp, 72.dp).clip(RoundedCornerShape(8.dp)).background(S2)) {
-                App.client.landscapeUrl(next)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-            }
+            // (its size on a 1080p interface)
+            Box(Modifier.size(128.dp, 72.dp)) { CardImage(App.client.landscapeUrl(next, maxWidth = 256)) }
             Column(Modifier.weight(1f)) {
                 Overline(tr("Épisode suivant", "Next episode"))
                 Txt(listOfNotNull(next.episodeCode, next.name).joinToString(" · "), size = 14.sp, weight = FontWeight.Bold, maxLines = 2)
-                Txt(tr("Dans ${state.secondsLeft} s", "In ${state.secondsLeft} s"), size = 13.sp, color = T2)
+                val left = state().secondsLeft
+                Txt(tr("Dans $left s", "In $left s"), size = 13.sp, color = T2)
             }
         }
-        ProgressBar(state.fraction, Modifier.fillMaxWidth())
+        MovingBar({ bar.value }, Modifier.fillMaxWidth())
         Row(
             Modifier
                 .onPreviewKeyEvent {
@@ -1474,6 +1659,38 @@ private fun UpNextCard(
         ) {
             PillButton(tr("Lire maintenant", "Play now"), onPlay, Modifier.focusRequester(playFocus), primary = true, icon = Icon.Play)
             PillButton(tr("Annuler", "Cancel"), onCancel)
+        }
+    }
+}
+
+/** The skip button of a segment (its `kind`), named after what it leads to; `endsFile`: nothing follows it. */
+@Composable
+private fun SkipOverlay(
+    kind: String,
+    endsFile: Boolean,
+    hasNext: Boolean,
+    visible: Boolean,
+    controls: Boolean,
+    focus: FocusRequester,
+    modifier: Modifier,
+    onSkip: () -> Unit,
+    onDown: () -> Unit,
+) {
+    val label = when {
+        kind == "Intro" -> tr("Passer l'intro", "Skip intro")
+        kind == "Recap" -> tr("Passer le résumé", "Skip recap")
+        endsFile && hasNext -> tr("Épisode suivant", "Next episode")
+        endsFile -> tr("Terminer", "Finish")
+        else -> tr("Passer le générique", "Skip credits")
+    }
+    AnimatedVisibility(
+        visible,
+        modifier.padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp),
+        enter = EnterTransition.None,
+        exit = ExitTransition.None,
+    ) {
+        Box(lightFade()) {
+            SkipButton(label, if (endsFile && hasNext) Icon.Next else Icon.ChevronRight, reachable = controls, hint = !controls, focus = focus, onClick = onSkip, onDown = onDown)
         }
     }
 }
@@ -1521,68 +1738,86 @@ private fun SkipButton(label: String, icon: Icon, reachable: Boolean, hint: Bool
     }
 }
 
-/** Panel on the right: a list of choices, the current one having the focus. */
+/** Shade behind a menu. */
+private val MENU_VEIL = Brush.horizontalGradient(0.5f to Color.Transparent, 1f to Color(0x99000000))
+
+/**
+ * Panel on the right: a list of choices, the current one having the focus (or the one whose
+ * `id` is `focusOn`). Opaque, and only the choices in view are composed: a film may have fifty
+ * chapters, and as many subtitles.
+ */
 @Composable
-internal fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = false, onClose: () -> Unit) {
+internal fun ChoiceMenu(title: String, choices: List<Choice>, wide: Boolean = false, focusOn: Any? = null, onClose: () -> Unit) {
     val focus = remember { FocusRequester() }
     // (the choice that has the focus when the menu opens: it must not move afterwards)
-    val initial = remember { choices.indexOfFirst { it.current }.coerceAtLeast(0) }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val initial = remember {
+        choices.indexOfFirst { focusOn != null && it.id == focusOn }.takeIf { it >= 0 }
+            ?: choices.indexOfFirst { it.current }.coerceAtLeast(0)
+    }
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = (initial - 2).coerceAtLeast(0))
+    LaunchedEffect(Unit) {
+        // (the lines are only there once the list has been laid out)
+        repeat(10) {
+            if (runCatching { focus.requestFocus(FocusDirection.Enter) }.getOrDefault(false)) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
     val submenus = choices.any { it.opens }
 
-    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.5f to Color.Transparent, 1f to Color(0x99000000)))) {
+    Box(Modifier.fillMaxSize().background(MENU_VEIL)) {
         Column(
             Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 28.dp, top = 28.dp, bottom = 28.dp)
                 .width(if (wide) 420.dp else 360.dp)
-                .background(S1.copy(alpha = 0.97f), RoundedCornerShape(14.dp))
+                .background(S1, RoundedCornerShape(14.dp))
                 .border(1.dp, LINE, RoundedCornerShape(14.dp))
                 .padding(horizontal = 14.dp, vertical = 20.dp)
-                .verticalScroll(rememberScrollState())
                 // the focus stays in the menu: the buttons behind it are out of reach
                 .focusProperties { onExit = { cancelFocusChange() } }
                 .focusGroup(),
         ) {
             Txt(title, Modifier.padding(start = 12.dp), size = 20.sp, weight = FontWeight.ExtraBold)
             Spacer(Modifier.height(14.dp))
-            choices.forEachIndexed { index, choice ->
-                Focusable(
-                    onClick = {
+            LazyColumn(Modifier.weight(1f, fill = false), list) {
+                itemsIndexed(choices) { index, choice ->
+                    ChoiceLine(choice, submenus, if (index == initial) Modifier.focusRequester(focus) else Modifier) {
                         choice.onClick()
-                        if (!choice.opens) onClose()
-                    },
-                    modifier = Modifier.padding(vertical = 2.dp).then(if (index == initial) Modifier.focusRequester(focus) else Modifier),
-                    shape = RoundedCornerShape(8.dp),
-                    scale = 1.02f,
-                ) { focused ->
-                    Row(
-                        Modifier.fillMaxWidth().background(if (focused) T1 else Color.Transparent).padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // (a menu leading to others has no check column)
-                        if (!submenus) {
-                            Box(Modifier.size(18.dp), Alignment.Center) {
-                                if (choice.current) IconView(Icon.Check, 18.dp, if (focused) BG else ACCENT)
-                            }
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Txt(
-                                choice.label,
-                                size = 15.sp,
-                                weight = if (choice.current || choice.opens) FontWeight.Bold else FontWeight.Medium,
-                                color = if (focused) BG else if (choice.current || choice.opens) T1 else T2,
-                                maxLines = 2,
-                            )
-                            choice.detail?.let {
-                                Txt(it, size = 12.sp, color = if (focused) Color(0xFF4A515C) else T3, maxLines = 1)
-                            }
-                        }
-                        if (choice.opens) IconView(Icon.ChevronRight, 18.dp, if (focused) BG else T3)
+                        if (!choice.opens && !choice.stays) onClose()
                     }
                 }
             }
+        }
+    }
+}
+
+/** A line of a menu. `submenus`: the menu leads to others, it has no check column. */
+@Composable
+private fun ChoiceLine(choice: Choice, submenus: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Focusable(onClick, Modifier.padding(vertical = 2.dp).then(modifier), RoundedCornerShape(8.dp), scale = 1.02f) { focused ->
+        Row(
+            Modifier.fillMaxWidth().background(if (focused) T1 else Color.Transparent).padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!submenus) {
+                Box(Modifier.size(18.dp), Alignment.Center) {
+                    if (choice.current) IconView(Icon.Check, 18.dp, if (focused) BG else ACCENT)
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Txt(
+                    choice.label,
+                    size = 15.sp,
+                    weight = if (choice.current || choice.opens) FontWeight.Bold else FontWeight.Medium,
+                    color = if (focused) BG else if (choice.current || choice.opens) T1 else T2,
+                    maxLines = 2,
+                )
+                choice.detail?.let {
+                    Txt(it, size = 12.sp, color = if (focused) Color(0xFF4A515C) else T3, maxLines = 1)
+                }
+            }
+            if (choice.opens) IconView(Icon.ChevronRight, 18.dp, if (focused) BG else T3)
         }
     }
 }

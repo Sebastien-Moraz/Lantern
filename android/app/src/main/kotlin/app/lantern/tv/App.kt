@@ -3,6 +3,9 @@ package app.lantern.tv
 
 import android.app.Application
 import android.content.Context
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.getValue
@@ -44,11 +47,27 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-class LanternApp : Application() {
+/** Share of the memory allowed to the app that the images kept in memory may take. */
+private const val IMAGE_MEMORY = 0.18
+
+class LanternApp : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         App.init(this)
     }
+
+    /** (the images keep all their colours: with fewer, the dark gradients show bands) */
+    override fun newImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
+        .memoryCache { MemoryCache.Builder().maxSizePercent(context, IMAGE_MEMORY).build() }
+        .build()
+}
+
+/**
+ * A video is about to open: the images no page shows any more are let go, to leave the memory of
+ * a 32-bit app to mpv. (Those of the page kept under the player stay with it.)
+ */
+fun freeImages(context: Context) {
+    SingletonImageLoader.get(context).memoryCache?.trimToSize(0)
 }
 
 /** A screen of the app, with what it keeps while another screen is shown above it. */
@@ -71,6 +90,8 @@ class HomeScreen : Screen() {
     var error by mutableStateOf<String?>(null)
     /** The "Ouvrir Lantern sur" preference has been applied once for this session. */
     var startPageApplied = false
+    /** Card described in the upper part of the page, still there when the page is shown again. */
+    var described by mutableStateOf<Pair<Item, HomeRow>?>(null)
     val list = LazyListState()
     val rows = HashMap<String, LazyListState>()
 }
@@ -290,8 +311,23 @@ object App {
         private set
 
     /** (changed through `choosePrefs`, which saves them; the setter is open to the tests only) */
-    var prefs by mutableStateOf(Prefs())
-        internal set
+    var prefs: Prefs
+        get() = allPrefs
+        internal set(value) {
+            allPrefs = value
+            uiLang = value.uiLang
+            accent = value.accent
+        }
+    private var allPrefs by mutableStateOf(Prefs())
+
+    /**
+     * Language and accent of `prefs`, as states of their own: nearly everything on the screen
+     * reads them, and would be drawn again whenever any other preference changes.
+     */
+    var uiLang by mutableStateOf(Prefs().uiLang)
+        private set
+    var accent by mutableIntStateOf(Prefs().accent)
+        private set
 
     fun choosePrefs(p: Prefs) {
         prefs = p

@@ -9,21 +9,17 @@ import coil3.request.transformations
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -44,7 +40,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -155,10 +152,11 @@ fun Home(screen: HomeScreen) {
     // The card described in the upper part of the screen: the focused one, once the
     // focus rests on it. Changing the large backdrop at every step of a held key
     // would cost more than the device's graphics chip can draw in a frame.
-    var described by remember { mutableStateOf<Pair<Item, HomeRow>?>(null) }
+    // (kept by the screen: coming back from a title shows it at once)
+    val described = screen.described
     LaunchedEffect(focused) {
-        if (described != null) delay(220)
-        if (focused != null) described = focused
+        if (screen.described != null) delay(220)
+        if (focused != null) screen.described = focused
     }
     val nav = remember { FocusRequester() }
     var navFocused by remember { mutableStateOf(false) }
@@ -183,11 +181,11 @@ fun Home(screen: HomeScreen) {
             }
         }
         // (the described card follows the news: progress, watched mark)
-        described = described?.let { (item, row) ->
+        screen.described = screen.described?.let { (item, row) ->
             data.rows.firstOrNull { it.key == row.key }?.let { r -> r.items.firstOrNull { it.id == item.id }?.let { it to r } }
-        } ?: described
+        } ?: screen.described
         // (nothing described yet: the first card)
-        if (described == null) described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
+        if (screen.described == null) screen.described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
     }
 
     var tries by remember { mutableIntStateOf(0) }
@@ -307,10 +305,14 @@ private fun Backdrop(item: Item?) {
                 AsyncImage(
                     remember(image) { ImageRequest.Builder(context).data(image).transformations(HOME_FADE).build() },
                     null,
-                    Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).height(330.dp),
+                    Modifier.align(Alignment.TopEnd).fillMaxWidth(0.68f).height(330.dp).graphicsLayer {
+                        // (read at drawing time: the fade recomposes nothing)
+                        alpha = if (image == incoming) fade.value else 1f
+                        // (a single image: no surface in between to blend it)
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                    },
                     contentScale = ContentScale.Crop,
                     alignment = Alignment.TopCenter,
-                    alpha = if (image == incoming) fade.value else 1f,
                     onSuccess = { loaded = image },
                     // (the previous one stays)
                     onError = { if (incoming == image) incoming = null },
@@ -345,11 +347,8 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
         Spacer(Modifier.height(8.dp))
         val logo = App.client.logoUrl(item)
         val title = item.seriesName ?: item.name
-        if (logo != null) {
-            AsyncImage(logo, title, Modifier.height(72.dp).width(320.dp), contentScale = ContentScale.Fit, alignment = Alignment.BottomStart)
-        } else {
-            Txt(title, Modifier.fillMaxWidth(0.6f), size = 32.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 36.sp)
-        }
+        val text = @Composable { Txt(title, Modifier.fillMaxWidth(0.6f), size = 32.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 36.sp) }
+        if (logo != null) LogoTitle(logo, 72.dp, 320.dp, text) else text()
         Spacer(Modifier.height(10.dp))
         MetaLine(
             buildList {

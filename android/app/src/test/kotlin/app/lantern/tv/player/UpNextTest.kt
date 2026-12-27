@@ -39,6 +39,21 @@ class UpNextTest {
     }
 
     @Test
+    fun theCountdownStartsWhole() {
+        // (the second before the card does not count)
+        assertEquals(10, UpNext().tick(100.0, 100.0, 1.0, true).secondsLeft)
+    }
+
+    @Test
+    fun theNextEpisodeIsMadeReadyInTheLastMinuteOrAtTheCredits() {
+        assertEquals(1140.0, prepareStart(1200.0, emptyList())!!, 0.001)
+        assertEquals(1100.0, prepareStart(1200.0, listOf(segment("Outro", 1100.0, 1199.0)))!!, 0.001)
+        assertEquals(1140.0, prepareStart(1200.0, listOf(segment("Outro", 1170.0, 1199.0)))!!, 0.001)
+        assertEquals(0.0, prepareStart(30.0, emptyList())!!, 0.001)
+        assertNull(prepareStart(0.0, emptyList()))
+    }
+
+    @Test
     fun seekingBackHidesTheCardAndRestartsTheCountdown() {
         val u = UpNext().tick(105.0, 100.0, 7.0, true).tick(50.0, 100.0, 1.0, true)
         assertFalse(u.visible)

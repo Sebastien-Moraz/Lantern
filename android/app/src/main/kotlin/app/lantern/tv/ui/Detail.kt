@@ -44,6 +44,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -289,7 +293,12 @@ private fun TechInfo(screen: DetailScreen, rows: List<TechRow>) {
         scale = 1f,
     ) { focused ->
         Column(
-            Modifier.fillMaxWidth().background(if (focused) S2 else Color.Transparent).padding(12.dp),
+            Modifier
+                .fillMaxWidth()
+                .background(if (focused) S2 else Color.Transparent)
+                // a thin line in the accent beside the title: the block has the focus, but nothing to press
+                .drawBehind { if (focused) drawRoundRect(ACCENT, Offset(4.dp.toPx(), 14.dp.toPx()), Size(3.dp.toPx(), 18.dp.toPx()), CornerRadius(2.dp.toPx())) }
+                .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SectionTitle(tr("Informations techniques", "Technical information"))
@@ -345,11 +354,8 @@ private fun Header(screen: DetailScreen, item: Item) {
             val logo = App.client.logoUrl(item)
             val series = item.seriesName.takeIf { item.kind == "Episode" }
             val title = series ?: item.name
-            if (logo != null) {
-                AsyncImage(logo, title, Modifier.height(88.dp).width(380.dp), contentScale = ContentScale.Fit, alignment = Alignment.BottomStart)
-            } else {
-                Txt(title, size = 36.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 40.sp)
-            }
+            val text = @Composable { Txt(title, size = 36.sp, weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 40.sp) }
+            if (logo != null) LogoTitle(logo, 88.dp, 380.dp, text) else text()
             if (series != null) Txt(item.name, size = 20.sp, weight = FontWeight.Bold, maxLines = 2)
             MetaLine(facts(screen, item), rating = item.communityRating)
             if (item.genres.isNotEmpty()) {
@@ -577,8 +583,9 @@ private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean, menuClo
                     .padding(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                Box(Modifier.size(208.dp, 117.dp).clip(RoundedCornerShape(8.dp)).background(S2)) {
-                    App.client.landscapeUrl(ep)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+                Box(Modifier.size(208.dp, 117.dp)) {
+                    // (its size on a 1080p interface)
+                    CardImage(App.client.landscapeUrl(ep, maxWidth = 416))
                     if (ep.played) {
                         Box(
                             Modifier.align(Alignment.TopEnd).padding(7.dp).size(22.dp).background(Color(0xA8000000), RoundedCornerShape(50)),

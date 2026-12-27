@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -60,12 +61,15 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -147,7 +151,7 @@ val LANTERN = Color(0xFFFF8C2B)
 val ACCENTS = listOf(0x3FD0F2, 0xE50914, 0xFF7A3D, 0xC8F03C, 0xA78BFA, 0xFF6FB5, 0xF3F5F7)
 
 /** Accent chosen in the settings (progress, main button, selection, badges). */
-val ACCENT: Color get() = Color(0xFF000000 or App.prefs.accent.toLong())
+val ACCENT: Color get() = Color(0xFF000000 or App.accent.toLong())
 
 /** Text and icons placed on the accent: dark on a light accent, white on a dark one. */
 val ON_ACCENT: Color get() = if (ACCENT.luminance() > 0.3f) Color(0xFF04181E) else Color.White
@@ -351,6 +355,39 @@ fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, track: Color = C
     }
 }
 
+/** The same for a bar that moves all the time: `fraction` is read when drawing, nothing is recomposed. */
+@Composable
+fun MovingBar(fraction: () -> Float, modifier: Modifier = Modifier, track: Color = Color(0x40FFFFFF)) {
+    Box(
+        modifier.height(4.dp).drawBehind {
+            val round = CornerRadius(size.height / 2)
+            drawRoundRect(track, cornerRadius = round)
+            drawRoundRect(ACCENT, size = Size(size.width * fraction().coerceIn(0f, 1f), size.height), cornerRadius = round)
+        },
+    )
+}
+
+/**
+ * Title of a page as its logo, the text standing in for it while it loads and if it cannot be.
+ * Both take the same place (`height`): nothing moves when the logo arrives.
+ */
+@Composable
+fun LogoTitle(logo: String, height: Dp, width: Dp, title: @Composable () -> Unit) = key(logo) {
+    var loaded by remember { mutableStateOf(false) }
+    Box(Modifier.heightIn(min = height), Alignment.BottomStart) {
+        // (looked at when drawing: a logo already in memory shows at once, without the text before it)
+        Box(Modifier.drawWithContent { if (!loaded) drawContent() }) { title() }
+        AsyncImage(
+            logo,
+            null,
+            Modifier.height(height).width(width),
+            contentScale = ContentScale.Fit,
+            alignment = Alignment.BottomStart,
+            onSuccess = { loaded = true },
+        )
+    }
+}
+
 /** "38 % · reste 1 h 59 min" for an item being watched. */
 fun leftText(item: Item): String? {
     val p = item.progress ?: return null
@@ -529,7 +566,7 @@ private class CardSurface(private val radius: Float) : Painter() {
  * the graphics chip 3 ms a frame (out of 10) on a page of posters.
  */
 @Composable
-private fun CardImage(url: String?) {
+internal fun CardImage(url: String?) {
     val radius = with(LocalDensity.current) { CARD_RADIUS.toPx() }
     val context = LocalPlatformContext.current
     val surface = remember(radius) { CardSurface(radius) }

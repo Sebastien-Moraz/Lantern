@@ -15,6 +15,7 @@ import app.lantern.tv.jellyfin.decadeLabel
 import app.lantern.tv.jellyfin.label
 import app.lantern.tv.jellyfin.techRows
 import app.lantern.tv.player.Sound
+import app.lantern.tv.ui.ACCENT
 import app.lantern.tv.ui.fmtSpeed
 import app.lantern.tv.ui.leftText
 import org.junit.After
@@ -56,6 +57,45 @@ class I18nTest {
             dispose()
         }
         assertTrue(read.isNotEmpty())
+    }
+
+    /** The states `block` reads. */
+    private fun reads(block: () -> Unit): Set<Any> {
+        val read = mutableSetOf<Any>()
+        Snapshot.takeSnapshot { read += it }.run {
+            enter(block)
+            dispose()
+        }
+        return read
+    }
+
+    /** The states that change with the preferences becoming `prefs`. */
+    private fun writes(prefs: Prefs): Set<Any> {
+        val written = mutableSetOf<Any>()
+        Snapshot.takeMutableSnapshot(writeObserver = { written += it }).run {
+            enter { App.prefs = prefs }
+            dispose()
+        }
+        return written
+    }
+
+    @Test
+    fun `texts and accent only follow their own preference`() {
+        val text = reads { tr("a", "b") }
+        val accent = reads { ACCENT }
+        val other = writes(Prefs(hideAfter = 12, autoSkip = true, lastLibraryId = "x"))
+        assertTrue(other.isNotEmpty())
+        assertTrue((other intersect (text + accent)).isEmpty())
+        assertEquals(text, writes(Prefs(uiLang = UiLang.English)) intersect (text + accent))
+        assertEquals(accent, writes(Prefs(accent = 0xE50914)) intersect (text + accent))
+    }
+
+    @Test
+    fun `language and accent follow the preferences`() {
+        App.prefs = Prefs(uiLang = UiLang.English, accent = 0xE50914)
+        assertEquals(UiLang.English to 0xE50914, App.uiLang to App.accent)
+        App.prefs = Prefs()
+        assertEquals(Prefs().uiLang to Prefs().accent, App.uiLang to App.accent)
     }
 
     @Test

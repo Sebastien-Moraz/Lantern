@@ -25,17 +25,17 @@ enum class UiLang {
 }
 
 /**
- * The text in the language of the interface. It reads `App.prefs`, a Compose state: what shows
+ * The text in the language of the interface. It reads `App.uiLang`, a Compose state: what shows
  * it is drawn again when the language changes. (A text must therefore not be kept in a screen
  * or a top-level value: keep what it is made from, and call `tr` when showing it.)
  */
-fun tr(fr: String, en: String): String = when (App.prefs.uiLang) {
+fun tr(fr: String, en: String): String = when (App.uiLang) {
     UiLang.French -> fr
     UiLang.English -> en
 }
 
 /** A number already written with a point ("1.25"), with the decimal mark of the language. */
-fun decimal(number: String): String = when (App.prefs.uiLang) {
+fun decimal(number: String): String = when (App.uiLang) {
     UiLang.French -> number.replace('.', ',')
     UiLang.English -> number
 }
@@ -46,7 +46,7 @@ fun decimal(format: String, value: Number): String = decimal(String.format(Local
 /** "1 234" (narrow space between thousands, as on the desktop) or "1,234". */
 fun thousands(n: Int): String {
     val text = String.format(Locale.ROOT, "%,d", n)
-    return when (App.prefs.uiLang) {
+    return when (App.uiLang) {
         UiLang.French -> text.replace(',', '\u202F')
         UiLang.English -> text
     }
