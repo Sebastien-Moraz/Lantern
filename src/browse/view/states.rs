@@ -63,8 +63,8 @@ impl Browser {
                             .on_click(cx.listener(|this, _, _, cx| this.retry_now(cx))),
                     )
                     .child(
-                        button("change-server", Btn::Secondary, None, "Changer de serveur")
-                            .on_click(cx.listener(|this, _, window, cx| this.change_server(window, cx))),
+                        button("change-server", Btn::Secondary, None, "Autre compte ou serveur")
+                            .on_click(cx.listener(|this, _, window, cx| this.add_account(window, cx))),
                     )
                     .child(button("go-local", Btn::Ghost, None, "Lire un fichier local").on_click(
                         cx.listener(|this, _, window, cx| this.navigate(crate::browse::Nav::Local, window, cx)),

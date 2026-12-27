@@ -72,7 +72,7 @@ private val GRID_POSTER_W = 120.dp
  * posters). `takesFocus`: the first poster gets the focus when nothing of the screen had it.
  */
 @Composable
-private fun PosterGrid(
+internal fun PosterGrid(
     screen: Screen,
     state: LazyGridState,
     items: List<Item>,
@@ -150,7 +150,7 @@ private fun PosterGrid(
 }
 
 /** A line of the grid as wide as the grid (title, toolbar). */
-private fun LazyGridScope.fullLine(key: String, content: @Composable () -> Unit) {
+internal fun LazyGridScope.fullLine(key: String, content: @Composable () -> Unit) {
     item(key = key, span = { GridItemSpan(maxLineSpan) }) { content() }
 }
 

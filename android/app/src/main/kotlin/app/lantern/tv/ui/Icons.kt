@@ -47,6 +47,7 @@ enum class Icon(private vararg val strokes: IconStroke) {
     Pause(rect(6f, 5f, 4.2f, 14f, 1f, filled = true), rect(13.8f, 5f, 4.2f, 14f, 1f, filled = true)),
     Subtitles(rect(3f, 5f, 18f, 14f, 2.5f), IconStroke("M7 15h4M13.5 15H17M7 11.5h2.5M12 11.5h5")),
     Settings(IconStroke("M4 7h9M17 7h3M4 17h3M11 17h9"), circle(15f, 7f, 2f), circle(9f, 17f, 2f)),
+    Add(IconStroke("M12 5v14M5 12h14")),
     Check(IconStroke("M5 12.5l4.5 4.5L19 7.5")),
     Next(IconStroke("M6 5.5v13l9-6.5z", filled = true), IconStroke("M18 5.5v13")),
     Stats(IconStroke("M3 12h4l2.5-6 4 12 2.5-6h5")),

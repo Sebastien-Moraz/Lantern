@@ -5,7 +5,8 @@ use gpui::{AnyElement, Context, Div, FontWeight, div, linear_color_stop, linear_
 
 use crate::browse::{Browser, LoginStep};
 use crate::icons::Icon;
-use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, T2, T3, c};
+use crate::jellyfin::Session;
+use crate::ui::theme::{BG, ERR, LANTERN, LINE, S1, S2, S3, T2, T3, c};
 use crate::ui::widgets::{Btn, button, icon, mini_spinner};
 
 /// Field label (12 px, bold, secondary).
@@ -116,12 +117,81 @@ impl Browser {
             }))
     }
 
+    /// Accounts signed in on this computer, but the one in use.
+    pub(super) fn other_accounts(&self) -> impl Iterator<Item = &Session> {
+        let current = self.client.as_ref().map(|c| c.session());
+        self.accounts.iter().filter(move |a| !current.is_some_and(|c| c.same_account(a)))
+    }
+
+    /// Initial, name and server of an account.
+    pub(super) fn account_label(&self, account: &Session) -> Div {
+        let initial: String = account.user_name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .size(px(32.))
+                    .flex_none()
+                    .rounded(px(16.))
+                    .bg(c(S3))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .child(initial),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(account.user_name.clone()),
+                    )
+                    .child(div().text_size(px(12.)).text_color(c(T3)).truncate().child(account.server_name.clone())),
+            )
+    }
+
+    /// Accounts to go on with without signing in again.
+    fn saved_accounts(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let rows: Vec<_> = self
+            .other_accounts()
+            .enumerate()
+            .map(|(i, account)| {
+                let target = account.clone();
+                div()
+                    .id(("saved-account", i))
+                    .h(px(52.))
+                    .px_3()
+                    .rounded(px(8.))
+                    .bg(c(S2))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(LINE)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_account(target.clone(), cx)))
+                    .child(self.account_label(account))
+            })
+            .collect();
+        (!rows.is_empty())
+            .then(|| div().flex().flex_col().gap_2().child(label("Comptes déjà connectés")).children(rows))
+    }
+
     pub(super) fn login_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let l = &self.login;
         let server_name = self.session.server_name.clone();
         let (title, sub) = match &l.step {
             LoginStep::QuickConnect { .. } => ("Quick Connect", "Valide ce code depuis un appareil déjà connecté."),
             LoginStep::Password => ("Connexion à Jellyfin", "Saisis tes identifiants."),
+            LoginStep::Server if self.adding => ("Ajouter un compte", "Ton compte actuel reste connecté."),
             LoginStep::Server => ("Connexion à Jellyfin", "Indique ton serveur, puis choisis comment te connecter."),
         };
         let error = l.error.clone().map(error_box);
@@ -131,6 +201,7 @@ impl Browser {
                 .flex()
                 .flex_col()
                 .gap_4()
+                .children(self.saved_accounts(cx))
                 .child(div().child(label("Adresse du serveur")).child(l.server.clone()))
                 .child(self.found_servers(cx))
                 .children(error)
@@ -279,6 +350,7 @@ impl Browser {
                         div().flex().items_center().gap_3().child(icon(Icon::Logo, 64.).text_color(c(LANTERN))).child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .child(div().text_size(px(22.)).font_weight(FontWeight::EXTRA_BOLD).child(title))
                                 .child(div().text_size(px(13.)).text_color(c(T2)).child(sub)),
                         ),
@@ -286,12 +358,17 @@ impl Browser {
                     .child(body),
             )
             // no server: local file playback only
-            .child(
+            .child(if self.adding {
+                button("adding-cancel", Btn::Ghost, Some(Icon::ChevronLeft), "Annuler")
+                    .mt_4()
+                    .text_color(c(T2))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_adding(cx)))
+            } else {
                 button("local-only", Btn::Ghost, Some(Icon::Folder), "Lire un fichier local sans serveur")
                     .mt_4()
                     .text_color(c(T2))
-                    .on_click(cx.listener(|this, _, window, cx| this.use_local_only(window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.use_local_only(window, cx)))
+            })
             .into_any_element()
     }
 }

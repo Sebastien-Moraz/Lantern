@@ -3,6 +3,11 @@
 // the list of its episodes. The whole page scrolls as the focus goes down.
 package app.lantern.tv.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.runtime.remember
 import coil3.request.transformations
 import coil3.request.ImageRequest
@@ -23,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,15 +40,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.lantern.tv.App
 import app.lantern.tv.DetailScreen
+import app.lantern.tv.PersonScreen
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.jellyfin.Lang
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 
@@ -66,6 +75,11 @@ fun Detail(screen: DetailScreen) {
                 if (season != null) screen.episodes = App.client.episodes(item.id, season)
             }
         }
+    }
+
+    // (apart: the page does not wait for them, and does without them if they fail)
+    LaunchedEffect(Unit) {
+        if (screen.similar.isEmpty()) attempt { screen.similar = App.client.similar(screen.itemId, 14) }
     }
 
     val item = screen.item
@@ -96,7 +110,41 @@ fun Detail(screen: DetailScreen) {
                 val next = screen.nextUp?.id
                 items(screen.episodes, key = { it.id }) { ep -> EpisodeRow(screen, ep, current = ep.id == next) }
             }
+            if (item.cast.isNotEmpty()) item(key = "cast") {
+                CardsRow("Distribution") {
+                    items(item.cast, key = { it.id }) { person ->
+                        PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
+                    }
+                }
+            }
+            if (screen.similar.isNotEmpty()) item(key = "similar") {
+                CardsRow("Titres similaires") {
+                    items(screen.similar, key = { it.id }) { other ->
+                        PosterCard(other, Modifier.screenFocus(screen, "similar|${other.id}")) { openItem(other) }
+                    }
+                }
+            }
         } }
+    }
+}
+
+/** A title, then a row of cards that scrolls sideways. */
+@Composable
+private fun CardsRow(title: String, cards: LazyListScope.() -> Unit) {
+    Column(Modifier.padding(top = 26.dp)) {
+        SectionTitle(title, Modifier.padding(start = EDGE, bottom = 12.dp))
+        MinimalScroll(top = EDGE, bottom = EDGE) {
+            LazyRow(contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(16.dp), content = cards)
+        }
+    }
+}
+
+/** Opens a trailer in the app that plays it (YouTube). */
+private fun openTrailer(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (e: ActivityNotFoundException) {
+        Toast.makeText(context, "Aucune application pour lire la bande-annonce (YouTube)", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -157,6 +205,7 @@ private fun facts(screen: DetailScreen, item: Item): List<String> = buildList {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Actions(screen: DetailScreen, item: Item) {
     val scope = rememberCoroutineScope()
@@ -168,7 +217,8 @@ private fun Actions(screen: DetailScreen, item: Item) {
             }
         }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    val context = LocalContext.current
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (item.kind == "Series") {
             val next = screen.nextUp ?: screen.episodes.firstOrNull { !it.played } ?: screen.episodes.firstOrNull()
             if (next != null) {
@@ -213,6 +263,9 @@ private fun Actions(screen: DetailScreen, item: Item) {
                 Modifier.screenFocus(screen, "played"),
                 icon = Icon.Check,
             )
+        }
+        item.trailerUrl(french = App.prefs.audio == Lang.French)?.let { url ->
+            PillButton("Bande-annonce", { openTrailer(context, url) }, Modifier.screenFocus(screen, "trailer"), icon = Icon.Film)
         }
     }
 }

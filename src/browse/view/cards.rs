@@ -281,15 +281,6 @@ impl Browser {
             let x = i as f32 * pitch;
             on_screen && x + pitch > left - view_w && x < left + 2. * view_w
         };
-        let scroll = |dir: f32| {
-            let h = handle.clone();
-            move |_: &gpui::ClickEvent, window: &mut Window, _: &mut gpui::App| {
-                let o = h.offset();
-                let max = h.max_offset().width;
-                h.set_offset(point((o.x - px(step * dir)).clamp(-max, px(0.)), o.y));
-                window.refresh();
-            }
-        };
         let cards: Vec<AnyElement> = items
             .iter()
             .enumerate()
@@ -301,6 +292,32 @@ impl Browser {
                 }
             })
             .collect();
+        self.scroll_row(key, title, see_all, step, cards, cx)
+    }
+
+    /// Frame of a scrolling row: title, "See all" (optional), arrows that move by `step`.
+    pub(super) fn scroll_row(
+        &self,
+        key: &str,
+        title: String,
+        see_all: Option<Item>,
+        step: f32,
+        cards: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if cards.is_empty() {
+            return None;
+        }
+        let handle = self.scroll_handle(key);
+        let scroll = |dir: f32| {
+            let h = handle.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, _: &mut gpui::App| {
+                let o = h.offset();
+                let max = h.max_offset().width;
+                h.set_offset(point((o.x - px(step * dir)).clamp(-max, px(0.)), o.y));
+                window.refresh();
+            }
+        };
         Some(
             div()
                 .mt(px(28.))

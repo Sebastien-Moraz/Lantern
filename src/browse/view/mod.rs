@@ -7,6 +7,7 @@ mod item;
 mod library;
 mod local;
 mod login;
+mod person;
 mod prefs;
 mod scrollbar;
 mod search;
@@ -65,6 +66,8 @@ pub(super) struct Picture {
 pub(super) enum Shape {
     /// Vertical 2:3 poster.
     Poster,
+    /// Square portrait of a person, shown in a circle.
+    Portrait,
     /// 16:9 thumbnail (episode, movie backdrop).
     Thumb,
     /// Large backdrop.
@@ -99,6 +102,7 @@ impl Browser {
                 (Some(t), _) => (item.id.as_str(), "Primary", Some(t), poster_w),
                 (None, _) => return None,
             },
+            Shape::Portrait => (item.id.as_str(), "Primary", Some(tag("Primary")?), poster_w),
             Shape::Thumb => {
                 if item.kind == "Episode" && tag("Primary").is_some() {
                     (item.id.as_str(), "Primary", tag("Primary"), thumb_w)
@@ -115,7 +119,11 @@ impl Browser {
             }
         };
         let blur = t.and_then(|t| item.image_blur_hashes.get(kind)?.get(t)).map(String::as_str);
-        Some((cl.image_url(id, kind, t, w), blur))
+        let mut url = cl.image_url(id, kind, t, w);
+        if matches!(shape, Shape::Portrait) {
+            url.push_str(crate::jellyfin::images::SQUARE);
+        }
+        Some((url, blur))
     }
 
     /// Home banner: the backdrop of `item` across the full width, anchored at the top (it is
@@ -207,6 +215,7 @@ impl Browser {
     fn blur(&self, hash: Option<&str>, shape: Shape) -> Option<Arc<RenderImage>> {
         let aspect = match shape {
             Shape::Poster => 2. / 3.,
+            Shape::Portrait => 1.,
             Shape::Thumb | Shape::Backdrop => 16. / 9.,
         };
         self.images.placeholder(hash?, aspect)
@@ -338,7 +347,7 @@ impl Render for Browser {
         self.images.begin_pass();
         *self.scrollbar_shown.borrow_mut() = None;
         let root = div().size_full().flex().bg(c(BG)).text_color(c(theme::T1));
-        if self.client.is_none() && !self.local_only {
+        if self.adding || (self.client.is_none() && !self.local_only) {
             return root.child(self.login_page(cx));
         }
         let page = match self.stack.last() {
@@ -348,6 +357,7 @@ impl Render for Browser {
             Some(Page::Library { .. }) => self.library_page(window, cx),
             Some(Page::Series { .. }) => self.series_page(window, cx),
             Some(Page::Detail { .. }) => self.detail_page(window, cx),
+            Some(Page::Person { .. }) => self.person_page(window, cx),
             Some(Page::Search { .. }) => self.search_page(window, cx),
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),

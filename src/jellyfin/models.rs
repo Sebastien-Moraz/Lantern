@@ -155,6 +155,44 @@ pub const QUALITIES: &[Quality] = &[
     Quality { width: 640, height: 360, bitrate: 420_000 },
 ];
 
+/// Someone who took part in a film or a series.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    /// Character played.
+    pub role: Option<String>,
+    /// "Actor", "GuestStar", "Director", "Writer", "Producer"…
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub primary_image_tag: Option<String>,
+    /// Blurred previews, as for an item.
+    pub image_blur_hashes: Option<HashMap<String, HashMap<String, String>>>,
+}
+
+impl Person {
+    /// The person as a catalogue item (their page, their portrait as its poster).
+    pub fn as_item(&self) -> Item {
+        Item {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: "Person".into(),
+            image_tags: self.primary_image_tag.iter().map(|t| ("Primary".to_string(), t.clone())).collect(),
+            image_blur_hashes: self.image_blur_hashes.clone().unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+}
+
+/// A trailer on the web (YouTube, nearly always).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct Trailer {
+    pub url: String,
+    pub name: Option<String>,
+}
+
 /// A catalogue item: library, film, series, season, episode, folder…
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -199,6 +237,31 @@ pub struct Item {
     pub media_sources: Vec<MediaSource>,
     /// Progress bar previews: file id → width → sheets.
     pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfo>>>,
+    pub people: Vec<Person>,
+    pub remote_trailers: Vec<Trailer>,
+}
+
+impl Item {
+    /// Who the page of the item shows: the actors, then the directors, each only once.
+    pub fn cast(&self) -> Vec<&Person> {
+        let actors = self.people.iter().filter(|p| matches!(p.kind.as_str(), "Actor" | "GuestStar")).take(20);
+        let mut seen = std::collections::HashSet::new();
+        actors
+            .chain(self.people.iter().filter(|p| p.kind == "Director"))
+            .filter(|p| seen.insert(p.id.as_str()))
+            .collect()
+    }
+
+    /// Trailer to open: one dubbed in French if there is and `french`, otherwise the first one.
+    pub fn trailer_url(&self, french: bool) -> Option<&str> {
+        let links =
+            || self.remote_trailers.iter().filter(|t| t.url.starts_with("https://") || t.url.starts_with("http://"));
+        let dubbed = |t: &&Trailer| {
+            let name = t.name.as_deref().unwrap_or_default().to_uppercase();
+            name.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w == "VF" || w == "VFF")
+        };
+        links().find(|t| french && dubbed(t)).or_else(|| links().next()).map(|t| t.url.as_str())
+    }
 }
 
 /// Preview sheets ("trickplay"): JPEGs of `tile_width` × `tile_height`
@@ -348,4 +411,37 @@ pub struct PlaybackReport {
     pub audio_stream_index: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle_stream_index: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(id: &str, kind: &str) -> Person {
+        Person { id: id.into(), kind: kind.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn cast_has_actors_first_then_directors_each_once() {
+        let people = [("d", "Director"), ("a", "Actor"), ("w", "Writer"), ("g", "GuestStar"), ("a", "Director")];
+        let item = Item { people: people.iter().map(|(i, k)| person(i, k)).collect(), ..Default::default() };
+        assert_eq!(item.cast().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a", "g", "d"]);
+    }
+
+    #[test]
+    fn french_trailer_preferred_when_wanted() {
+        let trailer = |url: &str, name: &str| Trailer { url: url.into(), name: Some(name.into()) };
+        let mut item = Item {
+            remote_trailers: vec![
+                trailer("file:///etc/passwd", "VF"),
+                trailer("https://y/1", "13 HOURS - Bande Annonce VOST"),
+                trailer("https://y/2", "13 HOURS - Bande Annonce VF"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(item.trailer_url(true), Some("https://y/2"));
+        assert_eq!(item.trailer_url(false), Some("https://y/1"));
+        item.remote_trailers.truncate(1);
+        assert_eq!(item.trailer_url(true), None); // not a web link
+    }
 }

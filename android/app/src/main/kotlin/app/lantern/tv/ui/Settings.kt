@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lantern.tv.AccountsScreen
 import app.lantern.tv.App
 import app.lantern.tv.BuildConfig
 import app.lantern.tv.SettingsScreen
@@ -197,6 +198,8 @@ fun Settings(screen: SettingsScreen) {
                             Txt("Utilisateur", size = 16.sp, weight = FontWeight.SemiBold)
                             Txt(App.client.session.userName, size = 13.sp, color = T3)
                         }
+                        PillButton("Changer de compte", { App.open(AccountsScreen()) }, Modifier.screenFocus(screen, "accounts"))
+                        Spacer(Modifier.width(10.dp))
                         SignOutButton(screen)
                     }
                 }

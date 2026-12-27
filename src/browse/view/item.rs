@@ -63,7 +63,28 @@ fn track_line(s: &MediaStream) -> String {
     t
 }
 
+/// Opens the trailer in the web browser, if there is one.
+fn trailer_button(item: &Item) -> Option<Stateful<Div>> {
+    let french = crate::prefs::get().audio_lang == crate::prefs::AudioLang::French;
+    let url = item.trailer_url(french)?.to_string();
+    Some(button("trailer", Btn::Ghost, Some(Icon::Film), "Bande-annonce").on_click(move |_, _, cx| cx.open_url(&url)))
+}
+
 impl Browser {
+    /// Under the page of a film or a series: who made it, and similar titles.
+    fn around(&self, item: &Item, similar: &[Item], cx: &mut Context<Self>) -> Div {
+        let key = format!("similar-{}", item.id);
+        div().mt_4().px(px(PAD_X)).children(self.cast_row(item, cx)).children(self.row(
+            &key,
+            "Titres similaires".into(),
+            similar,
+            false,
+            None,
+            true,
+            cx,
+        ))
+    }
+
     /// Back button, then poster + information side by side.
     fn item_header(&self, item: &Item, info: Div, cx: &mut Context<Self>) -> Div {
         div()
@@ -164,7 +185,7 @@ impl Browser {
     // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Detail { item }) = self.stack.last() else { return div().into_any_element() };
+        let Some(Page::Detail { item, similar }) = self.stack.last() else { return div().into_any_element() };
         let resume = item.resume_secs();
         let (a, b, b2, cl) = (item.clone(), item.clone(), item.clone(), item.clone());
         let played = item.played();
@@ -211,7 +232,8 @@ impl Browser {
             .child(
                 button("played", Btn::Ghost, Some(Icon::Check), if played { "Marquer non vu" } else { "Marquer vu" })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_played(&cl, !played, cx))),
-            );
+            )
+            .children(trailer_button(item));
 
         let info = self
             .item_text(title, subtitle, facts, item.community_rating, item)
@@ -232,7 +254,8 @@ impl Browser {
             .size_full()
             .bg(self.page_tint(item))
             .pb(px(PAD_BOTTOM))
-            .child(self.item_header(item, info, cx));
+            .child(self.item_header(item, info, cx))
+            .child(self.around(item, similar, cx));
         self.scrolling(page, cx)
     }
 
@@ -275,7 +298,7 @@ impl Browser {
     // ------------------------------------------------------------ series
 
     pub(super) fn series_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Series { series, seasons, season, episodes, next_up }) = self.stack.last() else {
+        let Some(Page::Series { series, seasons, season, episodes, next_up, similar }) = self.stack.last() else {
             return div().into_any_element();
         };
         let mut facts: Vec<String> = Vec::new();
@@ -331,7 +354,8 @@ impl Browser {
                     if season_played { "Marquer la saison non vue" } else { "Marquer la saison vue" },
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.set_season_played(s.id.clone(), !season_played, cx)))
-            }));
+            }))
+            .children(trailer_button(series));
 
         let info = self.item_text(series.name.clone(), None, facts, series.community_rating, series).child(actions);
 
@@ -370,7 +394,8 @@ impl Browser {
             .bg(self.page_tint(series))
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(series, info, cx))
-            .child(div().mt_8().px(px(PAD_X)).child(tabs).child(div().flex().flex_col().gap_1().children(list)));
+            .child(div().mt_8().px(px(PAD_X)).child(tabs).child(div().flex().flex_col().gap_1().children(list)))
+            .child(self.around(series, similar, cx));
         self.scrolling(page, cx)
     }
 

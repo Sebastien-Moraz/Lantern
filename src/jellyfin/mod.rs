@@ -5,6 +5,7 @@
 //! The session (server, user, token) is kept in
 //! `~/.local/state/lantern/jellyfin.json`, readable only by the user.
 
+pub mod accounts;
 pub mod blurhash;
 pub mod discovery;
 pub mod images;
@@ -33,8 +34,7 @@ const RESUME_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Genres";
 /// Episodes show their overview in the list.
 const EPISODE_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,Overview";
 /// Fields requested for a detail page.
-const DETAIL_FIELDS: &str =
-    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path";
+const DETAIL_FIELDS: &str = "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers";
 
 /// What is remembered between two launches.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -83,12 +83,10 @@ impl Session {
 
 /// Random identifier (128 bits in hexadecimal).
 fn random_id() -> String {
-    let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut b);
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::hash::{BuildHasher, Hasher};
+    // the hash maps' seed: random on every system (Windows has no /dev/urandom)
+    let part = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", part(), part())
 }
 
 /// Item types listed in a library.
@@ -149,6 +147,11 @@ impl Client {
             .build()
             .into();
         Self(Arc::new(Inner { agent, session }))
+    }
+
+    /// The very same client (not another one signed in the same way).
+    pub fn is(&self, other: &Client) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn session(&self) -> &Session {
@@ -424,6 +427,27 @@ impl Client {
             ("includeItemTypes", "Movie,Series,Episode"),
             ("recursive", "true"),
             ("limit", &limit),
+            ("fields", LIST_FIELDS),
+        ];
+        Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
+    }
+
+    /// Titles close to `item_id`.
+    pub fn similar(&self, item_id: &str, limit: u32) -> Result<Vec<Item>> {
+        let limit = limit.to_string();
+        let q = [("userId", self.user()), ("limit", &limit), ("fields", LIST_FIELDS)];
+        Ok(self.get_json::<ItemsResult>(&format!("/Items/{item_id}/Similar"), &q)?.items)
+    }
+
+    /// Films and series of the catalogue a person took part in, newest first.
+    pub fn person_items(&self, person_id: &str) -> Result<Vec<Item>> {
+        let q = [
+            ("userId", self.user()),
+            ("personIds", person_id),
+            ("includeItemTypes", "Movie,Series"),
+            ("recursive", "true"),
+            ("sortBy", "ProductionYear,SortName"),
+            ("sortOrder", "Descending"),
             ("fields", LIST_FIELDS),
         ];
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)

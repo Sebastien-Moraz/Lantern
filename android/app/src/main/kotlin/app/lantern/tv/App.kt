@@ -13,14 +13,20 @@ import androidx.compose.runtime.setValue
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.JSON
+import app.lantern.tv.jellyfin.PendingStop
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.Session
 import app.lantern.tv.jellyfin.randomId
+import app.lantern.tv.jellyfin.sameAccount
+import app.lantern.tv.jellyfin.withAccount
+import app.lantern.tv.jellyfin.withoutAccount
 import app.lantern.tv.player.Sound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class LanternApp : Application() {
     override fun onCreate() {
@@ -74,6 +80,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var seasonByHand = false
     var episodes by mutableStateOf<List<Item>>(emptyList())
     var nextUp by mutableStateOf<Item?>(null)
+    /** Titles close to this one (loaded once: the server does not always give the same). */
+    var similar by mutableStateOf<List<Item>>(emptyList())
     /** The page (header, seasons, episodes), scrolled as the focus goes down. */
     val page = LazyListState()
 }
@@ -84,6 +92,19 @@ class SearchScreen : Screen() {
     var searching by mutableStateOf(false)
     val grid = LazyGridState()
 }
+
+/** An actor or a director, with their films and series of the catalogue. */
+class PersonScreen(val person: app.lantern.tv.jellyfin.Person) : Screen() {
+    var items by mutableStateOf<List<Item>?>(null)
+    var error by mutableStateOf<String?>(null)
+    val grid = LazyGridState()
+}
+
+/** Choice of the account, among those signed in on this device. */
+class AccountsScreen : Screen()
+
+/** Signing in with one more account, the current one staying signed in. */
+class AddAccountScreen : Screen()
 
 class SettingsScreen : Screen() {
     val page = LazyListState()
@@ -172,17 +193,26 @@ object App {
      * and sent again with the next catalogue load, so that the watched mark and the
      * resume point are not lost.
      */
-    fun keepPendingStop(r: app.lantern.tv.jellyfin.PlaybackReport) {
+    fun keepPendingStop(owner: Session, r: app.lantern.tv.jellyfin.PlaybackReport) {
+        val pending = PendingStop(owner.server, owner.userId, r)
         context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
-            .putString("pendingStop", JSON.encodeToString(app.lantern.tv.jellyfin.PlaybackReport.serializer(), r)).apply()
+            .putString("pendingStop", JSON.encodeToString(PendingStop.serializer(), pending)).apply()
     }
 
     suspend fun flushPendingStop() {
         val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
         val text = prefs.getString("pendingStop", null) ?: return
-        val r = runCatching { JSON.decodeFromString(app.lantern.tv.jellyfin.PlaybackReport.serializer(), text) }.getOrNull()
-        if (r == null || runCatching { client.reportStopped(r) }.isSuccess) prefs.edit().remove("pendingStop").apply()
+        val pending = runCatching { JSON.decodeFromString(PendingStop.serializer(), text) }.getOrNull()
+        // sent as the account that was watching, which may not be the one in use now
+        val owner = pending?.let { p -> accounts.firstOrNull { it.server == p.server && it.userId == p.userId } }
+        if (owner == null || runCatching { Client(owner).reportStopped(pending.report) }.isSuccess) {
+            prefs.edit().remove("pendingStop").apply()
+        }
     }
+
+    /** Accounts signed in on this device, the one in use among them. */
+    var accounts by mutableStateOf<List<Session>>(emptyList())
+        private set
 
     /** Screens, the last one being shown. Empty when signed out. */
     val stack = mutableStateListOf<Screen>()
@@ -220,19 +250,52 @@ object App {
         this.prefs = prefs.getString("prefs", null)
             ?.let { runCatching { JSON.decodeFromString(Prefs.serializer(), it) }.getOrNull() }
             ?: Prefs()
+        accounts = prefs.getString("accounts", null)
+            ?.let { runCatching { JSON.decodeFromString(ACCOUNTS, it) }.getOrNull() }
+            .orEmpty()
         useClient(Client(session))
     }
 
+    private val ACCOUNTS = kotlinx.serialization.builtins.ListSerializer(Session.serializer())
+
     /** Remembers the session (even signed out: keeps the server and the device id). */
     fun useClient(c: Client) {
+        val changed = client.session.loggedIn && !client.session.sameAccount(c.session)
         client = c
         views = emptyList()
+        carry = null
+        accounts = accounts.withAccount(c.session)
         context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
-            .putString("session", JSON.encodeToString(Session.serializer(), c.session)).apply()
+            .putString("session", JSON.encodeToString(Session.serializer(), c.session))
+            .putString("accounts", JSON.encodeToString(ACCOUNTS, accounts)).apply()
+        // (the home page of the new account fills the TV's row again)
+        if (changed) scope.launch { WatchNext.clear(context) }
         stack.clear()
         if (c.session.loggedIn) {
             stack += HomeScreen()
         }
+    }
+
+    /** Shows what is in progress on the TV's own home screen. */
+    fun showOnTv(resume: List<Item>, nextUp: List<Item>) {
+        val c = client
+        scope.launch { WatchNext.update(context, c, resume, nextUp) }
+    }
+
+    /** The same, asking the server first (the app is leaving the screen). */
+    fun refreshOnTv() {
+        val c = client
+        scope.launch {
+            delay(1500) // (the position of the playback just paused reaches the server first)
+            WatchNext.refresh(context, c)
+        }
+    }
+
+    /** Plays a title chosen on the TV's home screen, in place of what was playing. */
+    fun playFromTv(itemId: String) {
+        if (!client.session.loggedIn) return
+        while (stack.lastOrNull() is PlayerScreen) stack.removeAt(stack.lastIndex)
+        open(PlayerScreen(itemId, null))
     }
 
     fun open(screen: Screen) {
@@ -248,6 +311,7 @@ object App {
 
     /** The session is no longer valid, or the user signs out: back to the sign-in page. */
     fun signOut() {
+        accounts = accounts.withoutAccount(client.session)
         useClient(Client(client.session.copy(token = "", userId = "", userName = "")))
     }
 }

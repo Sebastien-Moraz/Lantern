@@ -1,0 +1,123 @@
+# Lantern
+
+Un lecteur pour ton serveur [Jellyfin](https://jellyfin.org), en deux applications :
+
+- **Ordinateur** (Linux sous Wayland, Windows) : en Rust, avec GPUI pour l'interface et libmpv pour la lecture.
+- **Android TV / Google TV** : en Kotlin, avec Jetpack Compose et la même libmpv.
+
+L'interface est en français. L'application pour ordinateur lit aussi les fichiers locaux, sans serveur.
+
+## Ce que Lantern sait faire
+
+**Catalogue**
+- Accueil avec « Reprendre » et « À suivre », bibliothèques, recherche.
+- Fiches des films et des séries : distribution, titres similaires, bande-annonce, informations techniques.
+- Page d'un acteur, avec tous ses titres présents sur le serveur.
+- Catalogue tenu à jour en direct : un ajout ou une lecture sur un autre appareil apparaît sans recharger.
+- Plusieurs comptes, sur un ou plusieurs serveurs, sans se déconnecter.
+- Connexion par Quick Connect ou par mot de passe, serveur trouvé tout seul sur le réseau local.
+
+**Lecture**
+- Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
+- Choix de la langue et des sous-titres, réglages du son (dialogues, mode nuit, volume).
+- Aperçus sur la barre de progression, saut des génériques, épisode suivant.
+- Sur ordinateur : agrandissement de l'image par shaders (Anime4K, FSRCNNX), réglable par catégorie.
+
+Les bandes-annonces s'ouvrent dans YouTube : le navigateur sur ordinateur, l'application YouTube sur la TV.
+
+### Limite connue : l'accueil de Google TV
+
+Lantern transmet ses titres en cours à la rangée « Continuer à regarder » du système, par l'interface
+prévue par Android. Sur le Google TV testé, les titres sont bien enregistrés mais l'accueil ne les
+affiche pas. Il semble réservé à certaines applications ; la documentation de Google ne le précise pas.
+L'affichage sur un accueil Android TV classique n'a pas été vérifié.
+
+## Compiler
+
+### Linux
+
+Il faut Rust (édition 2024), une session Wayland et libmpv : `mpv-devel` sous Fedora, `libmpv-dev` sous
+Debian et Ubuntu.
+
+```sh
+cargo run --release
+```
+
+Au premier lancement, Lantern ajoute son icône et son lanceur dans `~/.local/share`.
+
+### Windows (depuis Linux)
+
+Il faut `rustup`, `curl`, `tar` et `7z`. Le reste est téléchargé dans `target/`.
+
+```sh
+scripts/build-windows.sh
+```
+
+Copie ensuite tout le dossier `target/windows-dist/Lantern/` sur le PC et lance `lantern.exe`.
+
+### Android TV
+
+Il faut un JDK 17 ou plus récent, `curl` et `unzip`. Le script télécharge le SDK Android dans `target/`
+et en accepte les licences.
+
+```sh
+scripts/build-android.sh
+adb connect <adresse de la TV>
+adb install -r target/android-dist/Lantern-tv.apk
+```
+
+Le mode développeur et le débogage doivent être activés sur la TV.
+
+Facultatif : `scripts/build-android-ffmpeg.sh`, lancé après une première compilation, reconstruit deux
+bibliothèques de ffmpeg. Elles ajoutent l'envoi direct du Dolby et du DTS à un ampli, et les filtres du
+réglage « Son ». Relance ensuite `scripts/build-android.sh`.
+
+## Raccourcis clavier
+
+| Touche | Action |
+|---|---|
+| `Espace`, `K` | Lecture / pause |
+| `←` `→` | Reculer / avancer de 5 s |
+| `J` `L` | Reculer / avancer de 10 s |
+| `↑` `↓` | Volume |
+| `M` | Couper le son |
+| `F`, `F11` | Plein écran |
+| `C` | Sous-titres suivants |
+| `S` | Passer le générique |
+| `I` | Statistiques de lecture |
+| `Retour arrière`, `Ctrl+W` | Fermer la vidéo |
+| `Q`, `Ctrl+Q` | Quitter |
+
+## Tests
+
+```sh
+cargo test                                      # ordinateur
+cd android && ./gradlew testDebugUnitTest       # Android, sans TV ni serveur
+```
+
+Les tests Android ont besoin du SDK : lance d'abord `scripts/build-android.sh`.
+
+## Où sont les données
+
+Sous Linux, les comptes, les préférences et les fichiers récents sont dans `~/.local/state/lantern/`.
+`jellyfin.json` et `accounts.json` contiennent les jetons de connexion : ne les partage pas.
+
+## Organisation du code
+
+| Dossier | Contenu |
+|---|---|
+| `src/browse` | Catalogue, fiches, comptes et préférences |
+| `src/jellyfin` | Échanges avec le serveur, images, comptes |
+| `src/player`, `src/mpv` | Lecteur et liaison avec libmpv |
+| `android/` | Application Android TV |
+| `shaders/` | Shaders intégrés au programme |
+| `patches/` | Copies modifiées de GPUI, blade-graphics et xattr |
+
+## Crédits
+
+- Shaders Anime4K (bloc97), FSRCNNX et KrigBilateral (igv) : voir [shaders/LICENCES.md](shaders/LICENCES.md).
+- Mesures de tête KEMAR, W. G. Gardner et K. D. Martin, MIT Media Lab : voir [assets/audio/README.md](assets/audio/README.md).
+- Police Figtree, sous licence OFL : voir [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
+
+Lantern est un projet indépendant, sans lien avec Jellyfin. Le dépôt ne contient pas encore de licence
+pour son propre code.

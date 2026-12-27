@@ -110,6 +110,7 @@ import androidx.compose.ui.zIndex
 import app.lantern.tv.App
 import app.lantern.tv.Screen
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.jellyfin.Person
 import coil3.compose.AsyncImage
 
 /** Background of pages. */
@@ -580,6 +581,35 @@ fun PosterCard(
         if (sub.isNotEmpty()) Txt(sub, size = 12.sp, color = T3, maxLines = 1)
     }
 }
+
+/** Portrait of an actor or a director (their initials without one), name and role. */
+@Composable
+fun PersonCard(person: Person, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val (whole, focused) = wholeCard {}
+    Column(modifier.then(whole).width(PERSON_W + 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Focusable(onClick, Modifier.size(PERSON_W), RoundedCornerShape(50), onFocus = focused) {
+            Box(Modifier.fillMaxSize().background(S2), Alignment.Center) {
+                val url = App.client.personUrl(person)
+                if (url != null) {
+                    AsyncImage(url, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+                } else {
+                    Txt(initials(person.name), size = 24.sp, color = T2, weight = FontWeight.ExtraBold)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Txt(person.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
+        val role = if (person.kind == "Director") "Réalisation" else person.role.orEmpty()
+        if (role.isNotEmpty()) Txt(role, size = 12.sp, color = T3, maxLines = 1)
+    }
+}
+
+private val PERSON_W = 92.dp
+
+/** "John Krasinski" → "JK". */
+fun initials(name: String): String =
+    name.split(' ').filter { it.isNotEmpty() }.let { w -> listOfNotNull(w.firstOrNull(), w.drop(1).lastOrNull()) }
+        .joinToString("") { it.take(1).uppercase() }
 
 /** Landscape card (episode, item in progress): image, title, second line. */
 @Composable

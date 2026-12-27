@@ -335,15 +335,13 @@ impl Browser {
                             .child(kv("Utilisateur", self.session.user_name.clone().into_any_element()))
                     },
                 ))
-                .child(
-                    button(
-                        "prefs-change-server",
-                        Btn::Secondary,
-                        None,
-                        if connected { "Changer de serveur" } else { "Se connecter" },
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.change_server(window, cx))),
-                )
+                .child(if connected {
+                    button("prefs-add-account", Btn::Secondary, None, "Ajouter un compte")
+                        .on_click(cx.listener(|this, _, window, cx| this.add_account(window, cx)))
+                } else {
+                    button("prefs-login", Btn::Secondary, None, "Se connecter")
+                        .on_click(cx.listener(|this, _, window, cx| this.change_server(window, cx)))
+                })
                 .when(connected, |d| {
                     d.child(
                         button("prefs-logout", Btn::Ghost, None, "Se déconnecter")
@@ -351,6 +349,23 @@ impl Browser {
                     )
                 }),
         );
+        // the other accounts of this computer
+        let server = server.children(self.other_accounts().enumerate().map(|(i, account)| {
+            let target = account.clone();
+            div()
+                .px(px(22.))
+                .py(px(14.))
+                .border_t_1()
+                .border_color(c(LINE))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(self.account_label(account))
+                .child(
+                    button(("prefs-account", i), Btn::Secondary, None, "Utiliser ce compte")
+                        .on_click(cx.listener(move |this, _, _, cx| this.switch_account(target.clone(), cx))),
+                )
+        }));
 
         let page = div()
             .id("prefs")
@@ -386,7 +401,7 @@ impl Browser {
                     .child(sound)
                     .child(div().mt_8().mb_3().child(section_title("Interface")))
                     .child(interface)
-                    .child(div().mt_8().mb_3().child(section_title("Serveur")))
+                    .child(div().mt_8().mb_3().child(section_title("Serveur et comptes")))
                     .child(server),
             );
         self.scrolling(page, cx)

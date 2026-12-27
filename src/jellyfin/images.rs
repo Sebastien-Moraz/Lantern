@@ -257,6 +257,10 @@ impl ImageCache {
     }
 }
 
+/// End of an image's address asking for it cut to a square (round portraits): GPUI draws an
+/// image that covers its frame past the edges of that frame, which then cannot be a circle.
+pub const SQUARE: &str = "#square";
+
 fn worker(shared: Arc<Shared>) {
     loop {
         let url = {
@@ -279,7 +283,13 @@ fn worker(shared: Arc<Shared>) {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
         let client = shared.client.lock().unwrap().clone();
-        let image = client.and_then(|c| fetch(&c, &url, &shared)).and_then(|bytes| decode(&bytes));
+        let image = client.and_then(|c| {
+            let (address, square) = match url.strip_suffix(SQUARE) {
+                Some(address) => (address, true),
+                None => (url.as_str(), false),
+            };
+            decode(&fetch(&c, address, &shared)?, square)
+        });
         let size = image.as_ref().map_or(0, |i| i.size(0).width.0 as usize * i.size(0).height.0 as usize * 4);
         let mut st = shared.state.lock().unwrap();
         // the request may have been cancelled in the meantime
@@ -379,11 +389,34 @@ fn prune_disk() {
     }
 }
 
-/// JPEG/PNG/WebP → GPUI image (BGRA).
-fn decode(bytes: &[u8]) -> Option<RenderImage> {
+/// Largest square of a `w` × `h` image: x, y, side. Centred across; near the top of a tall
+/// image, where the face of a portrait is.
+fn square_of(w: u32, h: u32) -> (u32, u32, u32) {
+    let side = w.min(h);
+    ((w - side) / 2, (h - side) / 5, side)
+}
+
+/// JPEG/PNG/WebP → GPUI image (BGRA), cut to a square if asked.
+fn decode(bytes: &[u8], square: bool) -> Option<RenderImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    if square {
+        let (x, y, side) = square_of(rgba.width(), rgba.height());
+        rgba = image::imageops::crop_imm(&rgba, x, y, side, side).to_image();
+    }
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
     Some(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_portrait_is_cut_to_a_square_inside_the_image() {
+        assert_eq!(square_of(200, 300), (0, 20, 200));
+        assert_eq!(square_of(300, 200), (50, 0, 200));
+        assert_eq!(square_of(1, 1), (0, 0, 1));
+    }
 }

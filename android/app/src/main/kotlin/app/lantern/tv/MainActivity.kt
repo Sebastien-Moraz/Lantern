@@ -1,6 +1,7 @@
 // Lantern for Android TV: Jellyfin catalogue driven with the remote, playback by libmpv.
 package app.lantern.tv
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -23,11 +24,13 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.draw.drawWithContent
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.JellyfinException
+import app.lantern.tv.ui.Accounts
 import app.lantern.tv.ui.BG
 import app.lantern.tv.ui.Detail
 import app.lantern.tv.ui.Home
 import app.lantern.tv.ui.Library
 import app.lantern.tv.ui.Login
+import app.lantern.tv.ui.PersonPage
 import app.lantern.tv.ui.Player
 import app.lantern.tv.ui.Search
 import app.lantern.tv.ui.Settings
@@ -41,23 +44,41 @@ var catalogueVersion by mutableIntStateOf(0)
 var leftScreen by mutableIntStateOf(0)
 
 /** Runs a server request; a revoked session sends back to the sign-in page. */
-suspend fun <T> attempt(onError: (String) -> Unit = {}, block: suspend () -> T): T? = try {
-    block()
-} catch (e: JellyfinException) {
-    if (e.unauthorized) App.signOut() else onError(e.message ?: "erreur")
-    null
+suspend fun <T> attempt(onError: (String) -> Unit = {}, block: suspend () -> T): T? {
+    val client = App.client
+    return try {
+        block()
+    } catch (e: JellyfinException) {
+        // (the late answer to an account left meanwhile must not sign the new one out)
+        if (!e.unauthorized) onError(e.message ?: "erreur") else if (App.client === client) App.signOut()
+        null
+    }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         debugSession()
+        // (not when the system builds the activity again: the link was followed already)
+        if (savedInstanceState == null) followLink(intent)
         setContent { Root() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        followLink(intent)
+    }
+
+    /** A title chosen in the "Continue watching" row of the TV (see `WatchNext`). */
+    private fun followLink(intent: Intent) {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        playLinkId(intent.dataString)?.let { App.playFromTv(it) }
     }
 
     override fun onStop() {
         super.onStop()
         leftScreen++
+        App.refreshOnTv()
         stoppedAt = System.currentTimeMillis()
     }
 
@@ -176,6 +197,9 @@ private fun ScreenContent(screen: Screen?, hidden: Boolean) {
         is DetailScreen -> Detail(screen)
         is SearchScreen -> Search(screen)
         is SettingsScreen -> Settings(screen)
+        is PersonScreen -> PersonPage(screen)
+        is AccountsScreen -> Accounts(screen)
+        is AddAccountScreen -> Login(adding = true)
         is PlayerScreen -> Player(screen)
     }
 }

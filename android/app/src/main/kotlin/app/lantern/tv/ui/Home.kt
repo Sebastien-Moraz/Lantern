@@ -112,6 +112,8 @@ fun Home(screen: HomeScreen) {
             screen.error = null
             screen.data = data
             App.views = data.views
+            fun row(key: String) = data.rows.firstOrNull { it.key == key }?.items.orEmpty()
+            App.showOnTv(row("resume"), row("nextup"))
             // (nothing described yet: the first card)
             if (described == null) described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
         }

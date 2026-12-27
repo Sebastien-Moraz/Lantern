@@ -31,7 +31,7 @@ private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"
 /** Rows of the home page: the focused card shows its overview. */
 private const val HOME_FIELDS = "PrimaryImageAspectRatio,ChildCount,Genres,Overview"
 private const val DETAIL_FIELDS =
-    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay"
+    "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,People,RemoteTrailers"
 
 /** Accents, once a text is decomposed (NFD): removed to sort while ignoring them. */
 private val MARKS = Regex("\\p{Mn}+")
@@ -289,6 +289,20 @@ class Client(val session: Session) {
         "recursive" to "true", "limit" to "$limit", "fields" to LIST_FIELDS,
     ).items
 
+    /** Titles close to `itemId`, films and series alike. */
+    suspend fun similar(itemId: String, limit: Int): List<Item> = get<ItemsResult>(
+        "/Items/$itemId/Similar",
+        "userId" to user, "limit" to "$limit", "fields" to LIST_FIELDS,
+    ).items.distinctBy { it.id }
+
+    /** Films and series of the catalogue a person took part in, newest first. */
+    suspend fun personItems(personId: String): List<Item> = get<ItemsResult>(
+        "/Items",
+        "userId" to user, "personIds" to personId, "includeItemTypes" to "Movie,Series",
+        "recursive" to "true", "sortBy" to "ProductionYear,SortName", "sortOrder" to "Descending",
+        "fields" to LIST_FIELDS,
+    ).items
+
     suspend fun setPlayed(itemId: String, played: Boolean) {
         call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user))
     }
@@ -300,6 +314,10 @@ class Client(val session: Session) {
         val base = url("/Items/$itemId/Images/$kind?maxWidth=$maxWidth&quality=90&format=$format")
         return if (tag != null) "$base&tag=$tag" else base
     }
+
+    /** Portrait of an actor or a director. */
+    fun personUrl(person: Person, maxWidth: Int = 200): String? =
+        person.primaryImageTag?.let { imageUrl(person.id, "Primary", it, maxWidth) }
 
     /** Portrait poster; an episode shows the poster of its series. */
     fun posterUrl(item: Item, maxWidth: Int = 320): String? {

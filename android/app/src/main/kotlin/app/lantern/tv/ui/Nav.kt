@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,14 +38,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.lantern.tv.AccountsScreen
 import app.lantern.tv.App
 import app.lantern.tv.HomeScreen
 import app.lantern.tv.LibraryScreen
 import app.lantern.tv.SearchScreen
 import app.lantern.tv.SettingsScreen
 import app.lantern.tv.jellyfin.Item
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** Width of the closed navigation: the pages start after it. */
 val RAIL_W = 76.dp
@@ -181,31 +179,16 @@ private fun NavEntry(icon: Icon, label: String, here: Boolean, labels: Float, cu
 }
 
 /**
- * The account: initial, name and server. Pressing it signs out; signing in again with a
- * remote is tedious, so a second press confirms.
+ * The account: initial, name and server. Pressing it opens the choice of the account
+ * (signing out is in the settings).
  */
 @Composable
 private fun Account(labels: Float) {
-    var confirming by remember { mutableStateOf(false) }
-    LaunchedEffect(confirming) {
-        if (confirming) {
-            delay(5000)
-            confirming = false
-        }
-    }
     val session = App.client.session
     val name = session.userName.ifEmpty { "Compte" }
     Focusable(
-        onClick = {
-            if (!confirming) {
-                confirming = true
-            } else {
-                val client = App.client
-                App.scope.launch { client.logout() }
-                App.signOut()
-            }
-        },
-        modifier = Modifier.fillMaxWidth().onFocusChanged { if (!it.isFocused) confirming = false },
+        onClick = { App.open(AccountsScreen()) },
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
         scale = 1f,
     ) { focused ->
@@ -219,25 +202,18 @@ private fun Account(labels: Float) {
             Spacer(Modifier.width(10.dp))
             Column(Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }) {
                 Txt(
-                    if (confirming) "Confirmer ?" else name,
+                    name,
                     size = 13.sp,
                     color = if (focused) BG else T1,
                     weight = FontWeight.Bold,
                     maxLines = 1,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (focused) IconView(Icon.SignOut, 12.dp, BG.copy(alpha = 0.7f))
-                    Txt(
-                        when {
-                            confirming -> "Appuie encore pour te déconnecter"
-                            focused -> "Se déconnecter"
-                            else -> session.server.substringAfter("://")
-                        },
-                        size = 11.sp,
-                        color = if (focused) BG.copy(alpha = 0.7f) else T3,
-                        maxLines = 1,
-                    )
-                }
+                Txt(
+                    if (focused) "Changer de compte" else session.server.substringAfter("://"),
+                    size = 11.sp,
+                    color = if (focused) BG.copy(alpha = 0.7f) else T3,
+                    maxLines = 1,
+                )
             }
         }
     }

@@ -92,6 +92,22 @@ data class MediaSource(
         }
 }
 
+/** Someone who took part in a film or a series. */
+@Serializable
+data class Person(
+    val id: String = "",
+    val name: String = "",
+    /** Character played. */
+    val role: String? = null,
+    /** "Actor", "GuestStar", "Director", "Writer", "Producer"… */
+    @SerialName("Type") val kind: String = "",
+    val primaryImageTag: String? = null,
+)
+
+/** A trailer on the web (YouTube, nearly always). */
+@Serializable
+data class Trailer(val url: String = "", val name: String? = null)
+
 /** A catalogue item: library, film, series, season, episode, folder… */
 @Serializable
 data class Item(
@@ -128,7 +144,21 @@ data class Item(
     val mediaSources: List<MediaSource> = emptyList(),
     /** Progress bar previews: file id → width → sheets. */
     val trickplay: Map<String, Map<String, TrickplayInfo>>? = null,
+    val people: List<Person> = emptyList(),
+    val remoteTrailers: List<Trailer> = emptyList(),
 ) {
+    /** Who the page of the item shows: the actors, then the directors, each only once. */
+    val cast: List<Person>
+        get() = (people.filter { it.kind == "Actor" || it.kind == "GuestStar" }.take(20) + people.filter { it.kind == "Director" })
+            .distinctBy { it.id }
+
+    /** Trailer to open: one dubbed in French if there is and `french`, otherwise the first one. */
+    fun trailerUrl(french: Boolean): String? {
+        val links = remoteTrailers.filter { it.url.startsWith("https://") || it.url.startsWith("http://") }
+        val dubbed = links.firstOrNull { t -> t.name.orEmpty().uppercase().split(Regex("[^A-Z]+")).any { it == "VF" || it == "VFF" } }
+        return (dubbed.takeIf { french } ?: links.firstOrNull())?.url
+    }
+
     val isPlayable: Boolean get() = kind in setOf("Movie", "Episode", "Video", "MusicVideo")
     val runtimeSecs: Double? get() = runTimeTicks?.let { it / TICKS_PER_SEC }
 

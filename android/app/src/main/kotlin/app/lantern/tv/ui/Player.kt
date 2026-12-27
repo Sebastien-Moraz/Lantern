@@ -336,7 +336,7 @@ fun Player(screen: PlayerScreen) {
 
     /** Ends a stream on the server: final position, and the transcoding if there is one. */
     suspend fun close(p: Playback, report: PlaybackReport) {
-        if (runCatching { p.client.reportStopped(report) }.isFailure) App.keepPendingStop(report)
+        if (runCatching { p.client.reportStopped(report) }.isFailure) App.keepPendingStop(p.client.session, report)
         if (report.playMethod == "Transcode") p.client.stopTranscoding(report.playSessionId)
     }
 

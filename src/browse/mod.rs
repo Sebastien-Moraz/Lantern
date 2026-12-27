@@ -84,10 +84,35 @@ struct Home {
 
 #[allow(clippy::large_enum_variant)] // a few pages in the navigation stack
 enum Page {
-    Library { lib: Item, items: Vec<Item>, total: u32, loading: bool, query: LibraryQuery, genres: Vec<String> },
-    Series { series: Item, seasons: Vec<Item>, season: usize, episodes: Vec<Item>, next_up: Option<Item> },
-    Detail { item: Item },
-    Search { results: Vec<Item>, loading: bool },
+    Library {
+        lib: Item,
+        items: Vec<Item>,
+        total: u32,
+        loading: bool,
+        query: LibraryQuery,
+        genres: Vec<String>,
+    },
+    Series {
+        series: Item,
+        seasons: Vec<Item>,
+        season: usize,
+        episodes: Vec<Item>,
+        next_up: Option<Item>,
+        similar: Vec<Item>,
+    },
+    Detail {
+        item: Item,
+        similar: Vec<Item>,
+    },
+    /// An actor or a director; `items`: `None` while loading.
+    Person {
+        person: Item,
+        items: Option<Vec<Item>>,
+    },
+    Search {
+        results: Vec<Item>,
+        loading: bool,
+    },
     Local,
     Prefs,
 }
@@ -95,6 +120,10 @@ enum Page {
 pub struct Browser {
     session: Session,
     client: Option<Client>,
+    /// Accounts signed in on this computer, the one in use among them.
+    accounts: Vec<Session>,
+    /// The login page is shown to add an account, the current one staying signed in.
+    adding: bool,
     login: Login,
     home: Home,
     /// Navigation stack (the displayed page is the last one). Empty = home.
@@ -212,6 +241,8 @@ impl Browser {
         ];
 
         let mut this = Self {
+            accounts: crate::jellyfin::accounts::load(&session),
+            adding: false,
             session,
             client,
             login: Login {
@@ -290,13 +321,17 @@ impl Browser {
     ) {
         let Some(client) = self.client() else { return };
         let generation = self.nav_gen;
+        let asked = client.clone();
         cx.spawn(async move |this, cx| {
             let r = cx.background_executor().spawn(async move { job(client) }).await;
             let _ = this.update(cx, |this, cx| {
+                // the account was changed meanwhile: not its catalogue
+                if !this.client.as_ref().is_some_and(|c| c.is(&asked)) {
+                    return;
+                }
                 // token revoked or expired: back to the login screen
                 if let Err(e) = &r
                     && crate::jellyfin::is_unauthorized(e)
-                    && this.client.is_some()
                 {
                     this.session_expired(cx);
                     return;
@@ -314,8 +349,12 @@ impl Browser {
 
     /// Unauthenticated client for the typed address.
     fn anonymous_client(&self, cx: &App) -> Client {
+        let server = normalize_server(&self.login.server.read(cx).text);
+        if self.adding {
+            return Client::new(Session::for_new_account(server));
+        }
         let mut s = self.session.clone();
-        s.server = normalize_server(&self.login.server.read(cx).text);
+        s.server = server;
         s.token.clear();
         Client::new(s)
     }
@@ -468,6 +507,19 @@ impl Browser {
     fn logged(&mut self, client: Client, cx: &mut Context<Self>) {
         client.session().save();
         self.session = client.session().clone();
+        crate::jellyfin::accounts::add(&mut self.accounts, &self.session);
+        crate::jellyfin::accounts::save(&self.accounts);
+        self.adding = false;
+        self.local_only = false;
+        self.login.step = LoginStep::Server;
+        self.login.error = None;
+        self.login.attempt += 1; // (a Quick Connect code still waiting is given up)
+        // nothing of the previous account stays on screen
+        self.home = Home::default();
+        self.nav_gen += 1;
+        self.retry_at = None;
+        self.live_pending = false;
+        self.images.cancel_pending();
         self.images.set_client(Some(client.clone()));
         self.live = Some(crate::jellyfin::live::Live::start(client.session()));
         self.client = Some(client);
@@ -477,12 +529,43 @@ impl Browser {
         cx.notify();
     }
 
+    /// Goes on with another account signed in on this computer.
+    fn switch_account(&mut self, session: Session, cx: &mut Context<Self>) {
+        self.logged(Client::new(session), cx);
+    }
+
+    /// Login page to sign one more account in; the current one stays signed in.
+    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.adding = true;
+        self.login.step = LoginStep::Server;
+        self.login.error = None;
+        self.login.busy = false;
+        self.login.user.update(cx, |f, cx| f.set_text("", cx));
+        self.login.server.read(cx).focus(window);
+        self.scan_network(cx);
+        cx.notify();
+    }
+
+    fn cancel_adding(&mut self, cx: &mut Context<Self>) {
+        self.adding = false;
+        self.login.attempt += 1;
+        self.login.busy = false;
+        cx.notify();
+    }
+
+    /// The session in use is over: it leaves the accounts.
+    fn forget_session(&mut self) {
+        crate::jellyfin::accounts::remove(&mut self.accounts, &self.session);
+        crate::jellyfin::accounts::save(&self.accounts);
+        self.session.token.clear();
+        self.session.save();
+    }
+
     /// The session is no longer accepted by the server: log in again.
     fn session_expired(&mut self, cx: &mut Context<Self>) {
         self.client = None;
         self.live = None;
-        self.session.token.clear();
-        self.session.save();
+        self.forget_session();
         self.images.set_client(None);
         self.home = Home::default();
         self.stack.clear();
@@ -497,8 +580,7 @@ impl Browser {
             cx.background_executor().spawn(async move { c.logout() }).detach();
         }
         self.live = None;
-        self.session.token.clear();
-        self.session.save();
+        self.forget_session();
         self.images.set_client(None);
         self.images.clear_disk();
         self.home = Home::default();
@@ -626,7 +708,8 @@ impl Browser {
                     },
                     move |this, r, cx| {
                         let Ok((full, new_seasons, next, eps, season_id)) = r else { return };
-                        let Some(Page::Series { series, seasons, season, episodes, next_up }) = this.stack.last_mut()
+                        let Some(Page::Series { series, seasons, season, episodes, next_up, .. }) =
+                            this.stack.last_mut()
                         else {
                             return;
                         };
@@ -659,21 +742,21 @@ impl Browser {
                     },
                 );
             }
-            Some(Page::Detail { item }) => {
+            Some(Page::Detail { item, .. }) => {
                 let id = item.id.clone();
                 self.fetch(
                     true,
                     cx,
                     move |c| c.item(&id),
                     |this, r, _| {
-                        if let (Ok(full), Some(Page::Detail { item })) = (r, this.stack.last_mut()) {
+                        if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
                             *item = full;
                         }
                     },
                 );
             }
             // (search results: left as they are, rerunning would scroll back to the top)
-            Some(Page::Search { .. } | Page::Local | Page::Prefs) | None => {}
+            Some(Page::Search { .. } | Page::Person { .. } | Page::Local | Page::Prefs) | None => {}
         }
     }
 
@@ -687,6 +770,10 @@ impl Browser {
 
     /// Previous page. Returns `false` if we were already on the home.
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.adding {
+            self.cancel_adding(cx);
+            return true;
+        }
         if self.stack.pop().is_none() {
             return false;
         }
@@ -773,13 +860,25 @@ impl Browser {
                 let series = Item { id: sid, name: item.series_name.clone().unwrap_or_default(), ..Default::default() };
                 self.open_series(series, cx)
             }
+            "Person" => self.open_person(item, cx),
             _ => self.open_detail(item, cx),
         }
     }
 
     fn open_series(&mut self, series: Item, cx: &mut Context<Self>) {
         let id = series.id.clone();
-        self.push(Page::Series { series, seasons: Vec::new(), season: 0, episodes: Vec::new(), next_up: None }, cx);
+        self.push(
+            Page::Series {
+                series,
+                seasons: Vec::new(),
+                season: 0,
+                episodes: Vec::new(),
+                next_up: None,
+                similar: Vec::new(),
+            },
+            cx,
+        );
+        self.load_similar(id.clone(), cx);
         self.fetch(
             true,
             cx,
@@ -828,16 +927,49 @@ impl Browser {
 
     fn open_detail(&mut self, item: Item, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        self.push(Page::Detail { item }, cx);
+        self.push(Page::Detail { item, similar: Vec::new() }, cx);
+        self.load_similar(id.clone(), cx);
         self.fetch(
             true,
             cx,
             move |c| c.item(&id),
             |this, r, cx| {
-                if let (Ok(full), Some(Page::Detail { item })) = (r, this.stack.last_mut()) {
+                if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
                     let (resume, warm) = (full.resume_secs(), full.clone());
                     *item = full;
                     this.warm(warm.id.clone(), resume, Some(warm), cx);
+                }
+            },
+        );
+    }
+
+    /// Similar titles of the page just opened (apart: the page does not wait for them).
+    fn load_similar(&mut self, id: String, cx: &mut Context<Self>) {
+        self.fetch(
+            true,
+            cx,
+            move |c| c.similar(&id, 14),
+            |this, r, _| {
+                if let (Ok(found), Some(Page::Detail { similar, .. } | Page::Series { similar, .. })) =
+                    (r, this.stack.last_mut())
+                {
+                    *similar = found;
+                }
+            },
+        );
+    }
+
+    /// Films and series of an actor or a director.
+    fn open_person(&mut self, person: Item, cx: &mut Context<Self>) {
+        let id = person.id.clone();
+        self.push(Page::Person { person, items: None }, cx);
+        self.fetch(
+            true,
+            cx,
+            move |c| c.person_items(&id),
+            |this, r, _| {
+                if let Some(Page::Person { items, .. }) = this.stack.last_mut() {
+                    *items = Some(r.unwrap_or_default());
                 }
             },
         );
@@ -951,7 +1083,7 @@ impl Browser {
             cx,
             move |c| c.set_played(&id, played).and_then(|_| c.item(&id)),
             |this, r, cx| {
-                if let (Ok(full), Some(Page::Detail { item })) = (r, this.stack.last_mut())
+                if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut())
                     && item.id == full.id
                 {
                     *item = full;
@@ -1107,7 +1239,7 @@ impl Browser {
         self.navigate(Nav::Local, window, cx);
     }
 
-    /// Back to the login screen (change server).
+    /// Signs out, back to the login screen.
     fn change_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.logout(cx);
         self.local_only = false;
@@ -1215,7 +1347,7 @@ impl Browser {
 
     /// Title of the displayed page (window title bar).
     pub fn page_title(&self) -> String {
-        if self.client.is_none() && !self.local_only {
+        if self.adding || (self.client.is_none() && !self.local_only) {
             return "Connexion".into();
         }
         if self.home.error.is_some() && self.stack.is_empty() {
@@ -1225,7 +1357,8 @@ impl Browser {
             None => "Accueil".into(),
             Some(Page::Library { lib, .. }) => lib.name.clone(),
             Some(Page::Series { series, .. }) => series.name.clone(),
-            Some(Page::Detail { item }) => item.name.clone(),
+            Some(Page::Detail { item, .. }) => item.name.clone(),
+            Some(Page::Person { person, .. }) => person.name.clone(),
             Some(Page::Search { .. }) => "Rechercher".into(),
             Some(Page::Local) => "Fichiers locaux".into(),
             Some(Page::Prefs) => "Préférences".into(),

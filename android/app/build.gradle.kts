@@ -48,6 +48,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        // (unit tests run on the PC, without Android: its classes answer 0 or null there)
+        unitTests.isReturnDefaultValues = true
+    }
+
     sourceSets {
         getByName("main") {
             // the interface font (Figtree), shared with the desktop app
@@ -68,4 +73,8 @@ dependencies {
     implementation("dev.jdtech.mpv:libmpv:1.0.0")
     // installs the baseline profile (src/main/baseline-prof.txt) on a sideloaded app
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+
+    testImplementation("junit:junit:4.13.2")
+    // a pretend Jellyfin server
+    testImplementation("com.squareup.okhttp3:mockwebserver3:5.5.1")
 }

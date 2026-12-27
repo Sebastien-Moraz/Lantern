@@ -35,12 +35,14 @@ import app.lantern.tv.jellyfin.FoundServer
 import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.jellyfin.PublicInfo
 import app.lantern.tv.jellyfin.discoverServers
+import app.lantern.tv.jellyfin.forNewAccount
 import app.lantern.tv.jellyfin.normalizeServer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/** `adding`: one more account, from the one in use (back returns to it). */
 @Composable
-fun Login() {
+fun Login(adding: Boolean = false) {
     // server reached: the second step (sign-in) is shown
     var server by remember { mutableStateOf<Pair<Client, PublicInfo>?>(null) }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -53,17 +55,17 @@ fun Login() {
             Spacer(Modifier.height(6.dp))
             val reached = server
             if (reached == null) {
-                ServerStep { server = it }
+                ServerStep(adding) { server = it }
             } else {
                 BackHandler { server = null }
-                SignInStep(reached.first, reached.second)
+                SignInStep(reached.first, reached.second, adding)
             }
         }
     }
 }
 
 @Composable
-private fun ServerStep(onReached: (Pair<Client, PublicInfo>) -> Unit) {
+private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) -> Unit) {
     val scope = rememberCoroutineScope()
     var address by remember { mutableStateOf(App.client.session.server) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -76,7 +78,9 @@ private fun ServerStep(onReached: (Pair<Client, PublicInfo>) -> Unit) {
         busy = true
         error = null
         scope.launch {
-            val client = Client(App.client.session.copy(server = normalizeServer(to), token = ""))
+            val current = App.client.session
+            val address = normalizeServer(to)
+            val client = Client(if (adding) current.forNewAccount(address) else current.copy(server = address, token = ""))
             try {
                 onReached(client to client.publicInfo())
             } catch (e: JellyfinException) {
@@ -89,14 +93,29 @@ private fun ServerStep(onReached: (Pair<Client, PublicInfo>) -> Unit) {
     // the focus goes to the first server found; to the address field (which opens the
     // on-screen keyboard) only when there is none
     val firstFound = remember { FocusRequester() }
+    // signed out with other accounts left on the device: they come first
+    val saved = if (adding) emptyList() else App.accounts
+    val savedFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
+        if (saved.isNotEmpty()) runCatching { savedFocus.requestFocus() }
         val servers = discoverServers()
         found = servers
+        if (saved.isNotEmpty()) return@LaunchedEffect
         delay(50)
         runCatching { (if (servers.isEmpty()) first else firstFound).requestFocus() }
     }
 
-    Txt("Connexion à ton serveur Jellyfin", size = 16.sp, color = T2)
+    if (saved.isNotEmpty()) {
+        Txt("Comptes déjà connectés", size = 16.sp, color = T2)
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            saved.take(4).forEachIndexed { i, s ->
+                PillButton(s.userName, { App.useClient(Client(s)) }, if (i == 0) Modifier.focusRequester(savedFocus) else Modifier)
+            }
+        }
+        Spacer(Modifier.height(26.dp))
+    }
+    Txt(if (adding) "Ajouter un compte" else "Connexion à ton serveur Jellyfin", size = 16.sp, color = T2)
     Spacer(Modifier.height(22.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         Field(address, { address = it }, "Adresse (ex. 192.168.1.10:8096)", Modifier.weight(1f).focusRequester(first), url = true) {
@@ -132,10 +151,10 @@ private fun ServerStep(onReached: (Pair<Client, PublicInfo>) -> Unit) {
 }
 
 @Composable
-private fun SignInStep(client: Client, info: PublicInfo) {
+private fun SignInStep(client: Client, info: PublicInfo, adding: Boolean) {
     val scope = rememberCoroutineScope()
     var code by remember { mutableStateOf<String?>(null) }
-    var user by remember { mutableStateOf(App.client.session.userName) }
+    var user by remember { mutableStateOf(if (adding) "" else App.client.session.userName) }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
