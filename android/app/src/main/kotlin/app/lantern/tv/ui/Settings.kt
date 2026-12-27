@@ -207,10 +207,16 @@ fun Settings(screen: SettingsScreen) {
                     val accepted = if (formats.isEmpty()) tr("La sortie HDMI n'annonce aucun format Dolby ou DTS.", "The HDMI output announces no Dolby or DTS format.")
                     else tr("La sortie HDMI accepte : ", "The HDMI output accepts: ") + formats.joinToString(", ") { it.uppercase() } + "."
                     if (PASSTHROUGH_IN_MPV) {
-                        ChoiceRow(tr("Sortie", "Output"), accepted + tr(" Le flux d'origine désactive les traitements ci-dessous.", " The original stream turns off the treatments below.")) {
+                        ChoiceRow(
+                            tr("Sortie", "Output"),
+                            accepted + tr(
+                                " Le flux d'origine contourne le volume et le muet d'Android TV (à régler sur la TV ou l'ampli) et désactive les traitements ci-dessous.",
+                                " The original stream bypasses Android TV volume and mute (use the TV or amplifier) and turns off the treatments below.",
+                            ),
+                        ) {
                             Choices(
                                 screen, "output",
-                                listOf(true, false), sound.passthrough && !sound.decoded,
+                                listOf(false, true), sound.passthrough && !sound.decoded,
                                 { if (it) tr("Flux d'origine (HDMI)", "Original stream (HDMI)") else tr("Décodé par l'appareil", "Decoded by the device") },
                             ) { App.chooseSound(if (it) Sound(passthrough = true) else sound.copy(passthrough = false)) }
                         }

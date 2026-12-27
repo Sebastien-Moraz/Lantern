@@ -996,12 +996,16 @@ fun Player(screen: PlayerScreen) {
                         if (formats.isEmpty()) tr("aucun format accepté", "no format accepted") else formats.joinToString(", ") { it.uppercase() }
                     // (the two output choices only exist when this libmpv can do passthrough)
                     val output = if (!PASSTHROUGH_IN_MPV) emptyList() else listOf(
-                        // (the treatments need the decoded sound: they are turned off)
-                        Choice(amp, sound.passthrough && !sound.decoded) {
-                            App.chooseSound(Sound(passthrough = true))
-                        },
                         Choice(tr("Décodé par l'appareil", "Decoded by the device"), !sound.passthrough || sound.decoded) {
                             App.chooseSound(sound.copy(passthrough = false))
+                        },
+                        // (the treatments need the decoded sound: they are turned off)
+                        Choice(
+                            amp,
+                            sound.passthrough && !sound.decoded,
+                            tr("Volume et muet gérés par la TV ou l'ampli uniquement", "Volume and mute controlled by the TV or amplifier only"),
+                        ) {
+                            App.chooseSound(Sound(passthrough = true))
                         },
                     )
                     // (without the audio filters, the treatments go through a stereo mix)

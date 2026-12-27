@@ -16,8 +16,11 @@ import app.lantern.tv.BuildConfig
 import app.lantern.tv.tr
 
 data class Sound(
-    /** Sends Dolby / DTS tracks as they are when the amplifier, sound bar or TV takes them. */
-    val passthrough: Boolean = true,
+    /**
+     * Sends Dolby / DTS tracks as they are when an amplifier, sound bar or TV decodes them.
+     * Off by default: Android TV cannot adjust volume or mute a compressed HDMI bitstream.
+     */
+    val passthrough: Boolean = false,
     /** Raises the voices (the centre channel). */
     val dialogue: Boolean = false,
     /** Brings quiet and loud passages closer together. */

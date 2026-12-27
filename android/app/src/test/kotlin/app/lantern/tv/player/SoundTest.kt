@@ -16,7 +16,7 @@ class SoundTest {
 
     @Test
     fun `a setting saved before the normalisation is still read`() {
-        assertEquals(Sound(), Sound.decode("true,false,false"))
+        assertEquals(Sound(passthrough = true), Sound.decode("true,false,false"))
         assertEquals(Sound(passthrough = false, dialogue = true, night = true), Sound.decode("false,true,true"))
     }
 
@@ -37,8 +37,9 @@ class SoundTest {
 
     @Test
     fun `the description only names what this build can do`() {
-        assertEquals("flux d'origine", Sound().describe(custom = true))
-        assertEquals("décodé", Sound().describe(custom = false))
+        assertEquals("décodé", Sound().describe(custom = true))
+        assertEquals("flux d'origine", Sound(passthrough = true).describe(custom = true))
+        assertEquals("décodé", Sound(passthrough = true).describe(custom = false))
         assertEquals("nuit · normalisé", Sound(night = true, normalize = true).describe(custom = true))
         assertEquals("nuit", Sound(night = true, normalize = true).describe(custom = false))
     }
