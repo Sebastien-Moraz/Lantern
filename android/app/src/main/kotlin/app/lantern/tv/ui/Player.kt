@@ -12,6 +12,7 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.EnterTransition
 import android.app.Activity
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -92,6 +93,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -101,10 +103,14 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.lantern.tv.App
+import app.lantern.tv.FloatingReaction
+import app.lantern.tv.GroupSocial
+import app.lantern.tv.SOCIAL_SHOWN
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.ScreenHold
@@ -119,6 +125,7 @@ import app.lantern.tv.jellyfin.MediaSource
 import app.lantern.tv.jellyfin.MediaStream
 import app.lantern.tv.jellyfin.PlaybackReport
 import app.lantern.tv.jellyfin.QUALITIES
+import app.lantern.tv.jellyfin.REACTIONS
 import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.TICKS_PER_SEC
@@ -129,6 +136,7 @@ import app.lantern.tv.jellyfin.nextAfter
 import app.lantern.tv.jellyfin.previousBefore
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.jellyfin.sameId
+import app.lantern.tv.jellyfin.toTicks
 import app.lantern.tv.leftScreen
 import app.lantern.tv.screenHold
 import app.lantern.tv.player.GroupPlayer
@@ -655,6 +663,12 @@ fun Player(screen: PlayerScreen) {
         LaunchedEffect(group) { group.run(onStop = { leave() }) }
         // not playable here: the others go on without this player
         LaunchedEffect(error) { if (error != null && group.following) App.sync?.lost() }
+        // the group is gone, and its reactions with it: one of them may have had the focus
+        LaunchedEffect(App.sync == null) {
+            if (App.sync != null) return@LaunchedEffect
+            delay(50)
+            if (!focusInside && menu == null && error == null) runCatching { root.requestFocus() }
+        }
     }
 
     // the screen stays on during playback; the final position is sent when leaving
@@ -1145,11 +1159,17 @@ fun Player(screen: PlayerScreen) {
                 onNext = { playNext() },
                 onPlayPause = { pause(!mpv.paused) },
                 onSeek = { seekBy(it) },
+                onReact = {
+                    App.sync?.react(it, toTicks(mpv.pos))
+                    activity++
+                },
                 onUp = { runCatching { root.requestFocus() } },
             ) }
         }
 
         StatsPanel({ stats }, Modifier.align(Alignment.TopStart))
+
+        GroupOverlay(controls = { controls }, notice = { notice != null })
 
         val nextEpisode = current?.next
         if (upNextShown && nextEpisode != null) {
@@ -1343,6 +1363,7 @@ private fun Controls(
     onNext: () -> Unit,
     onPlayPause: () -> Unit,
     onSeek: (Double) -> Unit,
+    onReact: (String) -> Unit,
     onUp: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize()) {
@@ -1369,13 +1390,7 @@ private fun Controls(
             }
             Column(horizontalAlignment = Alignment.End) {
                 Clock(mpv, position)
-                App.sync?.group?.let { g ->
-                    Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconView(Icon.Users, 14.dp, ACCENT)
-                        Txt(groupBadge(g), size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
-                    }
-                }
+                GroupMembers()
             }
         }
 
@@ -1411,6 +1426,7 @@ private fun Controls(
                 if (playback?.next != null) {
                     RoundButton(Icon.Next, tr("Épisode suivant", "Next episode"), onNext)
                 }
+                ReactionButtons(onReact)
                 Spacer(Modifier.weight(1f))
                 if (playback != null && playback.audio.size > 1) {
                     RoundButton(Icon.Audio, "Audio", { onMenu(Menu.Audio) })
@@ -1422,6 +1438,134 @@ private fun Controls(
             }
         }
     }
+}
+
+// The SyncPlay group: each piece reads the state of the group for itself, so that its news
+// never compose the page (nor all the controls) again.
+
+/** Names shown beside the clock; the others are counted. */
+private const val MEMBERS_SHOWN = 4
+
+/** The group and who is in it, under the clock. */
+@Composable
+private fun GroupMembers() {
+    val group = App.sync?.group ?: return
+    Column(Modifier.padding(top = 6.dp), Arrangement.spacedBy(6.dp), Alignment.End) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconView(Icon.Users, 14.dp, ACCENT)
+            Txt(groupBadge(group), size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val more = group.participants.size - MEMBERS_SHOWN
+            for (name in group.participants.take(MEMBERS_SHOWN) + if (more > 0) listOf("+$more") else emptyList()) {
+                Txt(
+                    name,
+                    Modifier
+                        .widthIn(max = 96.dp)
+                        .background(Color(0x2EFFFFFF), RoundedCornerShape(50))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    size = 11.sp,
+                    weight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** The four reactions, among the buttons of the player; nothing outside a group. */
+@Composable
+private fun ReactionButtons(onReact: (String) -> Unit) {
+    if (App.sync == null) return
+    Spacer(Modifier.width(8.dp))
+    for (emoji in REACTIONS) {
+        Focusable({ onReact(emoji) }, shape = RoundedCornerShape(50), scale = 1.12f) { focused ->
+            Box(Modifier.size(36.dp).background(if (focused) T1 else Color(0x2EFFFFFF)), Alignment.Center) {
+                Txt(emoji, size = 16.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** Over the video: what the group does (top right) and its reactions (bottom left). */
+@Composable
+private fun GroupOverlay(controls: () -> Boolean, notice: () -> Boolean) {
+    val social = App.sync?.social ?: return
+    Box(Modifier.fillMaxSize()) {
+        ToastPill(
+            social,
+            // (moved when laid out: under the clock and the group, or under the player's own message)
+            Modifier.align(Alignment.TopEnd).padding(end = EDGE)
+                .offset { IntOffset(0, (if (controls()) 128.dp else if (notice()) 74.dp else 30.dp).roundToPx()) },
+        )
+        Reactions(
+            social,
+            Modifier.align(Alignment.BottomStart).padding(start = EDGE)
+                .offset { IntOffset(0, -(if (controls()) 140.dp else 40.dp).roundToPx()) },
+        )
+    }
+}
+
+@Composable
+private fun ToastPill(social: GroupSocial, modifier: Modifier) {
+    val toast = social.toast ?: return
+    // (kept from one toast to the next: a name that comes a moment later does not blink)
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(toast) { alpha.fadeThrough() }
+    Txt(
+        toast.text,
+        modifier
+            .graphicsLayer { this.alpha = alpha.value }
+            .widthIn(max = 360.dp)
+            .background(Color(0xD912151A), RoundedCornerShape(50))
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        size = 13.sp,
+        weight = FontWeight.Medium,
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun Reactions(social: GroupSocial, modifier: Modifier) {
+    val shown = social.reactions
+    if (shown.isEmpty()) return
+    Column(modifier, Arrangement.spacedBy(6.dp)) {
+        for (reaction in shown) key(reaction.id) { ReactionPill(reaction) }
+    }
+}
+
+/** "😂 Alice", which rises a little as it comes. */
+@Composable
+private fun ReactionPill(reaction: FloatingReaction) {
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { alpha.fadeThrough() }
+    Row(
+        Modifier
+            .graphicsLayer {
+                this.alpha = alpha.value
+                translationY = (1 - alpha.value) * 12.dp.toPx()
+            }
+            .background(Color(0xB312151A), RoundedCornerShape(50))
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Txt(reaction.emoji, size = 18.sp, maxLines = 1)
+        if (reaction.who.isNotBlank()) {
+            Txt(reaction.who, Modifier.widthIn(max = 160.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+}
+
+private const val FADE_IN = 150
+private const val FADE_OUT = 400
+
+/** Shows, waits and hides, within the time a toast stays (`SOCIAL_SHOWN`). */
+private suspend fun Animatable<Float, AnimationVector1D>.fadeThrough() {
+    animateTo(1f, tween(FADE_IN))
+    // (gone a little before it is taken away)
+    delay(SOCIAL_SHOWN - FADE_IN - FADE_OUT - 100)
+    animateTo(0f, tween(FADE_OUT))
 }
 
 /** Shades behind the texts at the top of the video, and behind the controls at the bottom. */

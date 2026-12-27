@@ -9,6 +9,7 @@ import app.lantern.tv.GroupEvent
 import app.lantern.tv.SyncPlay
 import app.lantern.tv.jellyfin.Correction
 import app.lantern.tv.jellyfin.EchoGuard
+import app.lantern.tv.jellyfin.SocialKind
 import app.lantern.tv.jellyfin.SyncPlayAction
 import app.lantern.tv.jellyfin.SyncPlayCommand
 import app.lantern.tv.jellyfin.SyncPlayReport
@@ -70,9 +71,15 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
 
     // ------------------------------------------------------------ asked by the user
 
-    fun askPause(paused: Boolean) = sync.ask(if (paused) SyncPlayRequest.Pause else SyncPlayRequest.Unpause)
+    fun askPause(paused: Boolean) {
+        sync.ask(if (paused) SyncPlayRequest.Pause else SyncPlayRequest.Unpause)
+        sync.tell(if (paused) SocialKind.Pause else SocialKind.Unpause, toTicks(mpv.pos))
+    }
 
-    fun askSeek(secs: Double) = sync.ask(SyncPlayRequest.Seek(toTicks(secs)))
+    fun askSeek(secs: Double) {
+        sync.ask(SyncPlayRequest.Seek(toTicks(secs)))
+        sync.tell(SocialKind.Seek, toTicks(secs))
+    }
 
     /** The user closes the video: it stops for the group. */
     fun stop() {
@@ -129,6 +136,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
         // file not opened yet: the server gives the state of the group again after `Ready`
         if (waiting?.opening == true || !sameId(c.playlistItemId, entry)) return
         val number = ++command
+        sync.announce(c, first = number == 1)
         val now = sync.now
         val plan = syncPlan(c, now)
         val position = plan.position ?: mpv.pos

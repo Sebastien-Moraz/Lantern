@@ -7,6 +7,7 @@ package app.lantern.tv.jellyfin
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -133,6 +134,65 @@ sealed class SyncPlayRequest(val path: String, val body: JsonObject? = null) {
             put("PlaylistItemId", r.playlistItemId)
         }
     }
+}
+
+// ------------------------------------------------------------ social events
+
+// Jellyfin does not tell who paused, and carries no reaction: the optional `Lantern.Server`
+// plugin does, by passing each event on to the group. Without it nothing arrives.
+
+/** The reactions on offer; any other one received is ignored. */
+val REACTIONS = listOf("😂", "😮", "❤️", "🔥")
+
+/** Start of the text (command "SendString") that carries an event of the plugin. */
+internal const val SOCIAL_PREFIX = "lantern:syncplay:"
+
+@Serializable
+enum class SocialKind {
+    @SerialName("reaction") Reaction,
+    @SerialName("pause") Pause,
+    @SerialName("unpause") Unpause,
+    @SerialName("seek") Seek,
+}
+
+/** What a member of the group has just done. */
+@Serializable
+data class SyncPlaySocialEvent(
+    val groupId: String,
+    val userId: String = "",
+    val userName: String = "",
+    val kind: SocialKind,
+    val emoji: String? = null,
+    val positionTicks: Long? = null,
+)
+
+// (camelCase as it is, unlike the server's own messages)
+private val SOCIAL_JSON = Json { ignoreUnknownKeys = true }
+
+/** The event in a text of the plugin; `null` if it cannot be read. */
+internal fun socialEvent(text: String): SyncPlaySocialEvent? {
+    if (!text.startsWith(SOCIAL_PREFIX)) return null
+    val event = runCatching {
+        SOCIAL_JSON.decodeFromString(SyncPlaySocialEvent.serializer(), text.removePrefix(SOCIAL_PREFIX))
+    }.getOrNull() ?: return null
+    if (event.kind != SocialKind.Reaction) return event
+    // (the heart is also written without its variation selector)
+    fun plain(emoji: String) = emoji.replace("\uFE0F", "")
+    val known = REACTIONS.firstOrNull { plain(it) == plain(event.emoji.orEmpty()) } ?: return null
+    return event.copy(emoji = known)
+}
+
+/** What the plugin is sent; it adds the user itself. */
+internal fun socialBody(groupId: String, kind: SocialKind, positionTicks: Long?, emoji: String?): JsonObject = buildJsonObject {
+    put("groupId", groupId)
+    put("kind", kind.name.lowercase())
+    if (emoji != null) put("emoji", emoji)
+    if (positionTicks != null) put("positionTicks", positionTicks)
+}
+
+/** Tells the group what was done here. Throws when the server has no plugin (404). */
+suspend fun Client.sendSyncPlayEvent(groupId: String, kind: SocialKind, positionTicks: Long?, emoji: String? = null) {
+    call("POST", "/Lantern/SyncPlay/Event", body = socialBody(groupId, kind, positionTicks, emoji).toString())
 }
 
 // ------------------------------------------------------------ clock

@@ -16,6 +16,8 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -83,6 +85,27 @@ internal fun remoteCommand(message: JsonObject): RemoteCommand? {
         else -> null
     }
 }
+
+/** News for the app itself, not a command for the player. */
+sealed interface LiveEvent {
+    /** What a member of a SyncPlay group did, told by the `Lantern.Server` plugin. */
+    data class SyncPlaySocial(val event: SyncPlaySocialEvent) : LiveEvent
+}
+
+/** The event carried by a message of the server; `null` for anything else, other texts ("SendString") included. */
+internal fun liveEvent(message: JsonObject): LiveEvent? {
+    fun JsonObject.text(name: String) = (this[name] as? JsonPrimitive)?.contentOrNull
+    if (message.text("MessageType") != "GeneralCommand") return null
+    val data = message["Data"] as? JsonObject ?: return null
+    if (data.text("Name") != "SendString") return null
+    val text = (data["Arguments"] as? JsonObject)?.text("String") ?: return null
+    return socialEvent(text)?.let { LiveEvent.SyncPlaySocial(it) }
+}
+
+private val events = MutableSharedFlow<LiveEvent>(extraBufferCapacity = 32)
+
+/** Events of the connection in use, emitted on the main thread. */
+val liveEvents = events.asSharedFlow()
 
 /** `onCommand`: called on the main thread with the commands of other clients. */
 class Live(private val client: Client, private val onCommand: (RemoteCommand) -> Unit) {
@@ -173,9 +196,11 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
                 val kind = message["MessageType"]?.jsonPrimitive?.content
                 if (app.lantern.tv.BuildConfig.DEBUG) android.util.Log.d("LanternLive", "message $kind")
                 val command = remoteCommand(message)
+                val event = liveEvent(message)
                 main.post {
                     if (socket !== webSocket) return@post
                     command?.let(onCommand)
+                    event?.let { events.tryEmit(it) }
                     when (kind) {
                         "LibraryChanged" -> libraryChanged()
                         "UserDataChanged" -> if (!client.memory.isEcho()) userDataChanges++
