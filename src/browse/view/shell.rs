@@ -10,10 +10,12 @@ use crate::jellyfin::Item;
 use crate::ui::theme::{ERR, LANTERN, LINE, OK, S0, S2, S3, T1, T2, T3, accent, c};
 use crate::ui::widgets::{icon, icon_button};
 
-/// Icon of a library: films, series, anime (star), otherwise a folder.
+/// Icon of a library: films, series, anime (star), playlists, otherwise a folder.
 fn library_icon(lib: &Item) -> Icon {
     let name = lib.name.to_lowercase();
-    if name.contains("anim") {
+    if lib.collection_type.as_deref() == Some("playlists") {
+        Icon::Playlist
+    } else if name.contains("anim") {
         Icon::Star
     } else {
         match lib.collection_type.as_deref() {

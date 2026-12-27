@@ -5,6 +5,8 @@ package app.lantern.tv.jellyfin
 
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -44,6 +46,18 @@ private const val DETAIL_FIELDS =
     "PrimaryImageAspectRatio,ChildCount,RecursiveItemCount,Overview,Genres,MediaSources,OfficialRating,Trickplay,Path,People,RemoteTrailers,Chapters"
 
 private const val MIB = 1L shl 20
+
+/** Collections queried at the same time when looking for those of a film. */
+private const val COLLECTION_BATCH = 6
+
+/**
+ * The titles from `start` on (`limit` of them) of a playlist, in its order. A title listed
+ * twice is kept once: the grids tell titles apart by their id.
+ */
+private fun playlistPage(all: List<Item>, start: Int, limit: Int): ItemsResult {
+    val titles = all.distinctBy { it.id }
+    return ItemsResult(items = titles.drop(start).take(limit), totalRecordCount = titles.size)
+}
 
 /**
  * Byte ranges of a file of `size` bytes that mpv reads to start at `at` seconds: the header,
@@ -253,15 +267,23 @@ class Client(val session: Session) {
     ).items
 
     /** Item types listed in a library. */
-    private fun libraryTypes(library: Item) = when (library.collectionType) {
+    internal fun libraryTypes(library: Item) = when (library.collectionType) {
         "movies" -> "Movie"
         "tvshows" -> "Series"
         "boxsets" -> "BoxSet"
+        "playlists" -> "Playlist"
         else -> "Movie,Series,Video,Folder,BoxSet"
     }
 
-    /** Contents of a library, with the sort and the filters of `query`. */
+    /**
+     * Contents of a library, with the sort and the filters of `query`. A playlist keeps its
+     * own order, without sort nor filters.
+     */
     suspend fun library(library: Item, start: Int, limit: Int, query: LibraryQuery = LibraryQuery()): ItemsResult {
+        if (library.kind == "Playlist") {
+            val all = get<ItemsResult>("/Playlists/${library.id}/Items", "userId" to user, "fields" to LIST_FIELDS).items
+            return playlistPage(all, start, limit)
+        }
         val (sortBy, naturalAscending) = when (query.sort) {
             Sort.Name -> "SortName" to true
             Sort.DateAdded -> "DateCreated,SortName" to false
@@ -271,7 +293,8 @@ class Client(val session: Session) {
         val types = libraryTypes(library)
         val params = mutableListOf(
             "userId" to user, "parentId" to library.id, "includeItemTypes" to types,
-            "recursive" to "true", "sortBy" to sortBy, "sortOrder" to if (ascending) "Ascending" else "Descending",
+            // a collection links to its titles: they are its children, not its descendants
+            "recursive" to "${library.kind != "BoxSet"}", "sortBy" to sortBy, "sortOrder" to if (ascending) "Ascending" else "Descending",
             "fields" to LIST_FIELDS, "startIndex" to "$start", "limit" to "$limit", "enableTotalRecordCount" to "true",
         )
         if (query.unplayed) params += "isPlayed" to "false"
@@ -286,6 +309,7 @@ class Client(val session: Session) {
 
     /** Genres of a library, with those the series only have as tags (Romance, Isekai…). */
     suspend fun libraryGenres(library: Item): List<String> {
+        if (library.kind == "Playlist") return emptyList() // (no filters on a playlist)
         val types = libraryTypes(library)
         val filters = get<QueryFilters>("/Items/Filters", "userId" to user, "parentId" to library.id, "includeItemTypes" to types)
         val genres = filters.genres.toMutableList()
@@ -297,6 +321,32 @@ class Client(val session: Session) {
         }
         // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
         return genres.sortedBy { java.text.Normalizer.normalize(it.lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
+    }
+
+    /**
+     * Collections (sagas) the film `itemId` belongs to. Jellyfin has no request for that,
+     * and a collection is not an ancestor of its films (it only links to them): the
+     * contents of each collection are looked through.
+     */
+    suspend fun collectionsOf(itemId: String): List<Item> = coroutineScope {
+        val all = get<ItemsResult>(
+            "/Items",
+            "userId" to user, "includeItemTypes" to "BoxSet", "recursive" to "true",
+            "sortBy" to "SortName", "fields" to LIST_FIELDS,
+        ).items
+        all.chunked(COLLECTION_BATCH).flatMap { batch ->
+            batch.map { collection ->
+                async {
+                    // (one that cannot be read does not hide the others)
+                    val titles = try {
+                        get<ItemsResult>("/Items", "userId" to user, "parentId" to collection.id).items
+                    } catch (e: JellyfinException) {
+                        emptyList()
+                    }
+                    collection.takeIf { titles.any { it.id == itemId } }
+                }
+            }.awaitAll().filterNotNull()
+        }
     }
 
     /** Episode that follows `episode` in the series (next season included). */

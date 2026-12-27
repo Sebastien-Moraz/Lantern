@@ -6,8 +6,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import mockwebserver3.SocketEffect
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -146,6 +148,38 @@ class ClientTest {
         val url = server.takeRequest().url
         assertEquals("Movie,Series,Episode", url.queryParameter("includeItemTypes"))
         assertEquals("lost", url.queryParameter("searchTerm"))
+    }
+
+    @Test
+    fun `a playlist keeps its order and lists a title once`() = runBlocking {
+        answer("""{"Items":[{"Id":"c"},{"Id":"a"},{"Id":"c"},{"Id":"b"}]}""")
+        val playlist = Item(id = "p", kind = "Playlist")
+        val page = client.library(playlist, 1, 5)
+        assertEquals(listOf("a", "b"), page.items.map { it.id })
+        assertEquals(3, page.totalRecordCount)
+        assertTrue(client.libraryGenres(playlist).isEmpty())
+        assertTrue(server.takeRequest().target.startsWith("/Playlists/p/Items?userId=user1&"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `the playlists library lists playlists`() {
+        assertEquals("Playlist", client.libraryTypes(Item(collectionType = "playlists")))
+    }
+
+    @Test
+    fun `the collections of a film are those holding it`() = runBlocking {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse(
+                body = when (request.url.queryParameter("parentId")) {
+                    "yes" -> """{"Items":[{"Id":"other"},{"Id":"film"}]}"""
+                    "no" -> """{"Items":[{"Id":"other"}]}"""
+                    else -> """{"Items":[{"Id":"no","Type":"BoxSet"},{"Id":"yes","Type":"BoxSet"}]}"""
+                },
+            )
+        }
+        assertEquals(listOf("yes"), client.collectionsOf("film").map { it.id })
+        assertEquals(3, server.requestCount)
     }
 
     private val mib = 1L shl 20

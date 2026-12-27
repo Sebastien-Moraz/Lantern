@@ -82,16 +82,16 @@ private suspend fun loadHome(): HomeData = coroutineScope {
         }
     }.filter { it.items.isNotEmpty() }
     // (the navigation lists what plays video: no music, books or photos)
-    HomeData(views.await().filter { it.collectionType !in setOf("music", "books", "photos", "playlists", "livetv") }, rows)
+    HomeData(views.await().filter { it.collectionType !in setOf("music", "books", "photos", "livetv") }, rows)
 }
 
 /** Items that hold other items. */
-private val CONTAINER_KINDS = setOf("CollectionFolder", "UserView", "BoxSet", "Folder")
+private val CONTAINER_KINDS = setOf("CollectionFolder", "UserView", "BoxSet", "Folder", "Playlist", "PlaylistsFolder", "ManualPlaylistsFolder")
 
 /** What pressing OK on a card does: plays an episode or a film in progress, opens the rest. */
 fun openItem(item: Item, play: Boolean = false) {
     if (item.kind in CONTAINER_KINDS) {
-        // a collection or a folder is browsed as a library
+        // a collection, a folder or a playlist is browsed as a library
         App.open(LibraryScreen(item))
     } else if (item.isPlayable && (play || item.kind == "Episode")) {
         App.open(PlayerScreen(item.id, null))

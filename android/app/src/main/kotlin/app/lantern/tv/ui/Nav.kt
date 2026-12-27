@@ -50,10 +50,11 @@ import app.lantern.tv.jellyfin.Item
 val RAIL_W = 76.dp
 private val RAIL_OPEN_W = 250.dp
 
-/** Icon of a library: films, series, anime (star), otherwise a folder (as on the desktop). */
+/** Icon of a library: films, series, anime (star), playlists, otherwise a folder (as on the desktop). */
 fun libraryIcon(lib: Item): Icon = when {
     // (a collection or a folder opened as a library, whatever its name)
     lib.kind == "BoxSet" || lib.kind == "Folder" -> Icon.Folder
+    lib.kind == "Playlist" || lib.collectionType == "playlists" -> Icon.Playlist
     lib.name.lowercase().contains("anim") -> Icon.Star
     lib.collectionType == "movies" -> Icon.Film
     lib.collectionType == "tvshows" -> Icon.Tv

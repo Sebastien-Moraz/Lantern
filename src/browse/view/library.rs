@@ -87,6 +87,9 @@ impl Browser {
                 ))
             }));
 
+        // a playlist keeps its own order: nothing to sort nor to filter
+        let toolbar = (lib.kind != "Playlist").then_some(toolbar);
+
         let header =
             div()
                 .flex_none()
@@ -99,7 +102,7 @@ impl Browser {
                 .child(div().flex().items_baseline().gap_3().child(page_title(lib.name.clone())).child(
                     div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(secondary()).child(count),
                 ))
-                .child(toolbar);
+                .children(toolbar);
 
         let body: AnyElement = if items.is_empty() && *loading {
             // grid skeletons

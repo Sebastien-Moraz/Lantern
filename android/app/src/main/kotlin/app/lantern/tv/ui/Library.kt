@@ -320,6 +320,9 @@ fun Library(screen: LibraryScreen) {
 /** Sort (name, date added, year, direction), unwatched only, favorites only, then the genres. */
 @Composable
 private fun Toolbar(screen: LibraryScreen) {
+    // a playlist keeps its own order: nothing to sort nor to filter (the line stays, the
+    // grid counts it in `HEADER_LINES`)
+    if (screen.library.kind == "Playlist") return Box(Modifier.height(6.dp))
     val q = screen.query
     // (the first chip takes the focus when the grid is empty: nothing else to focus)
     val first = if (screen.items.isEmpty() && screen.total == 0) {

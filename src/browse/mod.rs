@@ -128,6 +128,8 @@ enum Page {
         /// Version picked by hand (id of its `MediaSource`); `None`: the first one.
         version: Option<String>,
         similar: Vec<Item>,
+        /// Collections (sagas) holding the film.
+        collections: Vec<Item>,
     },
     /// An actor or a director; `items`: `None` while loading.
     Person {
@@ -982,7 +984,13 @@ impl Browser {
     /// library → grid.
     fn open(&mut self, item: Item, cx: &mut Context<Self>) {
         match item.kind.as_str() {
-            "CollectionFolder" | "UserView" | "BoxSet" | "Folder" => self.open_library(item, cx),
+            "CollectionFolder"
+            | "UserView"
+            | "BoxSet"
+            | "Folder"
+            | "Playlist"
+            | "PlaylistsFolder"
+            | "ManualPlaylistsFolder" => self.open_library(item, cx),
             "Series" => self.open_series(item, cx),
             "Season" => {
                 let Some(sid) = item.series_id.clone() else { return };
@@ -1056,8 +1064,13 @@ impl Browser {
 
     fn open_detail(&mut self, item: Item, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        self.push(Page::Detail { item, version: None, similar: Vec::new() }, cx);
+        // (an episode is in no saga; a title opened by its id has no kind yet)
+        let film = item.kind != "Episode";
+        self.push(Page::Detail { item, version: None, similar: Vec::new(), collections: Vec::new() }, cx);
         self.load_similar(id.clone(), cx);
+        if film {
+            self.load_collections(id.clone(), cx);
+        }
         self.fetch(
             true,
             cx,
@@ -1102,6 +1115,20 @@ impl Browser {
                     (r, this.stack.last_mut())
                 {
                     *similar = found;
+                }
+            },
+        );
+    }
+
+    /// Collections of the film just opened (apart, as the similar titles).
+    fn load_collections(&mut self, id: String, cx: &mut Context<Self>) {
+        self.fetch(
+            true,
+            cx,
+            move |c| c.collections_of(&id),
+            |this, r, _| {
+                if let (Ok(found), Some(Page::Detail { collections, .. })) = (r, this.stack.last_mut()) {
+                    *collections = found;
                 }
             },
         );

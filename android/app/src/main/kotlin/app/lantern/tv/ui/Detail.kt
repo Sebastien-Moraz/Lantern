@@ -97,6 +97,11 @@ fun Detail(screen: DetailScreen) {
         if (screen.similar.isEmpty()) attempt { screen.similar = App.client.similar(screen.itemId, 14) }
     }
 
+    val isFilm = screen.item?.kind == "Movie"
+    LaunchedEffect(isFilm) {
+        if (isFilm && screen.collections.isEmpty()) attempt { screen.collections = App.client.collectionsOf(screen.itemId) }
+    }
+
     WarmUp(screen)
 
     val item = screen.item
@@ -142,6 +147,13 @@ fun Detail(screen: DetailScreen) {
                     EpisodeRow(screen, ep, current = ep.id == next, menuClosed = menuFor == null) {
                         screen.focusKey = "more|${ep.id}"
                         menuFor = ep
+                    }
+                }
+            }
+            if (screen.collections.isNotEmpty()) item(key = "collections") {
+                CardsRow("Dans la collection") {
+                    items(screen.collections, key = { it.id }) { collection ->
+                        PosterCard(collection, Modifier.screenFocus(screen, "collection|${collection.id}")) { openItem(collection) }
                     }
                 }
             }

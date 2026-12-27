@@ -97,6 +97,8 @@ class DetailScreen(val itemId: String) : Screen() {
     var nextUp by mutableStateOf<Item?>(null)
     /** Titles close to this one (loaded once: the server does not always give the same). */
     var similar by mutableStateOf<List<Item>>(emptyList())
+    /** Collections (sagas) holding the film. */
+    var collections by mutableStateOf<List<Item>>(emptyList())
     /** The page (header, seasons, episodes), scrolled as the focus goes down. */
     val page = LazyListState()
 }

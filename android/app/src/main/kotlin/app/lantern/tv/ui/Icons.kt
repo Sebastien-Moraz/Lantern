@@ -44,6 +44,7 @@ enum class Icon(private vararg val strokes: IconStroke) {
     StarFilled(IconStroke("M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.5 9.7l5.9-.8z", filled = true)),
     Heart(IconStroke("M12 19.5l-7-6.8a4.4 4.4 0 0 1 6.2-6.2l.8.8.8-.8a4.4 4.4 0 0 1 6.2 6.2z")),
     Folder(IconStroke("M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")),
+    Playlist(IconStroke("M4 6h16M4 11h16M4 16h7"), IconStroke("M15 14v6.5l5-3.25z", filled = true)),
     Play(IconStroke("M8 5.2v13.6a.6.6 0 0 0 .9.5l11-6.8a.6.6 0 0 0 0-1L8.9 4.7a.6.6 0 0 0-.9.5z", filled = true)),
     Pause(rect(6f, 5f, 4.2f, 14f, 1f, filled = true), rect(13.8f, 5f, 4.2f, 14f, 1f, filled = true)),
     Subtitles(rect(3f, 5f, 18f, 14f, 2.5f), IconStroke("M7 15h4M13.5 15H17M7 11.5h2.5M12 11.5h5")),

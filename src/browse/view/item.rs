@@ -193,7 +193,7 @@ impl Browser {
     // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Detail { item, version, similar }) = self.stack.last() else {
+        let Some(Page::Detail { item, version, similar, collections }) = self.stack.last() else {
             return div().into_any_element();
         };
         let source = item.source(version.as_deref());
@@ -273,6 +273,15 @@ impl Browser {
             .bg(self.page_tint(item))
             .pb(px(PAD_BOTTOM))
             .child(self.item_header(item, info, cx))
+            .child(div().mt_4().px(px(PAD_X)).children(self.row(
+                &format!("collections-{}", item.id),
+                "Dans la collection".into(),
+                collections,
+                false,
+                None,
+                true,
+                cx,
+            )))
             .child(self.around(item, similar, cx));
         self.scrolling(page, cx)
     }

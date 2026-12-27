@@ -112,8 +112,22 @@ fn library_types(library: &Item) -> &'static str {
         Some("movies") => "Movie",
         Some("tvshows") => "Series",
         Some("boxsets") => "BoxSet",
+        Some("playlists") => "Playlist",
         _ => "Movie,Series,Video,Folder,BoxSet",
     }
+}
+
+/// Collections queried at the same time when looking for those of a film.
+const COLLECTION_BATCH: usize = 6;
+
+/// The titles `start..start + limit` of a playlist, in its order. A title listed twice is
+/// kept once: the grids tell titles apart by their id.
+fn playlist_page(mut all: Vec<Item>, start: u32, limit: u32) -> ItemsResult {
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|i| seen.insert(i.id.clone()));
+    let total_record_count = all.len() as u32;
+    let items = all.into_iter().skip(start as usize).take(limit as usize).collect();
+    ItemsResult { items, total_record_count }
 }
 
 /// Machine name, shown in Jellyfin (devices, sessions). Never empty:
@@ -344,8 +358,14 @@ impl Client {
         Ok(self.get_json::<ItemsResult>("/Items", &q)?.items)
     }
 
-    /// Contents of a library: films or series, sorted by name.
+    /// Contents of a library: films or series, sorted by name. A playlist keeps its own
+    /// order, without sort nor filters.
     pub fn library(&self, library: &Item, query: &LibraryQuery, start: u32, limit: u32) -> Result<ItemsResult> {
+        if library.kind == "Playlist" {
+            let q = [("userId", self.user()), ("fields", LIST_FIELDS)];
+            let all = self.get_json::<ItemsResult>(&format!("/Playlists/{}/Items", library.id), &q)?.items;
+            return Ok(playlist_page(all, start, limit));
+        }
         let (sort_by, natural_ascending) = match query.sort {
             Sort::Name => ("SortName", true),
             Sort::DateAdded => ("DateCreated,SortName", false),
@@ -357,7 +377,8 @@ impl Client {
             ("userId", self.user()),
             ("parentId", library.id.as_str()),
             ("includeItemTypes", library_types(library)),
-            ("recursive", "true"),
+            // a collection links to its titles: they are its children, not its descendants
+            ("recursive", if library.kind == "BoxSet" { "false" } else { "true" }),
             ("sortBy", sort_by),
             ("sortOrder", if ascending { "Ascending" } else { "Descending" }),
             ("fields", LIST_FIELDS),
@@ -400,6 +421,9 @@ impl Client {
     /// Genres present in a library (filter chips). For series, adds the genres
     /// rebuilt from tags (see [`TAG_GENRES`]) that at least one series carries.
     pub fn library_genres(&self, library: &Item) -> Result<Vec<String>> {
+        if library.kind == "Playlist" {
+            return Ok(Vec::new()); // (no filters on a playlist)
+        }
         let types = library_types(library);
         let q = [("userId", self.user()), ("parentId", library.id.as_str()), ("includeItemTypes", types)];
         let QueryFilters { mut genres, tags } = self.get_json("/Items/Filters", &q)?;
@@ -414,6 +438,32 @@ impl Client {
             genres.sort_by_key(|g| g.to_lowercase().replace(['é', 'è', 'ê'], "e"));
         }
         Ok(genres)
+    }
+
+    /// Collections (sagas) the film `item_id` belongs to. Jellyfin has no request for that,
+    /// and a collection is not an ancestor of its films (it only links to them): the
+    /// contents of each collection are looked through.
+    pub fn collections_of(&self, item_id: &str) -> Result<Vec<Item>> {
+        let q = [
+            ("userId", self.user()),
+            ("includeItemTypes", "BoxSet"),
+            ("recursive", "true"),
+            ("sortBy", "SortName"),
+            ("fields", LIST_FIELDS),
+        ];
+        let all = self.get_json::<ItemsResult>("/Items", &q)?.items;
+        let holds = |collection: &Item| {
+            let q = [("userId", self.user()), ("parentId", collection.id.as_str())];
+            self.get_json::<ItemsResult>("/Items", &q).is_ok_and(|r| r.items.iter().any(|i| i.id == item_id))
+        };
+        let mut found = Vec::new();
+        for batch in all.chunks(COLLECTION_BATCH) {
+            std::thread::scope(|s| {
+                let asked: Vec<_> = batch.iter().map(|c| (c, s.spawn(|| holds(c)))).collect();
+                found.extend(asked.into_iter().filter_map(|(c, t)| t.join().unwrap_or(false).then(|| c.clone())));
+            });
+        }
+        Ok(found)
     }
 
     /// Is the item in an anime library (name containing "anim")?
@@ -836,6 +886,67 @@ mod tests {
         assert_eq!(body["SupportedCommands"], json!(["PlayState", "Play", "PlayNext"]));
         assert_eq!(body["SupportsMediaControl"], true);
         assert_eq!(body["SupportsPersistentIdentifier"], true);
+    }
+
+    /// Pretend server answering `answer(target)`; returns a client and the targets asked.
+    fn server(answer: fn(&str) -> &'static str) -> (Client, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let first = lines.next().unwrap().unwrap();
+                while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                let target = first.split(' ').nth(1).unwrap().to_string();
+                let body = answer(&target);
+                log.lock().unwrap().push(target);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .unwrap();
+            }
+        });
+        let session = Session { server: address, user_id: "u".into(), ..Default::default() };
+        (Client::new(session), asked)
+    }
+
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_playlist_keeps_its_order_and_lists_a_title_once() {
+        let (client, asked) = server(|_| r#"{"Items":[{"Id":"c"},{"Id":"a"},{"Id":"c"},{"Id":"b"}]}"#);
+        let list = Item { id: "p".into(), kind: "Playlist".into(), ..Default::default() };
+        let page = client.library(&list, &LibraryQuery::default(), 1, 5).unwrap();
+        assert_eq!((ids(&page.items), page.total_record_count), (vec!["a", "b"], 3));
+        assert!(client.library_genres(&list).unwrap().is_empty());
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("/Playlists/p/Items?userId=u&"), "{}", asked[0]);
+    }
+
+    #[test]
+    fn the_playlists_library_lists_playlists() {
+        let view = Item { collection_type: Some("playlists".into()), ..Default::default() };
+        assert_eq!(library_types(&view), "Playlist");
+    }
+
+    #[test]
+    fn the_collections_of_a_film_are_those_holding_it() {
+        let (client, asked) = server(|target| {
+            if target.contains("parentId=yes") {
+                r#"{"Items":[{"Id":"other"},{"Id":"film"}]}"#
+            } else if target.contains("parentId=no") {
+                r#"{"Items":[{"Id":"other"}]}"#
+            } else {
+                r#"{"Items":[{"Id":"no","Type":"BoxSet"},{"Id":"yes","Type":"BoxSet"}]}"#
+            }
+        });
+        assert_eq!(ids(&client.collections_of("film").unwrap()), ["yes"]);
+        assert_eq!(asked.lock().unwrap().len(), 3);
     }
 
     #[test]

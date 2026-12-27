@@ -17,6 +17,12 @@ class LibraryTest {
     }
 
     @Test
+    fun `playlists and their library have the playlist icon`() {
+        assertEquals(Icon.Playlist, libraryIcon(Item(name = "Animation", kind = "Playlist")))
+        assertEquals(Icon.Playlist, libraryIcon(Item(name = "Playlists", collectionType = "playlists")))
+    }
+
+    @Test
     fun `only the blocks on screen are loaded again`() {
         assertEquals(0, staleBlock(setOf(0, 1, 2), -2, 20))
         assertEquals(1, staleBlock(setOf(1, 2), PAGE - 5, PAGE + 10))

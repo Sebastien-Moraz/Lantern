@@ -19,6 +19,7 @@ pub enum Icon {
     Star,
     Heart,
     Folder,
+    Playlist,
     Play,
     Pause,
     Back10,
@@ -76,6 +77,9 @@ impl Icon {
             Icon::Heart => r##"<path d="M12 19.5l-7-6.8a4.4 4.4 0 0 1 6.2-6.2l.8.8.8-.8a4.4 4.4 0 0 1 6.2 6.2z"/>"##,
             Icon::Folder => {
                 r##"<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"##
+            }
+            Icon::Playlist => {
+                r##"<path d="M4 6h16M4 11h16M4 16h7"/><path d="M15 14v6.5l5-3.25z" fill="#fff" stroke="none"/>"##
             }
             Icon::Play => {
                 r##"<path d="M8 5.2v13.6a.6.6 0 0 0 .9.5l11-6.8a.6.6 0 0 0 0-1L8.9 4.7a.6.6 0 0 0-.9.5z" fill="#fff" stroke="none"/>"##
@@ -153,6 +157,7 @@ impl Icon {
         Icon::Star,
         Icon::Heart,
         Icon::Folder,
+        Icon::Playlist,
         Icon::Play,
         Icon::Pause,
         Icon::Back10,
