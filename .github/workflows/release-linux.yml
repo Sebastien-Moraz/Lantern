@@ -1,0 +1,81 @@
+name: Release Linux
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libmpv-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libegl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build AppImage and release archive
+        run: |
+          ./scripts/build-appimage.sh
+
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist
+
+          cp "target/appimage-dist/Lantern-${version}-x86_64.AppImage" dist/
+
+          stage="target/release-tar/lantern-${version}-linux-x86_64"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          install -m755 target/release/lantern "$stage/lantern"
+          install -m644 packaging/linux/lantern.desktop "$stage/lantern.desktop"
+          install -m644 assets/lantern.svg "$stage/lantern.svg"
+          install -m644 LICENSE README.md "$stage/"
+          tar -C target/release-tar -czf "dist/Lantern-${version}-linux-x86_64.tar.gz" "lantern-${version}-linux-x86_64"
+
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lantern-linux-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "Lantern ${tag}" \
+              --generate-notes
+          fi
