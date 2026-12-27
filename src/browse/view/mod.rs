@@ -240,14 +240,11 @@ impl Browser {
         }
     }
 
-    /// Off-screen card: its image is not loaded (only the blurred preview),
-    /// or, with `prefetch`, loaded ahead of time after the on-screen ones.
-    pub(super) fn picture_later(&self, item: &Item, shape: Shape, prefetch: bool) -> Option<Picture> {
-        let (url, blur) = self.image_ref(item, shape)?;
-        if prefetch {
+    /// Loads ahead of time, after the images on screen, the one of a card about to be.
+    pub(super) fn prefetch_picture(&self, item: &Item, shape: Shape) {
+        if let Some((url, _)) = self.image_ref(item, shape) {
             self.images.prefetch(&url);
         }
-        self.blur(blur, shape).map(|image| Picture { image, fade_from: None })
     }
 
     /// Scroll handle of a row (created on demand, kept afterwards).

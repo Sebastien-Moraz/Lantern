@@ -14,7 +14,7 @@ pub mod models;
 pub mod pending;
 pub mod tracks;
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -504,7 +504,8 @@ impl Client {
     /// The first read of a file on the server's disk takes 5 to 6 s (measured);
     /// once these areas have been read, mpv starts in 0.1 to 0.4 s. The three areas are
     /// requested at the same time. Blocking: call in the background.
-    pub fn warm_up(&self, item: &Item, at: f64) {
+    /// `stop`: gives up as soon as it is set.
+    pub fn warm_up(&self, item: &Item, at: f64, stop: &AtomicBool) {
         let Some(src) = item.media_sources.first() else { return };
         let Some(size) = src.size.filter(|s| *s > 0) else { return };
         let dur = item.runtime_secs().unwrap_or(0.);
@@ -525,11 +526,16 @@ impl Client {
             for (a, b) in zones {
                 let (url, auth) = (&url, &auth);
                 s.spawn(move || {
+                    let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                    if stopped() {
+                        return;
+                    }
                     let req =
                         self.0.agent.get(url).header("Authorization", auth).header("Range", format!("bytes={a}-{b}"));
                     if let Ok(mut resp) = req.call() {
                         let mut reader = resp.body_mut().with_config().limit(128 << 20).reader();
-                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                        let mut buf = vec![0; 256 << 10];
+                        while !stopped() && std::io::Read::read(&mut reader, &mut buf).is_ok_and(|n| n > 0) {}
                     }
                 });
             }

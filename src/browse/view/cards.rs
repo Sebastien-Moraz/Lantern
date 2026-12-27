@@ -117,14 +117,7 @@ impl Browser {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(c(S2))
-                    .children(cover(
-                        if visible {
-                            self.picture(item, Shape::Thumb)
-                        } else {
-                            self.picture_later(item, Shape::Thumb, false)
-                        },
-                        8.,
-                    ))
+                    .children(cover(visible.then(|| self.picture(item, Shape::Thumb)).flatten(), 8.))
                     .child(hover_play(&group))
                     .children(image_progress(item.progress()))
                     // hover outline (drawn on top of the image)
@@ -185,8 +178,7 @@ impl Browser {
     ) -> Stateful<Div> {
         let target = item.clone();
         let group: SharedString = format!("{key}-{}", item.id).into();
-        let image =
-            if visible { self.picture(item, Shape::Poster) } else { self.picture_later(item, Shape::Poster, false) };
+        let image = visible.then(|| self.picture(item, Shape::Poster)).flatten();
         let unplayed = item.user_data.as_ref().and_then(|u| u.unplayed_item_count).filter(|n| *n > 0);
         let progress_f = item.progress();
         div()

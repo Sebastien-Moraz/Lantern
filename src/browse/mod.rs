@@ -6,6 +6,8 @@
 
 mod view;
 
+use std::sync::{Arc, atomic::AtomicBool};
+
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Window};
 
 use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Session, normalize_server};
@@ -13,6 +15,20 @@ use crate::ui::text_field::{TextField, TextFieldEvent};
 
 /// Size of a library page loaded in one go.
 const PAGE: u32 = 120;
+
+/// Puts the `fresh` titles in place of the block loaded from `start` on. `false`, and nothing
+/// changed, if they are not the same titles in the same order.
+fn replace_block(items: &mut [Item], start: usize, fresh: Vec<Item>) -> bool {
+    let end = (start + PAGE as usize).min(items.len());
+    let Some(old) = items.get_mut(start..end) else { return false };
+    if fresh.len() < old.len() || old.iter().zip(&fresh).any(|(a, b)| a.id != b.id) {
+        return false;
+    }
+    for (a, b) in old.iter_mut().zip(fresh) {
+        *a = b;
+    }
+    true
+}
 
 pub enum BrowseEvent {
     /// Play `item` starting at `start` seconds.
@@ -91,6 +107,9 @@ enum Page {
         loading: bool,
         query: LibraryQuery,
         genres: Vec<String>,
+        /// Blocks of `PAGE` titles loaded before the last change of the catalogue: each is
+        /// loaded again once it is on screen (see `refresh_shown`).
+        stale: std::collections::BTreeSet<usize>,
     },
     Series {
         series: Item,
@@ -134,6 +153,8 @@ pub struct Browser {
     images: ImageCache,
     /// Items whose file has already been "warmed up" on the server (`warm`).
     warmed: std::collections::HashSet<String>,
+    /// The warm-up under way and what stops it.
+    warming: Option<(String, Arc<AtomicBool>)>,
     /// Hovered card (warm-up after a short delay).
     hovered: Option<String>,
     /// Preferences: accent color field, default quality and shaders.
@@ -279,6 +300,7 @@ impl Browser {
             live_pending: false,
             drag_over: false,
             warmed: Default::default(),
+            warming: None,
             hovered: None,
             _subs: subs,
             _tasks: vec![image_task],
@@ -604,16 +626,31 @@ impl Browser {
             |c| {
                 // playback interrupted last time (app killed): finish it first
                 crate::jellyfin::pending::flush_at_startup();
-                let views = c.views()?;
-                let resume = c.resume(20)?;
-                let next_up = c.next_up(20).unwrap_or_default();
-                let latest = views
-                    .iter()
-                    .filter(|v| matches!(v.collection_type.as_deref(), Some("movies" | "tvshows") | None))
-                    .filter_map(|v| Some((v.clone(), c.latest(&v.id, 20).ok()?)))
-                    .collect();
-                let counts = views.iter().filter_map(|v| Some((v.id.clone(), c.library_count(v).ok()?))).collect();
-                Ok(Home { views, resume, next_up, latest, counts, loaded: true, error: None })
+                // everything asked at once: one after the other, the requests take three times longer
+                std::thread::scope(|s| {
+                    let resume = s.spawn(|| c.resume(20));
+                    let next_up = s.spawn(|| c.next_up(20));
+                    let views = c.views()?;
+                    let (latest, counts) = std::thread::scope(|s| {
+                        let c = &c;
+                        let latest: Vec<_> = views
+                            .iter()
+                            .filter(|v| matches!(v.collection_type.as_deref(), Some("movies" | "tvshows") | None))
+                            .map(|v| s.spawn(move || Some((v.clone(), c.latest(&v.id, 20).ok()?))))
+                            .collect();
+                        let counts: Vec<_> = views
+                            .iter()
+                            .map(|v| s.spawn(move || Some((v.id.clone(), c.library_count(v).ok()?))))
+                            .collect();
+                        (
+                            latest.into_iter().filter_map(|t| t.join().ok().flatten()).collect(),
+                            counts.into_iter().filter_map(|t| t.join().ok().flatten()).collect(),
+                        )
+                    });
+                    let resume = resume.join().map_err(|_| "requête interrompue")??;
+                    let next_up = next_up.join().ok().and_then(|r| r.ok()).unwrap_or_default();
+                    Ok(Home { views, resume, next_up, latest, counts, loaded: true, error: None })
+                })
             },
             move |this, r, cx| match r {
                 Ok(h) => {
@@ -657,36 +694,16 @@ impl Browser {
         }
         self.refreshed_at = std::time::Instant::now();
         self.load_home_with(true, cx);
-        match self.stack.last() {
-            Some(Page::Library { lib, items, query, .. }) => {
-                let n = (items.len() as u32).max(PAGE);
-                let (lib, query, genres_lib) = (lib.clone(), query.clone(), lib.clone());
-                self.fetch(
-                    true,
-                    cx,
-                    move |c| c.library(&lib, &query, 0, n),
-                    move |this, r, _| {
-                        let Ok(r) = r else { return };
-                        let Some(Page::Library { items, total, .. }) = this.stack.last_mut() else { return };
-                        // pages loaded meanwhile by scrolling are kept after the fresh ones
-                        let tail = if items.len() > n as usize { items.split_off(n as usize) } else { Vec::new() };
-                        *items = r.items;
-                        let seen: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-                        items.extend(tail.into_iter().filter(|i| !seen.contains(&i.id)));
-                        *total = r.total_record_count;
-                    },
-                );
-                self.fetch(
-                    true,
-                    cx,
-                    move |c| c.library_genres(&genres_lib),
-                    |this, r, _| {
-                        if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
-                            *genres = g;
-                        }
-                    },
-                );
+        // the grids, even under another page: only what they show is loaded again
+        for page in &mut self.stack {
+            if let Page::Library { items, stale, .. } = page {
+                *stale = (0..items.len().div_ceil(PAGE as usize)).collect();
             }
+        }
+        cx.notify();
+        match self.stack.last() {
+            Some(Page::Library { items, .. }) if items.is_empty() => self.reload_library(cx),
+            Some(Page::Library { .. }) => {}
             Some(Page::Series { series, seasons, season, next_up, .. }) => {
                 let id = series.id.clone();
                 let season_id = seasons.get(*season).map(|s| s.id.clone());
@@ -797,6 +814,7 @@ impl Browser {
                 loading: true,
                 query: LibraryQuery::default(),
                 genres: Vec::new(),
+                stale: Default::default(),
             },
             cx,
         );
@@ -815,9 +833,10 @@ impl Browser {
 
     /// Changes the sort or filters of the displayed library and reloads it.
     fn set_library_query(&mut self, change: impl FnOnce(&mut LibraryQuery), cx: &mut Context<Self>) {
-        let Some(Page::Library { items, total, query, .. }) = self.stack.last_mut() else { return };
+        let Some(Page::Library { items, total, query, stale, .. }) = self.stack.last_mut() else { return };
         change(query);
         items.clear();
+        stale.clear();
         self.grid_scroll.0.borrow().base_handle.set_offset(gpui::Point::default());
         *total = 0;
         self.nav_gen += 1; // ignore pages still on their way for the old query
@@ -844,6 +863,69 @@ impl Browser {
                         *total = r.total_record_count;
                         items.extend(r.items);
                     }
+                }
+            },
+        );
+    }
+
+    /// The titles `shown` are on screen: those loaded before the last change of the
+    /// catalogue are loaded again, in place. If titles were added, removed or moved, the
+    /// whole grid is (`reload_library`).
+    fn refresh_shown(&mut self, shown: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let Some(Page::Library { lib, query, stale, .. }) = self.stack.last_mut() else { return };
+        if shown.is_empty() || stale.is_empty() {
+            return;
+        }
+        let page = PAGE as usize;
+        let blocks: Vec<usize> = (shown.start / page..=(shown.end - 1) / page).filter(|b| stale.remove(b)).collect();
+        let (lib, query) = (lib.clone(), query.clone());
+        for block in blocks {
+            let (lib, query) = (lib.clone(), query.clone());
+            self.fetch(
+                true,
+                cx,
+                move |c| c.library(&lib, &query, block as u32 * PAGE, PAGE),
+                move |this, r, cx| {
+                    let Ok(r) = r else { return };
+                    let Some(Page::Library { items, total, .. }) = this.stack.last_mut() else { return };
+                    if *total != r.total_record_count || !replace_block(items, block * page, r.items) {
+                        this.reload_library(cx);
+                    }
+                },
+            );
+        }
+    }
+
+    /// Loads again every title of the grid loaded so far, and the genres.
+    fn reload_library(&mut self, cx: &mut Context<Self>) {
+        let Some(Page::Library { lib, items, query, stale, .. }) = self.stack.last_mut() else { return };
+        stale.clear();
+        let n = (items.len() as u32).max(PAGE);
+        let (lib, query, genres_lib) = (lib.clone(), query.clone(), lib.clone());
+        self.fetch(
+            true,
+            cx,
+            move |c| c.library(&lib, &query, 0, n),
+            move |this, r, _| {
+                let Ok(r) = r else { return };
+                let Some(Page::Library { items, total, .. }) = this.stack.last_mut() else { return };
+                // pages loaded meanwhile by scrolling are kept after the fresh ones
+                let tail = if items.len() > n as usize { items.split_off(n as usize) } else { Vec::new() };
+                *items = r.items;
+                if !tail.is_empty() {
+                    let seen: std::collections::HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+                    items.extend(tail.into_iter().filter(|i| !seen.contains(&i.id)));
+                }
+                *total = r.total_record_count;
+            },
+        );
+        self.fetch(
+            true,
+            cx,
+            move |c| c.library_genres(&genres_lib),
+            |this, r, _| {
+                if let (Ok(g), Some(Page::Library { genres, .. })) = (r, this.stack.last_mut()) {
+                    *genres = g;
                 }
             },
         );
@@ -982,6 +1064,10 @@ impl Browser {
         if !self.warmed.insert(id.clone()) {
             return;
         }
+        // one at a time: each reads tens of megabytes
+        self.stop_warming();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.warming = Some((id.clone(), stop.clone()));
         cx.background_executor()
             .spawn(async move {
                 let item = match full {
@@ -991,9 +1077,19 @@ impl Browser {
                         Err(_) => return,
                     },
                 };
-                client.warm_up(&item, at);
+                client.warm_up(&item, at, &stop);
             })
             .detach();
+    }
+
+    /// Stops the warm-up under way; its item may be warmed up again later.
+    fn stop_warming(&mut self) {
+        let Some((id, stop)) = self.warming.take() else { return };
+        // (its task holds the other reference: none left, it had finished)
+        if Arc::strong_count(&stop) > 1 {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.warmed.remove(&id);
+        }
     }
 
     /// Hovering a playable card: warm-up if the mouse stays on it for 0.35 s.
@@ -1001,6 +1097,9 @@ impl Browser {
         if !hovered {
             if self.hovered.as_deref() == Some(item.id.as_str()) {
                 self.hovered = None;
+            }
+            if self.warming.as_ref().is_some_and(|(id, _)| *id == item.id) {
+                self.stop_warming();
             }
             return;
         }
@@ -1073,6 +1172,8 @@ impl Browser {
     }
 
     fn play(&mut self, item: Item, start: f64, cx: &mut Context<Self>) {
+        // (what it reads is needed now: leaving the card must not stop it)
+        self.warming = None;
         cx.emit(BrowseEvent::Play { item: Box::new(item), start });
     }
 
@@ -1367,5 +1468,29 @@ impl Browser {
 
     pub fn client_for_playback(&self) -> Option<Client> {
         self.client.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn titles(ids: std::ops::Range<usize>, name: &str) -> Vec<Item> {
+        ids.map(|i| Item { id: i.to_string(), name: name.into(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn a_block_is_replaced_in_place_only_if_it_holds_the_same_titles() {
+        let page = PAGE as usize;
+        let mut items = titles(0..page + 30, "old");
+        // last block, partly loaded: the server knows more titles
+        assert!(replace_block(&mut items, page, titles(page..page + 50, "new")));
+        assert_eq!(items.len(), page + 30);
+        assert_eq!((items[page - 1].name.as_str(), items[page].name.as_str()), ("old", "new"));
+        // a title added, a title missing, a block that is no longer there
+        assert!(!replace_block(&mut items, 0, titles(1..page + 1, "new")));
+        assert!(!replace_block(&mut items, 0, titles(0..page - 1, "new")));
+        assert!(!replace_block(&mut items, page * 3, Vec::new()));
+        assert_eq!(items[0].name, "old");
     }
 }

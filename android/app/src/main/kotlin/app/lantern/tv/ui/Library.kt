@@ -61,7 +61,25 @@ import app.lantern.tv.jellyfin.Sort
 import kotlinx.coroutines.delay
 
 /** Posters are loaded page by page, as the grid is scrolled. */
-private const val PAGE = 120
+internal const val PAGE = 120
+
+/** Lines of the grid above the posters (title, toolbar). */
+private const val HEADER_LINES = 2
+
+/** First block of `PAGE` posters to load again among those of the posters `first` to `last`. */
+internal fun staleBlock(stale: Set<Int>, first: Int, last: Int): Int? =
+    (first.coerceAtLeast(0) / PAGE..last.coerceAtLeast(0) / PAGE).firstOrNull { it in stale }
+
+/**
+ * Puts the `fresh` titles in place of those loaded from `start` on, writing only the ones that
+ * changed. `false`, and nothing written, if they are not the same titles in the same order.
+ */
+internal fun replaceBlock(items: MutableList<Item>, start: Int, fresh: List<Item>): Boolean {
+    val count = minOf(PAGE, items.size - start)
+    if (count < 0 || fresh.size < count || (0 until count).any { items[start + it].id != fresh[it].id }) return false
+    for (i in 0 until count) if (items[start + i] != fresh[i]) items[start + i] = fresh[i]
+    return true
+}
 
 /** Posters per row: they fill the width left by the navigation. */
 private const val COLUMNS = 6
@@ -192,20 +210,58 @@ fun Library(screen: LibraryScreen) {
         }
     }
 
-    // catalogue changed (playback ended, app back to the front, every minute): the
-    // posters already shown are reloaded in place, new titles appear where they belong
-    LaunchedEffect(catalogueVersion) {
-        if (screen.items.isEmpty() || screen.loading) return@LaunchedEffect
-        attempt {
-            val query = screen.query
+    /** Loads again every poster loaded so far: titles were added, removed or moved. */
+    suspend fun reloadAll(query: LibraryQuery) {
+        while (screen.loading) delay(50)
+        if (screen.query != query) return
+        screen.loading = true
+        try {
             val page = App.client.library(screen.library, 0, maxOf(screen.items.size, PAGE), query)
-            if (screen.query != query) return@attempt
+            if (screen.query != query) return
+            screen.stale.clear()
             screen.total = page.totalRecordCount
-            if (page.items != screen.items.toList()) {
-                screen.items.clear()
-                screen.items += page.items
-            }
+            screen.items.clear()
+            screen.items += page.items
+        } finally {
+            screen.loading = false
         }
+    }
+
+    /** Loads again, in place, the posters on screen that date from before the last change. */
+    suspend fun refreshShown() {
+        if (screen.refreshing) return
+        screen.refreshing = true
+        try {
+            while (true) {
+                val shown = screen.grid.layoutInfo.visibleItemsInfo
+                val block = staleBlock(screen.stale, (shown.firstOrNull()?.index ?: 0) - HEADER_LINES, (shown.lastOrNull()?.index ?: 0) - HEADER_LINES)
+                    ?: return
+                screen.stale -= block
+                var done = false
+                attempt {
+                    val query = screen.query
+                    val page = App.client.library(screen.library, block * PAGE, PAGE, query)
+                    if (screen.query == query) {
+                        if (page.totalRecordCount != screen.total || !replaceBlock(screen.items, block * PAGE, page.items)) reloadAll(query)
+                    }
+                    done = true
+                }
+                // (server unreachable: at the next change, or the next poster scrolled to)
+                if (!done) {
+                    screen.stale += block
+                    return
+                }
+            }
+        } finally {
+            screen.refreshing = false
+        }
+    }
+
+    // catalogue changed (playback ended, app back to the front, every minute)
+    LaunchedEffect(catalogueVersion) {
+        if (screen.items.isEmpty()) return@LaunchedEffect
+        screen.stale += 0..(screen.items.size - 1) / PAGE
+        refreshShown()
     }
 
     // first page, and again from the start when the sort or a filter changes (the page
@@ -214,6 +270,7 @@ fun Library(screen: LibraryScreen) {
         if (screen.items.isNotEmpty() && screen.loadedQuery == screen.query) return@LaunchedEffect
         screen.loadedQuery = screen.query
         screen.items.clear()
+        screen.stale.clear()
         screen.total = -1
         screen.error = null
         // (a page of the previous query finishing: it is dropped)
@@ -226,6 +283,9 @@ fun Library(screen: LibraryScreen) {
         // next page when the end of the loaded posters comes close
         snapshotFlow { screen.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { last -> if (last >= screen.items.size - 28) loadMore() }
+    }
+    LaunchedEffect(screen) {
+        snapshotFlow { screen.grid.firstVisibleItemIndex }.collect { if (screen.stale.isNotEmpty()) refreshShown() }
     }
 
     Box(Modifier.fillMaxSize()) {

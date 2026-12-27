@@ -61,6 +61,10 @@ class LibraryScreen(val library: Item) : Screen() {
     var error by mutableStateOf<String?>(null)
     val grid = LazyGridState()
 
+    /** Blocks of posters loaded before the last change of the catalogue, each loaded again once on screen. */
+    val stale = HashSet<Int>()
+    var refreshing = false
+
     /** Sort and filters chosen in the toolbar. */
     var query by mutableStateOf(app.lantern.tv.jellyfin.LibraryQuery())
 

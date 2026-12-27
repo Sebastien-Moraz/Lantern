@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -696,15 +697,20 @@ fun MinimalScroll(top: Dp = 96.dp, bottom: Dp = 32.dp, content: @Composable () -
  * shown at (from the top), then darkened with the page colour `across` (left to right)
  * and `down` (top to bottom), as (position, opacity) stops. Drawing gradients over the
  * image instead filled the area two more times at each frame, which the graphics chip of
- * a TV box cannot afford while the page moves.
+ * a TV box cannot afford while the page moves. Never larger than the image received (the
+ * graphics chip enlarges it), and opaque: nothing to blend with what is under it.
  */
 class Faded(name: String, private val across: List<Pair<Float, Float>>, private val down: List<Pair<Float, Float>>) : Transformation() {
-    override val cacheKey = "faded-$name-1"
+    override val cacheKey = "faded-$name-2"
 
     override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap {
-        val w = size.width.pxOrElse { input.width }
-        val h = size.height.pxOrElse { input.height }
+        val shownW = size.width.pxOrElse { input.width }
+        val shownH = size.height.pxOrElse { input.height }
+        val enlarged = maxOf(shownW.toFloat() / input.width, shownH.toFloat() / input.height, 1f)
+        val w = (shownW / enlarged).roundToInt().coerceAtLeast(1)
+        val h = (shownH / enlarged).roundToInt().coerceAtLeast(1)
         val out = createBitmap(w, h)
+        out.setHasAlpha(false)
         val canvas = AndroidCanvas(out)
         val scale = maxOf(w.toFloat() / input.width, h.toFloat() / input.height)
         canvas.translate((w - input.width * scale) / 2, 0f)

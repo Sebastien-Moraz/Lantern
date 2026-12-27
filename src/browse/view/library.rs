@@ -29,7 +29,7 @@ pub(super) fn grid_row_height(card: f32) -> f32 {
 
 impl Browser {
     pub(super) fn library_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Library { lib, items, total, loading, query, genres }) = self.stack.last() else {
+        let Some(Page::Library { lib, items, total, loading, query, genres, .. }) = self.stack.last() else {
             return div().into_any_element();
         };
         let width = self.content_width(window);
@@ -137,6 +137,10 @@ impl Browser {
                     if !*loading && (items.len() as u32) < *total && range.end * cols + cols * 3 >= items.len() {
                         this.load_library_page(cx);
                     }
+                    // (a lone first row is also asked for by the list, to measure it)
+                    if range.len() > 1 || rows == 1 {
+                        this.refresh_shown(range.start * cols..range.end * cols, cx);
+                    }
                     let Some(Page::Library { items, .. }) = this.stack.last() else { return Vec::new() };
                     // only the items of the displayed rows (not the whole library)
                     let start = range.start;
@@ -162,7 +166,7 @@ impl Browser {
                         for rows in [after, before] {
                             let (a, b) = ((rows.start * cols).min(items.len()), (rows.end * cols).min(items.len()));
                             for i in &items[a..b] {
-                                this.picture_later(i, super::Shape::Poster, true);
+                                this.prefetch_picture(i, super::Shape::Poster);
                             }
                         }
                     }

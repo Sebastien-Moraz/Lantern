@@ -45,6 +45,9 @@ object WatchNext {
 
     private val lock = Mutex()
 
+    /** What was last written for each item: the same again is not written. */
+    private val written = HashMap<String, ContentValues>()
+
     /** Asks the server for what is in progress, then updates the row. */
     suspend fun refresh(context: Context, client: Client) {
         if (!client.session.loggedIn) return
@@ -70,6 +73,8 @@ object WatchNext {
                 for (entry in watchNextEntries(resume, nextUp)) {
                     val row = rows.remove(entry.item.id)
                     val values = values(client, entry)
+                    if (row != null && row.browsable && written[entry.item.id] == values) continue
+                    val plain = ContentValues(values)
                     when {
                         row == null -> {
                             values.put(WatchNextPrograms.COLUMN_LAST_ENGAGEMENT_TIME_UTC_MILLIS, System.currentTimeMillis())
@@ -90,6 +95,7 @@ object WatchNext {
                             }
                         }
                     }
+                    written[entry.item.id] = plain
                 }
                 // finished, or no longer among the titles in progress
                 for (row in rows.values) context.contentResolver.delete(uri(row), null, null)
@@ -100,6 +106,7 @@ object WatchNext {
     /** Empties the row (signed out, other account). */
     suspend fun clear(context: Context) = withContext(Dispatchers.IO) {
         lock.withLock {
+            written.clear()
             guarded { for (row in rows(context).values) context.contentResolver.delete(uri(row), null, null) }
         }
     }

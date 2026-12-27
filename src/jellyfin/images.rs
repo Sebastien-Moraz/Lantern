@@ -216,8 +216,7 @@ impl ImageCache {
     /// Blurred preview of an image (see `blurhash`), with the same proportions as `aspect`
     /// (width / height). Decoded once, then kept.
     pub fn placeholder(&self, hash: &str, aspect: f32) -> Option<Arc<RenderImage>> {
-        let mut st = self.0.state.lock().unwrap();
-        if let Some(p) = st.placeholders.get(hash) {
+        if let Some(p) = self.0.state.lock().unwrap().placeholders.get(hash) {
             return Some(p.clone());
         }
         let (w, h) = if aspect >= 1. {
@@ -226,7 +225,8 @@ impl ImageCache {
             ((PLACEHOLDER_SIZE as f32 * aspect).round().max(1.) as u32, PLACEHOLDER_SIZE)
         };
         let image = Arc::new(super::blurhash::decode(hash, w, h)?);
-        st.placeholders.insert(hash.to_string(), image.clone());
+        // (locked only now: the threads loading the images do not wait for the decoding)
+        self.0.state.lock().unwrap().placeholders.insert(hash.to_string(), image.clone());
         Some(image)
     }
 
