@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
 use crate::i18n::tr;
+use crate::jellyfin::quotes::{self, FoundQuote};
 use crate::jellyfin::{
     Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, SyncPlayGroup, normalize_server, syncplay,
 };
@@ -233,13 +234,28 @@ struct Home {
     error: Option<String>,
 }
 
-/// What the search found: films, series and episodes, then people.
+/// Does the server search among the lines of dialogue (`Lantern.Server` plugin)?
+#[derive(Clone, Copy, Default, PartialEq)]
+enum QuoteSearch {
+    /// Not asked yet, or it could not tell.
+    #[default]
+    Unknown,
+    Asking,
+    Known(bool),
+}
+
+/// Lines of dialogue asked for at once.
+const QUOTES: u32 = 16;
+
+/// What the search found: films, series and episodes, then people and lines of dialogue.
 #[derive(Default)]
 struct SearchPage {
     results: Vec<Item>,
     loading: bool,
     people: Vec<Person>,
     loading_people: bool,
+    quotes: Vec<FoundQuote>,
+    loading_quotes: bool,
 }
 
 /// SyncPlay page.
@@ -372,6 +388,8 @@ pub struct Browser {
     recents: Vec<crate::recent::Recent>,
     /// Number of the last keystroke in the search (search started after a pause).
     search_seq: u64,
+    /// Asked once per account in use, by its first search.
+    quote_search: QuoteSearch,
     /// Server unreachable: next automatic retry.
     retry_at: Option<Instant>,
     /// Last silent refresh of the displayed page (see `refresh`), of the user's data alone
@@ -529,6 +547,7 @@ impl Browser {
             offline_error: None,
             recents: Vec::new(),
             search_seq: 0,
+            quote_search: QuoteSearch::default(),
             retry_at: None,
             refreshed_at: Instant::now(),
             progress_at: Instant::now(),
@@ -852,6 +871,7 @@ impl Browser {
         self.retry_at = None;
         self.news = News::default();
         self.groups = GroupsPage::default();
+        self.quote_search = QuoteSearch::default();
         self.favoriting.clear();
         self.marking.clear();
         self.offline_error = None;
@@ -1809,11 +1829,12 @@ impl Browser {
         self.search_results()
     }
 
-    /// Searches for the titles and for the people, each shown as soon as it arrives.
+    /// Searches for the titles, the people and the lines of dialogue, each shown as soon as it arrives.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         // (Enter: the search awaiting the pause after the last keystroke is this one)
         self.search_seq += 1;
         let term = self.search.read(cx).text.trim().to_string();
+        self.run_quote_search(&term, cx);
         let Some(page) = self.search_results() else { return };
         if term.is_empty() {
             *page = SearchPage::default();
@@ -1844,6 +1865,50 @@ impl Browser {
                 page.loading_people = false;
                 page.people = r.unwrap_or_default();
                 this.scroll_handle("people").set_offset(gpui::Point::default());
+            },
+        );
+    }
+
+    /// Searches for the lines of dialogue, if the server can; asks it first if need be. Nothing
+    /// of it is ever an error on screen, nor the end of the session: the section is just absent.
+    fn run_quote_search(&mut self, term: &str, cx: &mut Context<Self>) {
+        if self.client.is_none() {
+            return;
+        }
+        if self.quote_search == QuoteSearch::Unknown {
+            self.quote_search = QuoteSearch::Asking;
+            self.fetch(
+                false,
+                cx,
+                |c| Ok(c.quotes_supported()),
+                |this, r, cx| {
+                    this.quote_search = r.ok().flatten().map_or(QuoteSearch::Unknown, QuoteSearch::Known);
+                    // the search on screen was waiting for it
+                    if this.quote_search == QuoteSearch::Known(true) {
+                        let term = this.search.read(cx).text.trim().to_string();
+                        this.run_quote_search(&term, cx);
+                    }
+                },
+            );
+        }
+        let wanted = self.quote_search == QuoteSearch::Known(true) && quotes::is_searchable(term);
+        let Some(page) = self.search_results() else { return };
+        page.loading_quotes = wanted;
+        if !wanted {
+            page.quotes.clear();
+            return;
+        }
+        let term = term.to_string();
+        let asked = term.clone();
+        self.fetch(
+            false,
+            cx,
+            move |c| Ok(c.search_quotes(&asked, QUOTES).unwrap_or_default()),
+            move |this, r, cx| {
+                let Some(page) = this.search_results_for(&term, cx) else { return };
+                page.loading_quotes = false;
+                page.quotes = r.unwrap_or_default();
+                this.scroll_handle("quotes").set_offset(gpui::Point::default());
             },
         );
     }

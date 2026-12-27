@@ -12,6 +12,7 @@ pub mod images;
 pub mod live;
 pub mod models;
 pub mod pending;
+pub mod quotes;
 pub mod syncplay;
 pub mod tracks;
 
