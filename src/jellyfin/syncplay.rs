@@ -5,12 +5,17 @@
 //! The server leads: a pause or a seek asked here is only sent to it, and applied when the
 //! command comes back, as on the other players of the group. Its commands name a moment of
 //! its own clock, which is measured (`Link`).
+//!
+//! What the members see of each other (who paused, reactions) is the matter of `Feed`. Names
+//! and reactions go through the server's optional Lantern plugin (`SocialLink`): without it,
+//! the news of the group are told without a name.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Client, SyncPlayAction, SyncPlayCommand, TICKS_PER_SEC, UtcTime};
@@ -355,9 +360,520 @@ impl Link {
     }
 }
 
+// ------------------------------------------------------------ members of the group
+
+/// Start of the text messages the Lantern plugin sends to the players of a group.
+const SOCIAL_PREFIX: &str = "lantern:syncplay:";
+
+/// The reactions offered, the only ones shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaction {
+    Laugh,
+    Wow,
+    Heart,
+    Fire,
+}
+
+impl Reaction {
+    pub const ALL: [Reaction; 4] = [Reaction::Laugh, Reaction::Wow, Reaction::Heart, Reaction::Fire];
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Reaction::Laugh => "😂",
+            Reaction::Wow => "😮",
+            Reaction::Heart => "❤️",
+            Reaction::Fire => "🔥",
+        }
+    }
+
+    /// (the heart may come without its variation selector)
+    fn from_emoji(text: &str) -> Option<Reaction> {
+        let plain = |s: &str| s.replace('\u{FE0F}', "");
+        Self::ALL.into_iter().find(|r| plain(r.emoji()) == plain(text))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SocialKind {
+    Reaction,
+    Pause,
+    Unpause,
+    Seek,
+}
+
+/// What a member of the group has just done, told by the plugin.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPlaySocialEvent {
+    pub group_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub user_name: String,
+    pub kind: SocialKind,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub position_ticks: Option<i64>,
+}
+
+impl SyncPlaySocialEvent {
+    /// From the text of a `SendString` command; `None` if it is not one of the plugin's.
+    pub fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text.strip_prefix(SOCIAL_PREFIX)?).ok()
+    }
+}
+
+/// The same, sent by this player.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocialRequest {
+    pub group_id: String,
+    pub kind: SocialKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<&'static str>,
+    pub position_ticks: i64,
+}
+
+impl Client {
+    /// Tells the plugin what this player's user did (404 without the plugin).
+    fn sync_play_event(&self, event: &SocialRequest) -> super::Result<()> {
+        self.post("/Lantern/SyncPlay/Event", Some(&json!(event)))
+    }
+}
+
+/// Sends the events in their order, from a thread of its own: a plugin slow to answer must
+/// not hold the requests of `Link`. Failures are ignored, the plugin being optional.
+pub struct SocialLink(Sender<SocialRequest>);
+
+impl SocialLink {
+    pub fn new(client: Client) -> SocialLink {
+        let (events, waiting) = channel::<SocialRequest>();
+        let _ = std::thread::Builder::new().name("syncplay-social".into()).spawn(move || {
+            for event in waiting {
+                let _ = client.sync_play_event(&event);
+            }
+        });
+        SocialLink(events)
+    }
+
+    pub fn send(&self, event: SocialRequest) {
+        let _ = self.0.send(event);
+    }
+}
+
+/// News of the group, shown for a moment. `by`: who did it, if known.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notice {
+    Joined(String),
+    Left(String),
+    Waiting,
+    Paused { by: Option<String> },
+    Resumed { by: Option<String> },
+    Sought { by: Option<String>, ticks: i64 },
+}
+
+impl Notice {
+    /// For a command: its kind, who did it, where to.
+    fn command(&mut self) -> Option<(SocialKind, &mut Option<String>, Option<i64>)> {
+        match self {
+            Notice::Paused { by } => Some((SocialKind::Pause, by, None)),
+            Notice::Resumed { by } => Some((SocialKind::Unpause, by, None)),
+            Notice::Sought { by, ticks } => Some((SocialKind::Seek, by, Some(*ticks))),
+            Notice::Joined(_) | Notice::Left(_) | Notice::Waiting => None,
+        }
+    }
+}
+
+/// Something shown until its time is over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fading<T> {
+    /// Never used twice: identifies its animations.
+    pub id: u64,
+    pub value: T,
+    until: Instant,
+    /// Fading out.
+    pub leaving: bool,
+}
+
+/// What the members of the group see of each other: news and reactions.
+#[derive(Debug, Default)]
+pub struct Feed {
+    pub notices: Vec<Fading<Notice>>,
+    /// With the name of the sender.
+    pub reactions: Vec<Fading<(Reaction, String)>>,
+    last_id: u64,
+    /// Names received before the command they are about.
+    authors: Vec<(SyncPlaySocialEvent, Instant)>,
+    /// Does the group play? A seek changes nothing to it, although the server then has
+    /// everyone pause and resume.
+    playing: Option<bool>,
+    last_seek: Option<(i64, Instant)>,
+    /// Reactions sent from here: the plugin may send them back.
+    sent: Vec<(Reaction, Instant)>,
+}
+
+impl Feed {
+    /// Time a news or a reaction stays, fading out included.
+    pub const SHOWN: Duration = Duration::from_secs(3);
+    pub const FADE: Duration = Duration::from_millis(400);
+    /// Longest time between a command and the name of who asked for it, in either order.
+    const AUTHOR_WINDOW: Duration = Duration::from_millis(1500);
+    const REACT_EVERY: Duration = Duration::from_secs(1);
+    const ECHO_WINDOW: Duration = Duration::from_secs(5);
+    /// The server repeats a seek to a player that is not there yet.
+    const SEEK_REPEATED: Duration = Duration::from_secs(10);
+    const MAX_NOTICES: usize = 4;
+    const MAX_REACTIONS: usize = 5;
+
+    fn show<T>(list: &mut Vec<Fading<T>>, max: usize, last_id: &mut u64, value: T, now: Instant) {
+        *last_id += 1;
+        list.push(Fading { id: *last_id, value, until: now + Self::SHOWN, leaving: false });
+        let extra = list.len().saturating_sub(max);
+        list.drain(..extra);
+    }
+
+    pub fn notice(&mut self, notice: Notice, now: Instant) {
+        Self::show(&mut self.notices, Self::MAX_NOTICES, &mut self.last_id, notice, now);
+    }
+
+    /// The group waits for somebody, or no longer does.
+    pub fn waiting(&mut self, waiting: bool, now: Instant) {
+        if waiting {
+            self.notices.retain(|n| n.value != Notice::Waiting);
+            return self.notice(Notice::Waiting, now);
+        }
+        for n in self.notices.iter_mut().filter(|n| n.value == Notice::Waiting) {
+            n.until = n.until.min(now + Self::FADE);
+        }
+    }
+
+    /// Another title is starting.
+    pub fn restarted(&mut self) {
+        self.playing = None;
+        self.last_seek = None;
+    }
+
+    /// Is `event` about a command of this kind, leading there?
+    fn matches(event: &SyncPlaySocialEvent, kind: SocialKind, ticks: Option<i64>) -> bool {
+        let near = match (event.position_ticks, ticks) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= TICKS_PER_SEC as u64,
+            _ => true,
+        };
+        event.kind == kind && near
+    }
+
+    /// A command of the group arrived. One that only repeats what the group does already is
+    /// not shown, unless somebody has just asked for it.
+    pub fn command(&mut self, action: SyncPlayAction, ticks: i64, now: Instant) {
+        let (kind, sought) = match action {
+            SyncPlayAction::Pause => (SocialKind::Pause, None),
+            SyncPlayAction::Unpause => (SocialKind::Unpause, None),
+            SyncPlayAction::Seek => (SocialKind::Seek, Some(ticks)),
+            SyncPlayAction::Stop => return,
+        };
+        self.authors.retain(|(_, at)| now.saturating_duration_since(*at) <= Self::AUTHOR_WINDOW);
+        let author = self.authors.iter().rposition(|(e, _)| Self::matches(e, kind, sought));
+        let by = author.map(|i| self.authors.remove(i).0.user_name);
+        let repeated = match action {
+            SyncPlayAction::Seek => {
+                let last = self.last_seek.replace((ticks, now));
+                last.is_some_and(|(t, at)| t == ticks && now.saturating_duration_since(at) < Self::SEEK_REPEATED)
+            }
+            _ => {
+                let playing = action == SyncPlayAction::Unpause;
+                self.playing.replace(playing) == Some(playing)
+            }
+        };
+        if repeated && by.is_none() {
+            return;
+        }
+        // (seeking step by step: only the last position)
+        self.notices.retain_mut(|n| n.value.command().is_none_or(|(k, ..)| k != kind));
+        let notice = match action {
+            SyncPlayAction::Pause => Notice::Paused { by },
+            SyncPlayAction::Unpause => Notice::Resumed { by },
+            _ => Notice::Sought { by, ticks },
+        };
+        self.notice(notice, now);
+    }
+
+    /// The plugin tells who asked for a command: completes the news if it is already shown.
+    pub fn author(&mut self, event: &SyncPlaySocialEvent, now: Instant) {
+        if event.kind == SocialKind::Reaction || event.user_name.is_empty() {
+            return;
+        }
+        for n in self.notices.iter_mut().rev() {
+            // (shown since `until - SHOWN`)
+            let recent = n.until + Self::AUTHOR_WINDOW >= now + Self::SHOWN;
+            if recent
+                && let Some((kind, by, ticks)) = n.value.command()
+                && by.is_none()
+                && Self::matches(event, kind, ticks)
+            {
+                *by = Some(event.user_name.clone());
+                return;
+            }
+        }
+        self.authors.push((event.clone(), now));
+    }
+
+    /// Reaction of this player's user, shown at once. `false`: too soon after the last one.
+    pub fn react(&mut self, reaction: Reaction, name: &str, now: Instant) -> bool {
+        if self.sent.last().is_some_and(|(_, at)| now.saturating_duration_since(*at) < Self::REACT_EVERY) {
+            return false;
+        }
+        self.sent.retain(|(_, at)| now.saturating_duration_since(*at) < Self::ECHO_WINDOW);
+        self.sent.push((reaction, now));
+        self.show_reaction(reaction, name, now);
+        true
+    }
+
+    /// Reaction received; `me`: identifier of this player's user.
+    pub fn reaction(&mut self, event: &SyncPlaySocialEvent, me: &str, now: Instant) {
+        let Some(reaction) = event.emoji.as_deref().and_then(Reaction::from_emoji) else { return };
+        if same_id(&event.user_id, me) {
+            // sent from here, and already shown (another device of the same user is not)
+            let echo = |(r, at): &(Reaction, Instant)| {
+                *r == reaction && now.saturating_duration_since(*at) < Self::ECHO_WINDOW
+            };
+            if self.sent.iter().any(echo) {
+                return;
+            }
+        }
+        self.show_reaction(reaction, &event.user_name, now);
+    }
+
+    fn show_reaction(&mut self, reaction: Reaction, name: &str, now: Instant) {
+        let value = (reaction, name.to_string());
+        Self::show(&mut self.reactions, Self::MAX_REACTIONS, &mut self.last_id, value, now);
+    }
+
+    /// Removes what has been shown long enough; `true` if something changes on screen.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        fn pass<T>(list: &mut Vec<Fading<T>>, now: Instant) -> bool {
+            let before = list.len();
+            list.retain(|f| now < f.until);
+            let mut changed = list.len() != before;
+            for f in list.iter_mut().filter(|f| !f.leaving && now + Feed::FADE >= f.until) {
+                f.leaving = true;
+                changed = true;
+            }
+            changed
+        }
+        pass(&mut self.notices, now) | pass(&mut self.reactions, now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HOUR: i64 = 36_000_000_000;
+
+    fn social(kind: SocialKind, user: &str) -> SyncPlaySocialEvent {
+        SyncPlaySocialEvent {
+            group_id: "g".into(),
+            user_id: user.to_lowercase(),
+            user_name: user.into(),
+            kind,
+            emoji: None,
+            position_ticks: None,
+        }
+    }
+
+    fn shown(feed: &Feed) -> Vec<Notice> {
+        feed.notices.iter().map(|n| n.value.clone()).collect()
+    }
+
+    #[test]
+    fn social_messages_are_read() {
+        let text = r#"lantern:syncplay:{"groupId":"g","userId":"u","userName":"Alice","kind":"reaction","emoji":"😂","positionTicks":68520000000}"#;
+        let expected = SyncPlaySocialEvent {
+            user_id: "u".into(),
+            emoji: Some("😂".into()),
+            position_ticks: Some(68_520_000_000),
+            ..social(SocialKind::Reaction, "Alice")
+        };
+        assert_eq!(SyncPlaySocialEvent::parse(text), Some(expected));
+        for (name, kind) in [("pause", SocialKind::Pause), ("unpause", SocialKind::Unpause), ("seek", SocialKind::Seek)]
+        {
+            let text = format!(r#"lantern:syncplay:{{"groupId":"g","kind":"{name}","emoji":null}}"#);
+            assert_eq!(SyncPlaySocialEvent::parse(&text).unwrap().kind, kind);
+        }
+        for bad in [
+            "hello",
+            "lantern:syncplay:",
+            "lantern:syncplay:{}",
+            r#"lantern:syncplay:{"groupId":"g","kind":"dance"}"#,
+            r#"{"groupId":"g","kind":"pause"}"#,
+        ] {
+            assert_eq!(SyncPlaySocialEvent::parse(bad), None, "{bad}");
+        }
+    }
+
+    /// Sends an event to a pretend server that answers with `status`: (request line, body).
+    fn posted(event: &SocialRequest, status: &str) -> (String, Value, super::super::Result<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let received = std::thread::spawn(move || {
+            let mut stream = server.accept().unwrap().0;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(answer.as_bytes()).unwrap();
+            (first.trim().to_string(), serde_json::from_slice(&body).unwrap())
+        });
+        let session = crate::jellyfin::Session { server: address, ..Default::default() };
+        let result = Client::new(session).sync_play_event(event);
+        let (line, body) = received.join().unwrap();
+        (line, body, result)
+    }
+
+    #[test]
+    fn social_events_are_posted() {
+        let reaction = SocialRequest {
+            group_id: "g".into(),
+            kind: SocialKind::Reaction,
+            emoji: Some(Reaction::Laugh.emoji()),
+            position_ticks: 68_520_000_000,
+        };
+        let (line, body, result) = posted(&reaction, "204 No Content");
+        assert_eq!(line, "POST /Lantern/SyncPlay/Event HTTP/1.1");
+        assert_eq!(
+            body,
+            json!({ "groupId": "g", "kind": "reaction", "emoji": "😂", "positionTicks": 68_520_000_000i64 })
+        );
+        assert!(result.is_ok());
+        let seek = SocialRequest { kind: SocialKind::Seek, emoji: None, ..reaction };
+        // (without the plugin: an error that `SocialLink` ignores)
+        let (_, body, result) = posted(&seek, "404 Not Found");
+        assert_eq!(body, json!({ "groupId": "g", "kind": "seek", "positionTicks": 68_520_000_000i64 }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_command_takes_the_name_of_its_author() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let alice = |by: bool| by.then(|| "Alice".to_string());
+        // told before the command
+        let mut feed = Feed::default();
+        feed.author(&social(SocialKind::Pause, "Alice"), t);
+        feed.command(SyncPlayAction::Pause, 0, t + ms(1400));
+        assert_eq!(shown(&feed), [Notice::Paused { by: alice(true) }]);
+        // told after it: the news is completed, once
+        feed.command(SyncPlayAction::Unpause, 0, t + ms(2000));
+        assert_eq!(shown(&feed)[1], Notice::Resumed { by: None });
+        feed.author(&social(SocialKind::Unpause, "Alice"), t + ms(3000));
+        assert_eq!(shown(&feed)[1], Notice::Resumed { by: alice(true) });
+        feed.author(&social(SocialKind::Unpause, "Bob"), t + ms(3100));
+        assert_eq!(shown(&feed)[1], Notice::Resumed { by: alice(true) });
+        // too early, too late, or about something else
+        let mut feed = Feed::default();
+        feed.author(&social(SocialKind::Pause, "Alice"), t);
+        feed.author(&social(SocialKind::Seek, "Alice"), t + ms(1500));
+        feed.command(SyncPlayAction::Pause, 0, t + ms(1600));
+        assert_eq!(shown(&feed), [Notice::Paused { by: None }]);
+        feed.author(&social(SocialKind::Pause, "Alice"), t + ms(3200));
+        assert_eq!(shown(&feed), [Notice::Paused { by: None }]);
+    }
+
+    #[test]
+    fn a_seek_is_attributed_by_its_position() {
+        let t = Instant::now();
+        let mut feed = Feed::default();
+        let seek =
+            |user: &str, ticks| SyncPlaySocialEvent { position_ticks: Some(ticks), ..social(SocialKind::Seek, user) };
+        feed.author(&seek("Alice", HOUR), t);
+        feed.author(&seek("Bob", 2 * HOUR), t);
+        feed.command(SyncPlayAction::Seek, HOUR, t);
+        assert_eq!(shown(&feed), [Notice::Sought { by: Some("Alice".into()), ticks: HOUR }]);
+        feed.command(SyncPlayAction::Seek, 2 * HOUR, t);
+        assert_eq!(shown(&feed), [Notice::Sought { by: Some("Bob".into()), ticks: 2 * HOUR }]);
+    }
+
+    #[test]
+    fn repeated_commands_are_not_shown() {
+        let t = Instant::now();
+        let mut feed = Feed::default();
+        feed.command(SyncPlayAction::Unpause, 0, t);
+        feed.command(SyncPlayAction::Seek, HOUR, t);
+        // the server repeats itself, then everyone resumes
+        feed.command(SyncPlayAction::Seek, HOUR, t);
+        feed.command(SyncPlayAction::Unpause, HOUR, t);
+        let ids: Vec<u64> = feed.notices.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [1, 2]);
+        feed.command(SyncPlayAction::Pause, HOUR, t);
+        assert_eq!(shown(&feed).last(), Some(&Notice::Paused { by: None }));
+        feed.restarted();
+        feed.command(SyncPlayAction::Pause, HOUR, t);
+        assert_eq!(feed.notices.last().unwrap().id, 4);
+    }
+
+    #[test]
+    fn news_fade_out_then_go() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut feed = Feed::default();
+        feed.notice(Notice::Joined("Alice".into()), t);
+        assert!(!feed.tick(t + ms(2500)));
+        assert!(feed.tick(t + ms(2600)) && feed.notices[0].leaving);
+        assert!(!feed.tick(t + ms(2900)));
+        assert!(feed.tick(t + ms(3000)) && feed.notices.is_empty());
+        assert!(!feed.tick(t + ms(3100)));
+        // the wait is over: it goes sooner
+        feed.waiting(true, t);
+        feed.waiting(true, t);
+        assert_eq!(shown(&feed), [Notice::Waiting]);
+        feed.waiting(false, t + ms(100));
+        assert!(feed.tick(t + ms(100)) && feed.notices[0].leaving);
+        assert!(feed.tick(t + ms(500)) && feed.notices.is_empty());
+        for i in 0..6 {
+            feed.notice(Notice::Left(i.to_string()), t);
+        }
+        assert_eq!(shown(&feed)[0], Notice::Left("2".into()));
+        assert_eq!(feed.notices.len(), Feed::MAX_NOTICES);
+    }
+
+    #[test]
+    fn reactions_are_limited_and_not_shown_twice() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut feed = Feed::default();
+        let from = |user: &str, emoji: &str| SyncPlaySocialEvent {
+            emoji: Some(emoji.into()),
+            ..social(SocialKind::Reaction, user)
+        };
+        assert!(feed.react(Reaction::Heart, "Me", t));
+        assert!(!feed.react(Reaction::Fire, "Me", t + ms(999)));
+        // sent back by the plugin, without its variation selector
+        feed.reaction(&from("Me", "\u{2764}"), "me", t + ms(50));
+        assert_eq!(feed.reactions.len(), 1);
+        assert!(feed.react(Reaction::Fire, "Me", t + ms(1000)));
+        feed.reaction(&from("Alice", "🔥"), "me", t + ms(1000));
+        feed.reaction(&from("Me", "😮"), "me", t + ms(1000)); // from another device
+        feed.reaction(&from("Alice", "<b>"), "me", t + ms(1000));
+        assert_eq!(feed.reactions.len(), 4);
+        assert_eq!(feed.reactions[2].value, (Reaction::Fire, "Alice".to_string()));
+        for _ in 0..5 {
+            feed.reaction(&from("Bob", "😂"), "me", t + ms(1000));
+        }
+        assert_eq!(feed.reactions.len(), 5);
+        assert!(feed.reactions.iter().all(|r| r.value.1 == "Bob"));
+        assert!(feed.tick(t + ms(4000)) && feed.reactions.is_empty());
+    }
 
     #[test]
     fn requests_have_their_path_and_body() {

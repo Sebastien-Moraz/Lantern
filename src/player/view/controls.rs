@@ -3,9 +3,21 @@
 //! subtitles, settings, fullscreen.
 
 use super::*;
+use crate::jellyfin::syncplay::Reaction;
+use crate::player::syncplay::initials;
 
 /// Size of the picture preview shown when hovering the bar.
 const PREVIEW_W: f32 = 240.;
+/// Height of the strip of the SyncPlay group, above the seek bar, margin included.
+const GROUP_STRIP_H: f32 = 36.;
+/// Participants shown by their initials; the others are only counted.
+const AVATARS: usize = 4;
+
+/// Always the same color for the same name.
+fn avatar_color(name: &str) -> gpui::Hsla {
+    let hash = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    gpui::hsla((hash % 360) as f32 / 360., 0.5, 0.36, 1.)
+}
 
 impl Player {
     pub(super) fn seek_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -206,6 +218,80 @@ impl Player {
             )
     }
 
+    /// SyncPlay group: who is watching (opens the menu of the group), and the reactions.
+    fn group_strip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let people = &self.group()?.participants;
+        let circle = |i: usize| {
+            div()
+                .size(px(24.))
+                .flex_none()
+                .when(i > 0, |d| d.ml(px(-6.)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(black().opacity(0.6))
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+        };
+        let shown = people.len().min(AVATARS);
+        let avatars = people.iter().take(AVATARS).enumerate();
+        let presence = div()
+            .id("group-presence")
+            .h_full()
+            .min_w_0()
+            .max_w(px(320.))
+            .pl(px(4.))
+            .pr(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(16.))
+            .bg(white().opacity(0.1))
+            .cursor_pointer()
+            .hover(|s| s.bg(white().opacity(0.18)))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .on_click(cx.listener(|this, _, _, cx| this.open_menu(Menu::Group, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .children(avatars.map(|(i, p)| circle(i).bg(avatar_color(p)).child(initials(p))))
+                    .when(people.len() > shown, |d| {
+                        d.child(circle(shown).bg(theme::c(theme::S3)).child(format!("+{}", people.len() - shown)))
+                    }),
+            )
+            .child(div().min_w_0().truncate().child(people.join(", ")))
+            .child(div().flex_none().text_color(theme::c(theme::T2)).child(people.len().to_string()));
+        let reactions = Reaction::ALL.into_iter().enumerate().map(|(i, reaction)| {
+            div()
+                .id(("reaction", i))
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(16.))
+                .cursor_pointer()
+                .text_size(px(18.))
+                .hover(|s| s.bg(white().opacity(0.16)))
+                .on_click(cx.listener(move |this, _, _, cx| this.react(reaction, cx)))
+                .child(reaction.emoji())
+        });
+        Some(
+            div()
+                .h(px(GROUP_STRIP_H - 4.))
+                .mb_1()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(presence)
+                .child(div().flex().flex_none().gap(px(2.)).children(reactions)),
+        )
+    }
+
     pub(super) fn bottom_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let st = &self.st;
         let (has_subs, subs_on) = if self.jellyfin.is_some() {
@@ -229,7 +315,8 @@ impl Player {
             .bottom_0()
             .left_0()
             .w_full()
-            .pt(px(64.))
+            // (the strip of the group takes the place of the margin: same height)
+            .pt(px(if self.sync.is_some() { 64. - GROUP_STRIP_H } else { 64. }))
             .px_6()
             .pb_3()
             .flex()
@@ -243,6 +330,7 @@ impl Player {
                 this.hovering_controls = *h;
                 cx.notify();
             }))
+            .children(self.group_strip(cx))
             .child(self.seek_bar(cx))
             .child(
                 div()

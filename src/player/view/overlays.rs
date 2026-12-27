@@ -4,9 +4,94 @@
 
 use super::*;
 use crate::i18n::tr;
+use crate::jellyfin::syncplay::Feed;
 use crate::keys::{self, Category, Shortcut};
+use crate::player::syncplay::notice_text;
+
+/// Appears, then fades away while rising (`leaving`: see `Feed::tick`). Nothing is animated in
+/// between: the interface is not redrawn for it.
+fn floating(el: gpui::Div, id: u64, leaving: bool) -> AnyElement {
+    let name = if leaving { "feed-out" } else { "feed-in" };
+    // (shorter than `FADE`: a tick may be late)
+    let duration = if leaving { Feed::FADE / 2 } else { Duration::from_millis(180) };
+    el.relative()
+        .with_animation((name, id), Animation::new(duration), move |el, t| {
+            if leaving { el.opacity(1. - t).top(px(-10. * t)) } else { el.opacity(t).top(px(10. * (1. - t))) }
+        })
+        .into_any_element()
+}
 
 impl Player {
+    /// News of the SyncPlay group, at the top right, under the place of `osd_view`.
+    pub(super) fn group_notices(&self) -> Option<impl IntoElement + use<>> {
+        let feed = self.feed().filter(|f| !f.notices.is_empty())?;
+        Some(
+            div()
+                .absolute()
+                .top(px(118.))
+                .right(px(24.))
+                .max_w(relative(0.6))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(6.))
+                .children(feed.notices.iter().map(|n| {
+                    let pill = div()
+                        .max_w_full()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(16.))
+                        .bg(theme::c(theme::BG).opacity(0.88))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(icon(Icon::Users, 16.).text_color(accent()))
+                        .child(div().min_w_0().truncate().child(notice_text(&n.value)));
+                    floating(pill, n.id, n.leaving)
+                })),
+        )
+    }
+
+    /// Reactions of the SyncPlay group, at the bottom left.
+    pub(super) fn group_reactions(&self, controls_shown: bool) -> Option<impl IntoElement + use<>> {
+        let feed = self.feed().filter(|f| !f.reactions.is_empty())?;
+        Some(
+            div()
+                .absolute()
+                .left(px(24.))
+                .bottom(px(if controls_shown { 124. } else { 32. }))
+                .max_w(px(260.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.))
+                .children(feed.reactions.iter().map(|r| {
+                    let (reaction, name) = &r.value;
+                    let pill = div()
+                        .max_w_full()
+                        .h(px(36.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(18.))
+                        .bg(black().opacity(0.58))
+                        .child(div().flex_none().text_size(px(20.)).child(reaction.emoji()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name.clone()),
+                        );
+                    floating(pill, r.id, r.leaving)
+                })),
+        )
+    }
+
     pub(super) fn center_overlays(&self) -> impl IntoElement {
         // no picture yet: in direct mode the picture is not in GPUI (`frame`), so we ask mpv
         let direct = self.mpv.as_ref().is_some_and(|m| m.is_direct());

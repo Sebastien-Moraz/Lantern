@@ -10,7 +10,8 @@ use std::sync::mpsc::Sender;
 use super::*;
 use crate::i18n::tr;
 use crate::jellyfin::syncplay::{
-    Correction, EchoGuard, Link, Report, Request, Timeline, correction, format_utc, plan, same_id, to_ticks,
+    Correction, EchoGuard, Feed, Link, Notice, Reaction, Report, Request, SocialKind, SocialLink, SocialRequest,
+    SyncPlaySocialEvent, Timeline, correction, format_utc, plan, same_id, to_ticks,
 };
 use crate::jellyfin::{
     Client, Item, SyncPlayAction, SyncPlayCommand, SyncPlayGroup, SyncPlayGroupUpdate, SyncPlayQueue,
@@ -42,6 +43,33 @@ fn catch_up_speed(drift: f64, speed: f64) -> f64 {
     if drift > 0. { 1. + step } else { 1. - step }
 }
 
+/// "01:12:30", "12:30".
+fn clock(ticks: i64) -> String {
+    let secs = ticks.max(0) as f64 / TICKS_PER_SEC;
+    let time = fmt_time(secs);
+    if (3600. ..36_000.).contains(&secs) { format!("0{time}") } else { time }
+}
+
+/// Wording of a news of the group.
+pub(super) fn notice_text(notice: &Notice) -> String {
+    match notice {
+        Notice::Joined(user) => trf!("{user} a rejoint", "{user} joined"),
+        Notice::Left(user) => trf!("{user} a quitté", "{user} left"),
+        Notice::Waiting => tr("En attente du groupe…", "Waiting for group…").into(),
+        Notice::Paused { by: Some(user) } => trf!("{user} a mis en pause", "{user} paused"),
+        Notice::Paused { by: None } => tr("Pause du groupe", "Group paused").into(),
+        Notice::Resumed { by: Some(user) } => trf!("{user} a repris", "{user} resumed"),
+        Notice::Resumed { by: None } => tr("Reprise", "Resumed").into(),
+        Notice::Sought { by: Some(user), ticks } => format!("{user} → {}", clock(*ticks)),
+        Notice::Sought { by: None, ticks } => trf!("Saut → {}", "Jump → {}", clock(*ticks)),
+    }
+}
+
+/// "AM" for "Alice Martin", "A" for "alice".
+pub(super) fn initials(name: &str) -> String {
+    name.split_whitespace().take(2).filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect()
+}
+
 /// Does this player play what the group plays?
 #[derive(Clone, Copy, PartialEq)]
 enum Follow {
@@ -63,6 +91,9 @@ struct Waiting {
 pub(super) struct SyncPlay {
     client: Client,
     link: Link,
+    social: SocialLink,
+    /// News and reactions on screen.
+    feed: Feed,
     group: SyncPlayGroup,
     /// Entry of the group's queue being played.
     playlist_item_id: String,
@@ -99,6 +130,8 @@ impl SyncPlay {
     fn new(client: Client, group: SyncPlayGroup) -> Self {
         Self {
             link: Link::new(client.clone()),
+            social: SocialLink::new(client.clone()),
+            feed: Feed::default(),
             client,
             group,
             playlist_item_id: String::new(),
@@ -126,6 +159,16 @@ impl SyncPlay {
         }
     }
 
+    /// Tells the others what the user has just done, through the server's plugin.
+    fn tell(&self, kind: SocialKind, emoji: Option<&'static str>, pos: f64) {
+        let group_id = self.group.group_id.clone();
+        self.social.send(SocialRequest { group_id, kind, emoji, position_ticks: to_ticks(pos) });
+    }
+
+    fn tell_pause(&self, paused: bool, pos: f64) {
+        self.tell(if paused { SocialKind::Pause } else { SocialKind::Unpause }, None, pos);
+    }
+
     /// No longer plays the group's title.
     fn unfollow(&mut self) {
         self.follow = Follow::No;
@@ -142,6 +185,11 @@ impl Player {
     /// The group joined, if any.
     pub(super) fn group(&self) -> Option<&SyncPlayGroup> {
         self.sync.as_ref().map(|s| &s.group)
+    }
+
+    /// News and reactions of the group joined.
+    pub(super) fn feed(&self) -> Option<&Feed> {
+        self.sync.as_ref().map(|s| &s.feed)
     }
 
     pub(super) fn follows_group(&self) -> bool {
@@ -174,6 +222,7 @@ impl Player {
     pub(super) fn ask_pause(&mut self, paused: bool) -> bool {
         let Some(s) = self.sync.as_ref().filter(|s| s.follow != Follow::No) else { return false };
         s.link.send(if paused { Request::Pause } else { Request::Unpause });
+        s.tell_pause(paused, self.st.pos);
         true
     }
 
@@ -184,7 +233,18 @@ impl Player {
         let secs = if duration > 1. { secs.clamp(0., duration - 1.) } else { secs.max(0.) };
         s.asked_seek = Some((secs, Instant::now()));
         s.link.send(Request::Seek { ticks: to_ticks(secs) });
+        s.tell(SocialKind::Seek, None, secs);
         true
+    }
+
+    /// Reaction for the group (one per second at most), shown here at once.
+    pub(super) fn react(&mut self, reaction: Reaction, cx: &mut Context<Self>) {
+        let pos = self.st.pos;
+        let Some(s) = &mut self.sync else { return };
+        if s.feed.react(reaction, &s.client.session().user_name, Instant::now()) {
+            s.tell(SocialKind::Reaction, Some(reaction.emoji()), pos);
+            cx.notify();
+        }
     }
 
     /// Position a relative seek starts from.
@@ -242,6 +302,7 @@ impl Player {
         let Some(m) = self.mpv.clone() else { return };
         let Some(s) = &mut self.sync else { return };
         s.follow = Follow::Yes;
+        s.feed.restarted();
         s.timeline = None;
         s.stalled = None;
         s.guard.expect(true, Instant::now());
@@ -351,14 +412,19 @@ impl Player {
                 if !s.group.participants.contains(&user) {
                     s.group.participants.push(user.clone());
                 }
-                self.osd(trf!("{user} a rejoint le groupe", "{user} joined the group"), cx);
+                s.feed.notice(Notice::Joined(user), Instant::now());
             }
             T::UserLeft => {
                 s.group.participants.retain(|p| *p != user);
-                self.osd(trf!("{user} a quitté le groupe", "{user} left the group"), cx);
+                s.feed.notice(Notice::Left(user), Instant::now());
             }
             T::StateUpdate => {
                 if let Some(state) = u.data["State"].as_str() {
+                    let (before, waits) = (s.group.state == "Waiting", state == "Waiting");
+                    // (a video watched alone is left in peace)
+                    if before != waits && (s.follow != Follow::No || !waits) {
+                        s.feed.waiting(waits, Instant::now());
+                    }
                     s.group.state = state.into();
                 }
             }
@@ -407,6 +473,17 @@ impl Player {
         self.open_jellyfin(item, source, queue.start_position_ticks as f64 / TICKS_PER_SEC, window, cx);
     }
 
+    /// What a member of the group has just done.
+    pub(super) fn sync_social(&mut self, e: &SyncPlaySocialEvent, cx: &mut Context<Self>) {
+        let Some(s) = self.sync.as_mut().filter(|s| same_id(&s.group.group_id, &e.group_id)) else { return };
+        if e.kind == SocialKind::Reaction {
+            s.feed.reaction(e, &s.client.session().user_id, Instant::now());
+        } else {
+            s.feed.author(e, Instant::now());
+        }
+        cx.notify();
+    }
+
     /// Command for every player of the group, to be done at the moment it names.
     pub(super) fn sync_command(&mut self, c: &SyncPlayCommand, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.sync.as_mut().filter(|s| same_id(&s.group.group_id, &c.group_id)) else { return };
@@ -426,6 +503,8 @@ impl Player {
         if opening || !same_id(&s.playlist_item_id, &c.playlist_item_id) {
             return;
         }
+        s.feed.command(c.command, c.position_ticks.unwrap_or_else(|| to_ticks(self.st.pos)), Instant::now());
+        cx.notify();
         s.command += 1;
         let (command, seq) = (c.command, s.command);
         let now = s.link.now();
@@ -513,6 +592,9 @@ impl Player {
         if !self.browser.read(cx).client_for_playback().is_some_and(|c| c.is(&s.client)) {
             return self.leave_group(cx);
         }
+        if s.feed.tick(Instant::now()) {
+            cx.notify();
+        }
         let mut message = None;
         for (request, e) in s.link.take_errors() {
             if matches!(request, Request::SetNewQueue { .. }) {
@@ -564,6 +646,7 @@ impl Player {
         // paused or resumed by the media keys or the desktop's menu, which talk to mpv
         if let Some(paused) = s.guard.observe(state.paused, now) {
             s.link.send(if paused { Request::Pause } else { Request::Unpause });
+            s.tell_pause(paused, state.pos);
             if !paused {
                 // (the group resumes together, a moment later)
                 self.pause_for_group(true, cx);
@@ -641,6 +724,33 @@ mod tests {
         }
         assert_eq!((speed, changes), (1., 3)); // 1.05, 1.02, 1
         assert!(drift.abs() < 0.12);
+    }
+
+    #[test]
+    fn news_of_the_group_are_worded() {
+        use crate::i18n::{UiLang, tests::with_lang};
+        let alice = || Some("Alice".to_string());
+        let ticks = to_ticks(4350.);
+        for (notice, fr, en) in [
+            (Notice::Joined("Alice".into()), "Alice a rejoint", "Alice joined"),
+            (Notice::Left("Bob".into()), "Bob a quitté", "Bob left"),
+            (Notice::Waiting, "En attente du groupe…", "Waiting for group…"),
+            (Notice::Paused { by: alice() }, "Alice a mis en pause", "Alice paused"),
+            (Notice::Paused { by: None }, "Pause du groupe", "Group paused"),
+            (Notice::Resumed { by: alice() }, "Alice a repris", "Alice resumed"),
+            (Notice::Resumed { by: None }, "Reprise", "Resumed"),
+            (Notice::Sought { by: alice(), ticks }, "Alice → 01:12:30", "Alice → 01:12:30"),
+            (Notice::Sought { by: None, ticks }, "Saut → 01:12:30", "Jump → 01:12:30"),
+        ] {
+            with_lang(UiLang::French, || assert_eq!(notice_text(&notice), fr));
+            with_lang(UiLang::English, || assert_eq!(notice_text(&notice), en));
+        }
+        assert_eq!(clock(to_ticks(750.)), "12:30");
+    }
+
+    #[test]
+    fn avatars_show_initials() {
+        assert_eq!(["alice", "Alice Martin", "élo d'arc x", ""].map(initials), ["A", "AM", "ÉD", ""]);
     }
 
     #[test]

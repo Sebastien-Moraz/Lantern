@@ -6,7 +6,7 @@
 //! - `reports`: playback reports, sent in their order;
 //! - `stats`: statistics panel;
 //! - `up_next`: "Épisode suivant" countdown at the end of an episode;
-//! - `syncplay`: playback shared with a group;
+//! - `syncplay`: playback shared with a group, its news and reactions;
 //! - `view`: the interface.
 
 mod actions;

@@ -9,6 +9,7 @@
 //! thread, connects again after a cut, and only raises flags and queues commands, both read by
 //! the interface.
 
+use super::syncplay::SyncPlaySocialEvent;
 use super::{Client, Session, SyncPlayCommand, SyncPlayGroupUpdate, TICKS_PER_SEC};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -60,6 +61,8 @@ pub enum RemoteCommand {
     SyncPlay(SyncPlayCommand),
     /// News of the SyncPlay group.
     SyncPlayUpdate(SyncPlayGroupUpdate),
+    /// What a member of the SyncPlay group has just done (Lantern plugin of the server).
+    SyncPlaySocial(SyncPlaySocialEvent),
     /// The connection is back after a cut: what the group did meanwhile is unknown.
     Reconnected,
 }
@@ -367,6 +370,10 @@ fn remote_command(kind: &str, data: &serde_json::Value) -> Option<RemoteCommand>
         // (one this version does not know is left out)
         "SyncPlayCommand" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlay),
         "SyncPlayGroupUpdate" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlayUpdate),
+        // (the text typed on another client is not followed, only the messages of the plugin)
+        "GeneralCommand" if data["Name"] == "SendString" => {
+            SyncPlaySocialEvent::parse(data["Arguments"]["String"].as_str()?).map(RemoteCommand::SyncPlaySocial)
+        }
         _ => None,
     }
 }
@@ -689,6 +696,34 @@ mod tests {
         let empty: SyncPlayQueue =
             serde_json::from_str(r#"{"Reason":"Queue","Playlist":[],"PlayingItemIndex":-1}"#).unwrap();
         assert!(empty.current().is_none() && !empty.restarts());
+    }
+
+    #[test]
+    fn sync_play_social_events() {
+        use crate::jellyfin::syncplay::SocialKind;
+        let send = |name: &str, text: &str| {
+            let data = serde_json::json!({ "Name": name, "ControllingUserId": "x", "Arguments": { "String": text } });
+            commands(
+                &serde_json::json!({ "MessageType": "GeneralCommand", "MessageId": "m", "Data": data }).to_string(),
+            )
+        };
+        let text = r#"lantern:syncplay:{"groupId":"g","userId":"u","userName":"Alice","kind":"reaction","emoji":"😂","positionTicks":68520000000}"#;
+        assert_eq!(
+            send("SendString", text),
+            [RemoteCommand::SyncPlaySocial(SyncPlaySocialEvent {
+                group_id: "g".into(),
+                user_id: "u".into(),
+                user_name: "Alice".into(),
+                kind: SocialKind::Reaction,
+                emoji: Some("😂".into()),
+                position_ticks: Some(68_520_000_000),
+            })]
+        );
+        // another command, ordinary text, unreadable event, no argument
+        assert_eq!(send("DisplayMessage", text), []);
+        assert_eq!(send("SendString", "hello"), []);
+        assert_eq!(send("SendString", "lantern:syncplay:{"), []);
+        assert_eq!(commands(r#"{"MessageType":"GeneralCommand","Data":{"Name":"SendString"}}"#), []);
     }
 
     #[test]

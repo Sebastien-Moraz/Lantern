@@ -207,6 +207,8 @@ impl Render for Player {
             .children(self.osd_view())
             .when(show_ui && !self.st.idle, |d| d.child(self.top_overlay(cx)))
             .when(show_ui && !self.st.idle, |d| d.child(self.bottom_controls(window, cx)))
+            .children(self.group_notices())
+            .when(!self.st.idle, |d| d.children(self.group_reactions(show_ui)))
             // after the top bar: it covers the top of the panel and would take
             // the clicks meant for its close button
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))

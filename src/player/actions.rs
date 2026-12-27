@@ -114,6 +114,7 @@ impl Player {
             }
             RemoteCommand::SyncPlay(c) => self.sync_command(c, window, cx),
             RemoteCommand::SyncPlayUpdate(u) => self.sync_update(u, window, cx),
+            RemoteCommand::SyncPlaySocial(e) => self.sync_social(e, cx),
             RemoteCommand::Reconnected => self.rejoin_group(),
             // (even idle: gives up a playback being prepared)
             RemoteCommand::Stop => self.close_media(&CloseMedia, window, cx),
