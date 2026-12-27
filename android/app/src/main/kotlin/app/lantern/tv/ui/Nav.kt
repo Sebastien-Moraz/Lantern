@@ -4,6 +4,8 @@
 // focus enters it (left key from the first card), and closes when the focus leaves it.
 package app.lantern.tv.ui
 
+import androidx.compose.ui.layout.layout
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -80,8 +82,14 @@ sealed class NavPlace {
 @Composable
 fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester() }) {
     var open by remember { mutableStateOf(false) }
-    val width by animateDpAsState(if (open) RAIL_OPEN_W else RAIL_W, tween(160), label = "nav")
-    val labels by animateFloatAsState(if (open) 1f else 0f, tween(if (open) 180 else 80), label = "labels")
+    val width = animateDpAsState(if (open) RAIL_OPEN_W else RAIL_W, tween(160), label = "nav")
+    val fade = animateFloatAsState(if (open) 1f else 0f, tween(if (open) 180 else 80), label = "labels")
+    // (the animated values are read while laying out and drawing: the entries are not
+    // recomposed at each frame of the opening)
+    val labels = remember { { fade.value } }
+    val labelled by remember { derivedStateOf { fade.value > 0f } }
+    val openVeil = remember { Brush.horizontalGradient(0f to S0, 0.56f to S0, 0.75f to S0.copy(alpha = 0.8f), 1f to Color.Transparent) }
+    val closedVeil = remember { Brush.horizontalGradient(0f to BG.copy(alpha = 0.85f), 1f to Color.Transparent) }
     // the entry of the page shown: takes the focus when it enters the navigation
     val current = remember { FocusRequester() }
     // a collection or a folder has no entry of its own: the home one stands in
@@ -94,15 +102,19 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
             Modifier
                 .fillMaxHeight()
                 .fillMaxWidth()
-                .graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }
-                .background(Brush.horizontalGradient(0f to S0, 0.56f to S0, 0.75f to S0.copy(alpha = 0.8f), 1f to Color.Transparent)),
+                .graphicsLayer { alpha = labels(); compositingStrategy = CompositingStrategy.ModulateAlpha }
+                .background(openVeil),
         )
-        Box(Modifier.fillMaxHeight().width(RAIL_W + 24.dp).graphicsLayer { alpha = 1f - labels; compositingStrategy = CompositingStrategy.ModulateAlpha }
-            .background(Brush.horizontalGradient(0f to BG.copy(alpha = 0.85f), 1f to Color.Transparent)))
+        Box(Modifier.fillMaxHeight().width(RAIL_W + 24.dp).graphicsLayer { alpha = 1f - labels(); compositingStrategy = CompositingStrategy.ModulateAlpha }
+            .background(closedVeil))
         Column(
             Modifier
                 .fillMaxHeight()
-                .width(width)
+                .layout { measurable, constraints ->
+                    val w = width.value.roundToPx().coerceIn(constraints.minWidth, constraints.maxWidth)
+                    val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
+                    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+                }
                 .padding(start = 14.dp, end = 14.dp, top = 26.dp, bottom = 22.dp)
                 .focusRequester(focus)
                 .onFocusChanged { open = it.hasFocus }
@@ -117,7 +129,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
             Row(Modifier.height(44.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconView(Icon.Logo, 24.dp, LANTERN)
                 Spacer(Modifier.width(12.dp))
-                Txt("Lantern", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+                Txt("Lantern", Modifier.graphicsLayer { alpha = labels(); compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
             }
             Spacer(Modifier.height(10.dp))
             NavEntry(Icon.Home, tr("Accueil", "Home"), place == NavPlace.Home, labels, current, entry = unlisted) { App.navigate(HomeScreen()) }
@@ -130,8 +142,8 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
             if (App.views.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Box(Modifier.height(18.dp).padding(start = 12.dp), Alignment.CenterStart) {
-                    if (labels > 0f) {
-                        Txt(tr("BIBLIOTHÈQUES", "LIBRARIES"), Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
+                    if (labelled) {
+                        Txt(tr("BIBLIOTHÈQUES", "LIBRARIES"), Modifier.graphicsLayer { alpha = labels(); compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
                     } else {
                         Box(Modifier.width(24.dp).height(1.dp).background(LINE))
                     }
@@ -160,7 +172,7 @@ private fun NavEntry(
     icon: Icon,
     label: String,
     here: Boolean,
-    labels: Float,
+    labels: () -> Float,
     current: FocusRequester,
     // takes the focus when it enters the navigation
     entry: Boolean = false,
@@ -192,7 +204,7 @@ private fun NavEntry(
             Spacer(Modifier.width(14.dp))
             Txt(
                 label,
-                Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha },
+                Modifier.graphicsLayer { alpha = labels(); compositingStrategy = CompositingStrategy.ModulateAlpha },
                 size = 15.sp,
                 color = if (focused) BG else if (here) T1 else T2,
                 weight = FontWeight.SemiBold,
@@ -207,7 +219,7 @@ private fun NavEntry(
  * (signing out is in the settings).
  */
 @Composable
-private fun Account(labels: Float) {
+private fun Account(labels: () -> Float) {
     val session = App.client.session
     val name = session.userName.ifEmpty { tr("Compte", "Account") }
     Focusable(
@@ -225,7 +237,7 @@ private fun Account(labels: Float) {
                 Avatar(session, maxWidth = 96)
             }
             Spacer(Modifier.width(10.dp))
-            Column(Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }) {
+            Column(Modifier.graphicsLayer { alpha = labels(); compositingStrategy = CompositingStrategy.ModulateAlpha }) {
                 Txt(
                     name,
                     size = 13.sp,

@@ -184,6 +184,7 @@ fun Txt(
     maxLines: Int = Int.MAX_VALUE,
     lineHeight: TextUnit = TextUnit.Unspecified,
     align: TextAlign = TextAlign.Start,
+    minLines: Int = 1,
 ) {
     BasicText(
         text = text,
@@ -197,6 +198,7 @@ fun Txt(
             textAlign = align,
         ),
         maxLines = maxLines,
+        minLines = minLines,
         overflow = TextOverflow.Ellipsis,
     )
 }
@@ -240,7 +242,7 @@ fun Focusable(
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val zoom by animateFloatAsState(if (focused) scale else 1f, tween(140), label = "focus")
+    val zoom = animateFloatAsState(if (focused) scale else 1f, tween(140), label = "focus")
     Box(
         modifier = modifier
             .zIndex(if (focused) 1f else 0f)
@@ -249,8 +251,9 @@ fun Focusable(
                 focused = it.isFocused
             }
             .graphicsLayer {
-                scaleX = zoom
-                scaleY = zoom
+                // (read at drawing time: the animation does not recompose the control)
+                scaleX = zoom.value
+                scaleY = zoom.value
             }
             .then(if (clipContent) Modifier.clip(shape) else Modifier)
             .then(if (focused) Modifier.border(2.dp, T1, shape) else Modifier)
@@ -359,7 +362,7 @@ fun leftText(item: Item): String? {
 /** Progress bar and what is left ("38 % · reste 24 min"), under a title. */
 @Composable
 fun ProgressLine(item: Item, width: Dp = 220.dp) {
-    val text = leftText(item) ?: return
+    val text = remember(item) { leftText(item) } ?: return
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         ProgressBar(item.progress ?: 0f, Modifier.width(width))
         Txt(text, size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
@@ -387,7 +390,9 @@ fun Field(
     val focus = LocalFocusManager.current
     // (the text with its cursor; `value` may also be changed from outside)
     var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
-    if (field.text != value) field = TextFieldValue(value, TextRange(value.length))
+    LaunchedEffect(value) {
+        if (field.text != value) field = TextFieldValue(value, TextRange(value.length))
+    }
     BasicTextField(
         value = field,
         onValueChange = {
@@ -446,13 +451,13 @@ fun Field(
 /** Turning arc: something is loading. */
 @Composable
 fun Spinner(modifier: Modifier = Modifier, size: Dp = 44.dp) {
-    val turn by rememberInfiniteTransition(label = "spin")
+    val turn = rememberInfiniteTransition(label = "spin")
         .animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "angle")
     Canvas(modifier.size(size)) {
         val w = this.size.minDimension / 9
         drawArc(
             T1,
-            startAngle = turn,
+            startAngle = turn.value,
             sweepAngle = 270f,
             useCenter = false,
             topLeft = Offset(w, w),
@@ -586,9 +591,14 @@ fun PosterCard(
     onClick: () -> Unit,
 ) {
     val (whole, focused) = wholeCard(onFocus)
+    val url = remember(item) { App.client.posterUrl(item) }
+    // among titles of all kinds (search), an episode is told apart by its series
+    val series = item.seriesName?.takeIf { withKind && item.kind == "Episode" }
+    val sub = remember(item, withKind) {
+        if (series != null) listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else cardSubtitle(item, withKind)
+    }
     Column(modifier.then(whole).width(width)) {
         Focusable(onClick, Modifier.size(width, width * 1.5f), CARD_SHAPE, onFocus = focused, clipContent = false) {
-            val url = App.client.posterUrl(item)
             CardImage(url)
             // no poster: the title in capitals (real posters already carry it)
             if (url == null) {
@@ -605,10 +615,7 @@ fun PosterCard(
             CardProgress(item.progress.takeIf { item.kind != "Series" })
         }
         Spacer(Modifier.height(8.dp))
-        // among titles of all kinds (search), an episode is told apart by its series
-        val series = item.seriesName?.takeIf { withKind && item.kind == "Episode" }
         Txt(series ?: item.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
-        val sub = if (series != null) listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else cardSubtitle(item, withKind)
         if (sub.isNotEmpty()) Txt(sub, size = 12.sp, color = T3, maxLines = 1)
     }
 }
@@ -669,9 +676,10 @@ fun LandscapeCard(
     onClick: () -> Unit,
 ) {
     val (whole, focused) = wholeCard(onFocus)
+    val url = remember(item) { App.client.landscapeUrl(item) }
     Column(modifier.then(whole).width(LANDSCAPE_W)) {
         Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), CARD_SHAPE, onFocus = focused, clipContent = false) {
-            CardImage(App.client.landscapeUrl(item))
+            CardImage(url)
             CardBadge(item)
             CardProgress(item.progress.takeIf { item.kind != "Series" })
         }

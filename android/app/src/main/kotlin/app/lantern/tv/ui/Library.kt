@@ -2,6 +2,12 @@
 // desktop), and the search page. Both keep the side navigation on their left.
 package app.lantern.tv.ui
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.Job
+import app.lantern.tv.jellyfin.JellyfinException
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -109,6 +115,14 @@ internal fun replaceTitles(items: MutableList<Item>, fresh: List<Item>) {
 private const val COLUMNS = 6
 private val GRID_POSTER_W = 120.dp
 
+/** The coroutine a newer one replaces. */
+private class LatestJob {
+    var job: Job? = null
+}
+
+/** Pause after a change of sort or filter, before asking the server. */
+private const val QUERY_DEBOUNCE_MS = 200L
+
 /**
  * Grid of posters under `header` (which scrolls with it, leaving the screen to the
  * posters). `takesFocus`: the first poster gets the focus when nothing of the screen had it.
@@ -120,21 +134,31 @@ internal fun PosterGrid(
     items: List<Item>,
     takesFocus: Boolean = true,
     withKind: Boolean = false,
+    // the posters are about to be replaced
+    dimmed: Boolean = false,
+    // (see `screenFocus`: a change gives the focus back to the poster that had it)
+    focusVersion: Any? = null,
     header: LazyGridScope.() -> Unit = {},
 ) {
     // Up and down keep the column: the system's own search lands on the first poster of a
     // row not laid out yet. The posters laid out register here.
-    val requesters = remember(items) { HashMap<Int, FocusRequester>() }
+    val requesters = remember { HashMap<Int, FocusRequester>() }
     var focused by remember { mutableIntStateOf(-1) }
     val scope = rememberCoroutineScope()
     val rowGap = with(LocalDensity.current) { 20.dp.toPx() }
+    // one scroll at a time: an older one would take the focus back to its own target
+    val scroll = remember { LatestJob() }
 
     fun moveTo(target: Int, down: Boolean) {
         val now = requesters[target]
-        if (now != null && runCatching { now.requestFocus() }.getOrDefault(false)) return
+        if (now != null && runCatching { now.requestFocus() }.getOrDefault(false)) {
+            scroll.job?.cancel()
+            return
+        }
         // row not laid out: scroll by one row, then focus the poster once it is there
         val height = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == items.getOrNull(focused)?.id }?.size?.height ?: return
-        scope.launch {
+        scroll.job?.cancel()
+        scroll.job = scope.launch {
             state.animateScrollBy((height + rowGap) * if (down) 1 else -1)
             withFrameNanos { }
             requesters[target]?.let { r -> runCatching { r.requestFocus() } }
@@ -176,13 +200,19 @@ internal fun PosterGrid(
                 requesters[index] = requester
                 onDispose { if (requesters[index] === requester) requesters.remove(index) }
             }
-            Box(contentAlignment = Alignment.TopCenter) {
+            Box(
+                Modifier.graphicsLayer {
+                    alpha = if (dimmed) 0.4f else 1f
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                },
+                contentAlignment = Alignment.TopCenter,
+            ) {
                 PosterCard(
                     item,
                     Modifier
                         .focusRequester(requester)
                         .onFocusChanged { if (it.isFocused) focused = index else if (focused == index) focused = -1 }
-                        .screenFocus(screen, item.id, default = takesFocus && index == 0),
+                        .screenFocus(screen, item.id, default = takesFocus && index == 0, version = focusVersion),
                     width = GRID_POSTER_W,
                     withKind = withKind,
                 ) { openItem(item) }
@@ -212,40 +242,88 @@ internal fun PageTitle(icon: Icon?, title: String, count: String?) {
 
 @Composable
 fun Library(screen: LibraryScreen) {
+    // the load in progress, dropped when the sort or a filter changes
+    val load = remember { LatestJob() }
+    // query of the posters shown (`screen.loadedQuery`, observed)
+    var shownQuery by remember { mutableStateOf(screen.loadedQuery) }
+
+    suspend fun tracked(block: suspend () -> Unit) {
+        coroutineScope { load.job = launch { block() } }
+    }
+
     suspend fun loadMore() {
         val query = screen.query
+        // (while new results are awaited, the posters shown belong to the previous query)
+        if (screen.loadedQuery != query) return
         if (screen.loading || (screen.total >= 0 && screen.items.size >= screen.total)) return
         screen.loading = true
-        try {
-            attempt({ screen.error = it }) {
-                val page = App.client.library(screen.library, screen.items.size, query.pageSize(PAGE), query)
-                // (the sort or a filter changed meanwhile: this page is no longer wanted)
-                if (screen.query != query) return@attempt
-                screen.total = page.totalRecordCount
-                val known = screen.items.mapTo(HashSet()) { it.id }
-                screen.items += page.items.filterNot { it.id in known }
-                if (page.items.isEmpty()) screen.total = screen.items.size
+        tracked {
+            try {
+                attempt({ screen.error = it }) {
+                    val page = App.client.library(screen.library, screen.items.size, query.pageSize(PAGE), query)
+                    // (the sort or a filter changed meanwhile: this page is no longer wanted)
+                    if (screen.query != query) return@attempt
+                    screen.total = page.totalRecordCount
+                    val known = screen.items.mapTo(HashSet()) { it.id }
+                    screen.items += page.items.filterNot { it.id in known }
+                    if (page.items.isEmpty()) screen.total = screen.items.size
+                }
+            } finally {
+                screen.loading = false
             }
-        } finally {
-            screen.loading = false
+        }
+    }
+
+    /** First page of `query`, in place of the posters shown. */
+    suspend fun loadFirst(query: LibraryQuery) {
+        screen.loading = true
+        tracked {
+            try {
+                val page = attempt({ screen.error = it }) { App.client.library(screen.library, 0, query.pageSize(PAGE), query) }
+                if (screen.query != query) return@tracked
+                val fresh = page?.items.orEmpty()
+                // the poster focused is not among the new ones: the first one takes over
+                val focus = screen.focusKey
+                if (screen.items.any { it.id == focus } && fresh.none { it.id == focus }) screen.focusKey = null
+                screen.items.clear()
+                screen.stale.clear()
+                screen.items += fresh
+                screen.total = when {
+                    page == null -> -1
+                    fresh.isEmpty() -> 0
+                    else -> page.totalRecordCount
+                }
+                screen.loadedQuery = query
+                shownQuery = query
+                screen.grid.requestScrollToItem(0)
+            } finally {
+                screen.loading = false
+            }
         }
     }
 
     /** Loads again every poster loaded so far: titles were added, removed or moved. */
     suspend fun reloadAll(query: LibraryQuery) {
-        while (screen.loading) delay(50)
+        while (load.job?.isActive == true) load.job?.join()
         if (screen.query != query) return
         screen.loading = true
-        try {
-            val page = App.client.library(screen.library, 0, maxOf(screen.items.size, query.pageSize(PAGE)), query)
-            if (screen.query != query) return
-            screen.stale.clear()
-            screen.total = page.totalRecordCount
-            screen.items.clear()
-            screen.items += page.items
-        } finally {
-            screen.loading = false
+        var failure: Throwable? = null
+        tracked {
+            try {
+                val page = App.client.library(screen.library, 0, maxOf(screen.items.size, query.pageSize(PAGE)), query)
+                if (screen.query != query) return@tracked
+                screen.stale.clear()
+                screen.total = page.totalRecordCount
+                screen.items.clear()
+                screen.items += page.items
+            } catch (e: JellyfinException) {
+                // (handed to the caller: thrown here, it would cancel it)
+                failure = e
+            } finally {
+                screen.loading = false
+            }
         }
+        failure?.let { throw it }
     }
 
     /** Loads again, in place, the posters on screen that date from before the last change. */
@@ -253,7 +331,7 @@ fun Library(screen: LibraryScreen) {
         if (screen.refreshing) return
         screen.refreshing = true
         try {
-            while (true) {
+            while (screen.loadedQuery == screen.query) {
                 val shown = screen.grid.layoutInfo.visibleItemsInfo
                 val block = staleBlock(screen.stale, (shown.firstOrNull()?.index ?: 0) - HEADER_LINES, (shown.lastOrNull()?.index ?: 0) - HEADER_LINES)
                     ?: return
@@ -293,18 +371,18 @@ fun Library(screen: LibraryScreen) {
         refreshShown()
     }
 
-    // first page, and again from the start when the sort or a filter changes (the page
-    // shown again after another one keeps its posters and its scroll position)
+    // first page, and again when the sort or a filter changes; the previous posters stay,
+    // dimmed, until the new ones arrive (the page shown again after another one keeps its
+    // posters and its scroll position)
     LaunchedEffect(screen.query) {
-        if (screen.items.isNotEmpty() && screen.loadedQuery == screen.query) return@LaunchedEffect
-        screen.loadedQuery = screen.query
-        screen.items.clear()
-        screen.stale.clear()
-        screen.total = -1
+        val query = screen.query
+        if (screen.items.isNotEmpty() && screen.loadedQuery == query) return@LaunchedEffect
+        load.job?.cancel()
         screen.error = null
-        // (a page of the previous query finishing: it is dropped)
-        while (screen.loading) delay(50)
-        loadMore()
+        if (screen.items.isEmpty()) screen.total = -1
+        // (filters are often pressed in a row: only the last choice is asked for)
+        if (screen.loadedQuery != null && screen.loadedQuery != query) delay(QUERY_DEBOUNCE_MS)
+        loadFirst(query)
     }
 
     LaunchedEffect(screen) {
@@ -312,13 +390,34 @@ fun Library(screen: LibraryScreen) {
         if (screen.filters == null) attempt { screen.filters = App.client.libraryFilters(screen.library) }
         // next page when the end of the loaded posters comes close
         snapshotFlow { screen.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .distinctUntilChanged()
             .collect { last -> if (last >= screen.items.size - 28) loadMore() }
     }
     LaunchedEffect(screen) {
         snapshotFlow { screen.grid.firstVisibleItemIndex }.collect { if (screen.stale.isNotEmpty()) refreshShown() }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // opened with the menu key: what had the focus then, and the query then
+    var menuFrom by remember { mutableStateOf<Pair<String, LibraryQuery>?>(null) }
+    fun close() {
+        // (only a poster gives the focus back from where it was: the toolbar is near the button)
+        val from = menuFrom?.takeIf { (key, query) -> query == screen.query && screen.items.any { it.id == key } }?.first
+        // the toolbar's button takes the focus back: it must be on screen
+        if (from == null && screen.grid.firstVisibleItemIndex >= HEADER_LINES) screen.grid.requestScrollToItem(0)
+        menuFrom = null
+        closeFilters(screen, from ?: FILTERS_KEY)
+    }
+
+    Box(
+        Modifier.fillMaxSize().onPreviewKeyEvent {
+            if (it.key != Key.Menu || screen.library.kind == "Playlist") return@onPreviewKeyEvent false
+            if (it.type == KeyEventType.KeyDown && !screen.filtersOpen) {
+                menuFrom = screen.focusKey?.let { key -> key to screen.query }
+                openFilters(screen)
+            }
+            true
+        },
+    ) {
         Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
             val count = screen.total.takeIf { it >= 0 }?.let(::titleCount)
             val header: LazyGridScope.() -> Unit = {
@@ -326,7 +425,14 @@ fun Library(screen: LibraryScreen) {
                 fullLine("toolbar") { Toolbar(screen) }
             }
             // (shown even when empty: the toolbar stays reachable, a filter may leave nothing)
-            PosterGrid(screen, screen.grid, screen.items, header = header)
+            PosterGrid(
+                screen,
+                screen.grid,
+                screen.items,
+                dimmed = screen.items.isNotEmpty() && shownQuery != screen.query,
+                focusVersion = screen.filtersOpen,
+                header = header,
+            )
         }
         SideNav(NavPlace.Library(screen.library.id))
         if (screen.items.isEmpty()) {
@@ -341,8 +447,8 @@ fun Library(screen: LibraryScreen) {
         }
         if (screen.filtersOpen) {
             // (not while the screen waits under the player)
-            BackHandler(enabled = App.stack.lastOrNull() === screen) { closeFilters(screen) }
-            FiltersPanel(screen)
+            BackHandler(enabled = App.stack.lastOrNull() === screen) { close() }
+            FiltersPanel(screen, ::close)
         }
     }
 }
@@ -357,9 +463,9 @@ private fun openFilters(screen: LibraryScreen) {
     screen.filtersOpen = true
 }
 
-private fun closeFilters(screen: LibraryScreen) {
-    // the focus goes back to the button (see `screenFocus`)
-    screen.focusKey = FILTERS_KEY
+private fun closeFilters(screen: LibraryScreen, focusKey: String) {
+    // the focus goes back to the button, or to the poster (see `screenFocus`)
+    screen.focusKey = focusKey
     screen.restoring = true
     screen.filtersOpen = false
 }
@@ -383,7 +489,7 @@ private fun FilterSection(title: String, chips: @Composable () -> Unit) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FiltersPanel(screen: LibraryScreen) {
+private fun FiltersPanel(screen: LibraryScreen, onClose: () -> Unit) {
     val q = screen.query
     val filters = screen.filters ?: QueryFilters()
     val focus = remember { FocusRequester() }
@@ -392,14 +498,15 @@ private fun FiltersPanel(screen: LibraryScreen) {
         if (App.stack.lastOrNull() === screen) runCatching { focus.requestFocus() }
     }
 
-    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0.4f to Color.Transparent, 1f to Color(0x99000000)))) {
+    val scrim = remember { Brush.horizontalGradient(0.4f to Color.Transparent, 1f to Color(0x99000000)) }
+    Box(Modifier.fillMaxSize().background(scrim)) {
         Column(
             Modifier
                 .align(Alignment.CenterEnd)
                 .padding(24.dp)
                 .width(430.dp)
                 .fillMaxHeight()
-                .background(S1.copy(alpha = 0.97f), RoundedCornerShape(14.dp))
+                .background(S1, RoundedCornerShape(14.dp))
                 .border(1.dp, LINE, RoundedCornerShape(14.dp))
                 // the focus stays in the panel: the page behind it is out of reach
                 .focusProperties { onExit = { cancelFocusChange() } }
@@ -412,8 +519,16 @@ private fun FiltersPanel(screen: LibraryScreen) {
             ) {
                 Txt(tr("Filtres", "Filters"), Modifier.weight(1f), size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 1)
                 // (always there: it would lose the focus by vanishing once pressed)
-                Chip(tr("Réinitialiser les filtres", "Reset filters"), false, { screen.query = screen.query.withoutFilters() }, icon = Icon.Retry)
-                Chip(tr("Fermer", "Close"), false, { closeFilters(screen) })
+                // (dimmed without any filter to reset)
+                val idle = q.activeFilterCount == 0
+                Chip(
+                    tr("Réinitialiser les filtres", "Reset filters"),
+                    false,
+                    { screen.query = screen.query.withoutFilters() },
+                    Modifier.graphicsLayer { alpha = if (idle) 0.4f else 1f },
+                    icon = Icon.Retry,
+                )
+                Chip(tr("Fermer", "Close"), false, onClose)
             }
             MinimalScroll(top = 48.dp, bottom = 28.dp) {
                 Column(
@@ -538,17 +653,22 @@ private fun PeopleRow(screen: SearchScreen) {
 
 @Composable
 fun Search(screen: SearchScreen) {
+    var failure by remember { mutableStateOf<String?>(null) }
+    var retry by remember { mutableIntStateOf(0) }
+    val field = remember { FocusRequester() }
     // the search starts once typing pauses
-    LaunchedEffect(screen.term) {
+    LaunchedEffect(screen.term, retry) {
         val term = screen.term.trim()
         if (term.length < 2) {
             screen.results = emptyList()
             screen.people = emptyList()
             screen.searched = ""
             screen.searching = false
+            failure = null
             return@LaunchedEffect
         }
         delay(350)
+        failure = null
         screen.searching = true
         // (page shown again: same text, it keeps its scroll position)
         val again = screen.searched == term
@@ -556,14 +676,21 @@ fun Search(screen: SearchScreen) {
         // titles and people, each shown as soon as it arrives
         coroutineScope {
             launch {
-                attempt {
+                attempt({
+                    failure = it
+                    // (those of the previous text would pass for this one's)
+                    if (!again) screen.people = emptyList()
+                }) {
                     screen.people = App.client.searchPeople(term, 20)
                     // (the grid holds on to its first poster: the row above it would stay hidden)
                     if (!again && screen.grid.firstVisibleItemIndex <= 1) screen.grid.requestScrollToItem(0)
                 }
             }
             launch {
-                attempt {
+                attempt({
+                    failure = it
+                    if (!again) screen.results = emptyList()
+                }) {
                     screen.results = App.client.search(term, 60)
                     if (!again) screen.grid.requestScrollToItem(0)
                 }
@@ -580,17 +707,36 @@ fun Search(screen: SearchScreen) {
                     screen.term,
                     { screen.term = it },
                     tr("Film, série, épisode, acteur ou réalisateur", "Movie, series, episode, actor or director"),
-                    Modifier.width(460.dp).screenFocus(screen, "field", default = true),
+                    Modifier.width(460.dp).focusRequester(field).screenFocus(screen, "field", default = true),
                     icon = Icon.Search,
                 )
+            }
+            val retryButton: @Composable () -> Unit = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Txt(tr("Recherche impossible : $failure", "Search failed: $failure"), size = 16.sp, color = ERR)
+                    PillButton(
+                        tr("Réessayer", "Retry"),
+                        {
+                            // (the button goes: the focus returns to the field)
+                            runCatching { field.requestFocus() }
+                            failure = null
+                            screen.searching = true
+                            retry++
+                        },
+                        icon = Icon.Retry,
+                    )
+                }
             }
             when {
                 // (the results appear while typing: the focus stays in the field)
                 screen.results.isNotEmpty() || screen.people.isNotEmpty() ->
                     PosterGrid(screen, screen.grid, screen.results, takesFocus = false, withKind = true) {
+                        // (titles or people only: the other request failed)
+                        if (failure != null) fullLine("failure") { Box(Modifier.padding(bottom = 16.dp)) { retryButton() } }
                         if (screen.people.isNotEmpty()) fullLine("people") { PeopleRow(screen) }
                     }
                 screen.searching -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
+                failure != null -> Box(Modifier.fillMaxSize().padding(top = 40.dp), Alignment.TopCenter) { retryButton() }
                 screen.term.trim().length >= 2 -> Notice(tr("Aucun résultat pour « ${screen.term.trim()} ».", "No result for “${screen.term.trim()}”."))
                 else -> Notice(tr("Saisis au moins deux lettres.", "Type at least two letters."))
             }

@@ -3,6 +3,9 @@
 // A row has its title and explanation on the left, its choices on the right.
 package app.lantern.tv.ui
 
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -21,7 +24,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -143,8 +145,10 @@ fun Settings(screen: SettingsScreen) {
                 }
                 item("subs") {
                     ChoiceRow(
-                        tr("Sous-titres", "Subtitles"),
-                        when (prefs.subtitles) {
+                        // (the longest explanation's height: the rows below stay put)
+                        minLines = 3,
+                        title = tr("Sous-titres", "Subtitles"),
+                        description = when (prefs.subtitles) {
                             SubPref.Auto -> tr(
                                 "Audio dans la langue des sous-titres : seulement les passages traduits. Autre langue : sous-titres complets.",
                                 "Audio in the subtitle language: only the translated passages. Another language: full subtitles.",
@@ -290,7 +294,7 @@ fun Settings(screen: SettingsScreen) {
                             Txt("Lantern ${BuildConfig.VERSION_NAME}", size = 16.sp, weight = FontWeight.SemiBold)
                             Txt(tr("Lecteur Jellyfin · lecture par libmpv", "Jellyfin player · playback by libmpv"), size = 13.sp, color = T3)
                         }
-                        PillButton(tr("Rétablir les valeurs par défaut", "Restore defaults"), { App.resetPrefs() }, Modifier.screenFocus(screen, "reset"), icon = Icon.Retry)
+                        ResetButton(screen)
                     }
                 }
             }
@@ -346,7 +350,7 @@ private fun Section(title: String) {
 
 /** Title and explanation on the left (`description`), the controls on the right. */
 @Composable
-private fun ChoiceRow(title: String, description: String?, controls: @Composable RowScope.() -> Unit) {
+private fun ChoiceRow(title: String, description: String?, minLines: Int = 1, controls: @Composable RowScope.() -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(32.dp),
@@ -356,7 +360,7 @@ private fun ChoiceRow(title: String, description: String?, controls: @Composable
             Txt(title, size = 16.sp, weight = FontWeight.SemiBold)
             if (description != null) {
                 Spacer(Modifier.height(3.dp))
-                Txt(description, size = 13.sp, color = T3, maxLines = 3)
+                Txt(description, size = 13.sp, color = T3, maxLines = 3, minLines = minLines)
             }
         }
         controls()
@@ -426,10 +430,11 @@ private fun Switch(on: Boolean, focused: Boolean) {
         focused -> Color(0xFFC9CED6)
         else -> S3
     }
+    val x = animateFloatAsState(if (on) 23f else 3f, tween(140), label = "thumb")
     Box(Modifier.size(46.dp, 26.dp).background(track, RoundedCornerShape(50)), Alignment.CenterStart) {
         Box(
             Modifier
-                .offset(x = if (on) 23.dp else 3.dp)
+                .graphicsLayer { translationX = x.value.dp.toPx() }
                 .size(20.dp)
                 .background(if (on) ON_ACCENT else if (focused) BG else T2, RoundedCornerShape(50)),
         )
@@ -459,6 +464,27 @@ private fun SignOutButton(screen: SettingsScreen) {
         },
         Modifier.screenFocus(screen, "signout").onFocusChanged { if (!it.isFocused) confirming = false },
         icon = Icon.SignOut,
+    )
+}
+
+/** Restoring the defaults loses every setting: it asks for a second press too. */
+@Composable
+private fun ResetButton(screen: SettingsScreen) {
+    var confirming by remember { mutableStateOf(false) }
+    LaunchedEffect(confirming) {
+        if (confirming) {
+            delay(5000)
+            confirming = false
+        }
+    }
+    PillButton(
+        if (confirming) tr("Appuie encore pour confirmer", "Press again to confirm") else tr("Rétablir les valeurs par défaut", "Restore defaults"),
+        {
+            if (confirming) App.resetPrefs()
+            confirming = !confirming
+        },
+        Modifier.screenFocus(screen, "reset").onFocusChanged { if (!it.isFocused) confirming = false },
+        icon = Icon.Retry,
     )
 }
 

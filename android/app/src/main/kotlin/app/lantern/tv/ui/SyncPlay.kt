@@ -2,6 +2,10 @@
 // the server, to join, and the creation of one.
 package app.lantern.tv.ui
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -57,11 +61,20 @@ private fun groupError(e: String) =
 fun SyncPlayPage(screen: SyncPlayScreen) {
     val group = App.sync?.group
     val joined = group != null
+    // joining or leaving replaces the controls: the one remembered is gone, and the new
+    // default ("leave" or "create") takes the focus
+    val kept = screen.focusKey
+    if (kept != null && (if (joined) kept != "leave" else kept == "leave")) screen.focusKey = null
+    // error of the last request to join or create: a refresh of the list does not erase it
+    var refusal by remember { mutableStateOf<String?>(null) }
 
     // the list stays up to date while it is shown
     LaunchedEffect(joined) {
         while (!joined) {
-            attempt({ screen.error = groupError(it) }) { screen.groups = App.client.syncPlayGroups() }
+            attempt({ screen.error = groupError(it) }) {
+                screen.groups = App.client.syncPlayGroups()
+                if (screen.error != refusal) screen.error = null
+            }
             delay(5_000)
         }
     }
@@ -73,10 +86,14 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
         }
         val request = screen.entering ?: return@LaunchedEffect
         screen.error = null
-        attempt({ screen.error = groupError(it) }) {
+        attempt({
+            refusal = groupError(it)
+            screen.error = refusal
+        }) {
             App.client.syncPlay(request)
             delay(10_000)
-            screen.error = tr("Le serveur n'a pas répondu.", "The server did not answer.")
+            refusal = tr("Le serveur n'a pas répondu.", "The server did not answer.")
+            screen.error = refusal
         }
         screen.entering = null
     }
@@ -107,7 +124,11 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         PillButton(
                             tr("Créer un groupe", "Create a group"),
-                            { enter(SyncPlayRequest.New(tr("Groupe de ${App.client.session.userName}", "${App.client.session.userName}'s group"))) },
+                            {
+                                val user = App.client.session.userName
+                                val name = if (user.isBlank()) tr("Groupe Lantern", "Lantern group") else tr("Groupe de $user", "$user's group")
+                                enter(SyncPlayRequest.New(name))
+                            },
                             Modifier.screenFocus(screen, "create", default = true),
                             primary = true,
                             icon = Icon.Add,

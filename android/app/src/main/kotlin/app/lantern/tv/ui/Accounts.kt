@@ -39,7 +39,7 @@ fun Accounts(screen: AccountsScreen) {
                 Tile(
                     name,
                     if (current) tr("Compte actuel", "Current account") else account.serverName.ifEmpty { account.server.substringAfter("://") },
-                    Modifier.screenFocus(screen, account.userId, default = current),
+                    Modifier.screenFocus(screen, "${account.server}|${account.userId}", default = current),
                     { if (current) App.back() else App.useClient(Client(account)) },
                 ) {
                     Txt(initials(name), size = 38.sp, color = if (current) ACCENT else T1, weight = FontWeight.ExtraBold)

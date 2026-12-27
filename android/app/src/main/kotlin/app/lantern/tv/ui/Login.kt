@@ -3,6 +3,7 @@
 // or user name and password.
 package app.lantern.tv.ui
 
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +74,8 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
     var busy by remember { mutableStateOf(false) }
     var found by remember { mutableStateOf<List<FoundServer>?>(null) }
     val first = remember { FocusRequester() }
+    // a key pressed on the address line, or a letter typed: the focus is the user's
+    var used by remember { mutableStateOf(false) }
 
     fun connect(to: String) {
         if (busy || to.isBlank()) return
@@ -103,6 +106,7 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
         found = servers
         if (saved.isNotEmpty()) return@LaunchedEffect
         delay(50)
+        if (used) return@LaunchedEffect
         runCatching { (if (servers.isEmpty()) first else firstFound).requestFocus() }
     }
 
@@ -118,8 +122,18 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
     }
     Txt(if (adding) tr("Ajouter un compte", "Add an account") else tr("Connexion à ton serveur Jellyfin", "Connect to your Jellyfin server"), size = 16.sp, color = T2)
     Spacer(Modifier.height(22.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Field(address, { address = it }, tr("Adresse (ex. 192.168.1.10:8096)", "Address (e.g. 192.168.1.10:8096)"), Modifier.weight(1f).focusRequester(first), url = true) {
+    Row(
+        Modifier.onPreviewKeyEvent {
+            used = true
+            false
+        },
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Field(address, {
+            used = true
+            address = it
+        }, tr("Adresse (ex. 192.168.1.10:8096)", "Address (e.g. 192.168.1.10:8096)"), Modifier.weight(1f).focusRequester(first), url = true) {
             connect(address)
         }
         PillButton(if (busy) tr("Connexion…", "Connecting…") else tr("Continuer", "Continue"), { connect(address) }, primary = true)
@@ -142,10 +156,10 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
     Spacer(Modifier.height(10.dp))
     servers?.forEachIndexed { i, s ->
         val focus = if (i == 0) Modifier.focusRequester(firstFound) else Modifier
-        Focusable({ address = s.address; connect(s.address) }, focus.padding(vertical = 4.dp), scale = 1.02f) {
-            Column(Modifier.width(560.dp).background(S2).padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Txt(s.name, size = 15.sp, weight = FontWeight.SemiBold)
-                Txt(s.address, size = 12.sp, color = T3)
+        Focusable({ address = s.address; connect(s.address) }, focus.padding(vertical = 4.dp), scale = 1.02f) { focused ->
+            Column(Modifier.width(560.dp).background(if (focused) T1 else S2).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Txt(s.name, size = 15.sp, color = if (focused) BG else T1, weight = FontWeight.SemiBold)
+                Txt(s.address, size = 12.sp, color = if (focused) BG.copy(alpha = 0.7f) else T3)
             }
         }
     }
