@@ -1,8 +1,9 @@
 //! Playback overlays ("Lantern" design): loading, visual feedback for
 //! actions, brief messages, statistics, warning banner, "Skip intro",
-//! error dialog.
+//! error dialog, keyboard shortcuts.
 
 use super::*;
+use crate::keys::{self, Category, Shortcut};
 
 impl Player {
     pub(super) fn center_overlays(&self) -> impl IntoElement {
@@ -287,6 +288,97 @@ impl Player {
                         ),
                 ),
         )
+    }
+
+    /// Keyboard shortcuts by category, with the keys in use. A click outside closes it.
+    pub(super) fn help_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let table = keys::table(&crate::prefs::get().shortcuts);
+        let line = |label: &'static str, keys: Vec<String>| {
+            div()
+                .min_h(px(34.))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::c(theme::T2)).child(label))
+                .when(keys.is_empty(), |d| {
+                    d.child(div().text_size(px(12.)).text_color(theme::c(theme::T3)).child("Aucune touche"))
+                })
+                .children(keys.into_iter().map(key_badge))
+        };
+        let sections = Category::ALL.map(|category| {
+            let shortcuts = Shortcut::ALL.into_iter().filter(move |s| s.category() == category);
+            div()
+                .flex_1()
+                .min_w(px(300.))
+                .flex()
+                .flex_col()
+                .child(div().mb_1().child(overline(category.label(), accent())))
+                .children(shortcuts.map(|s| line(s.label(), table[&s].iter().map(|k| keys::format(k)).collect())))
+                .children(
+                    keys::FIXED
+                        .into_iter()
+                        .filter(|(c, ..)| *c == category)
+                        .map(|(_, key, label)| line(label, vec![key.into()])),
+                )
+        });
+        div()
+            .id("help-overlay")
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.66))
+            .on_click(cx.listener(|this, _, w, cx| this.toggle_help(&ShowHelp, w, cx)))
+            .child(
+                div()
+                    .id("help-panel")
+                    .occlude()
+                    .w(px(780.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_6()
+                    .rounded(px(14.))
+                    .bg(theme::c(theme::S1))
+                    .border_1()
+                    .border_color(theme::c(theme::LINE))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .mb_4()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(icon(Icon::Keyboard, 22.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Raccourcis clavier"),
+                            )
+                            .child(
+                                icon_button("help-close", Icon::Close, false)
+                                    .on_click(cx.listener(|this, _, w, cx| this.toggle_help(&ShowHelp, w, cx))),
+                            ),
+                    )
+                    .child(div().flex_none().flex().flex_wrap().gap_x(px(40.)).gap_y(px(20.)).children(sections))
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt_4()
+                            .text_size(px(12.))
+                            .text_color(theme::c(theme::T3))
+                            .child("Les touches se changent dans Préférences › Raccourcis clavier."),
+                    ),
+            )
     }
 
     /// Restarts what failed (error dialog).

@@ -1,7 +1,8 @@
-//! Settings menu: quality (Jellyfin), statistics, shaders, speed, sound processing,
-//! audio tracks, subtitles and chapters.
+//! Settings menu: quality (Jellyfin), statistics, keyboard shortcuts, shaders, speed,
+//! sound processing, audio tracks, subtitles and chapters.
 
 use super::*;
+use crate::keys::Shortcut;
 
 impl Player {
     pub(super) fn settings_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -94,6 +95,14 @@ impl Player {
                     .child(div().flex_none().child("Statistiques"))
                     .child(value(if self.show_stats { "Affichées".into() } else { "Masquées".into() }))
                     .into_any_element();
+                let shortcuts = crate::keys::table(&crate::prefs::get().shortcuts);
+                let help_key = shortcuts[&Shortcut::ShowHelp].first().map(|k| crate::keys::format(k));
+                let help_row = item("m-help".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_help(&ShowHelp, w, cx)))
+                    .child(icon(Icon::Keyboard, 20.))
+                    .child(div().flex_none().child("Raccourcis clavier"))
+                    .child(value(help_key.unwrap_or_default()))
+                    .into_any_element();
                 let restart_row = item("m-restart".into())
                     .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
                     .child(icon(Icon::Retry, 20.))
@@ -109,7 +118,7 @@ impl Player {
                     row("m-chapters", Icon::Chapters, "Chapitres", name.unwrap_or("—".into()), Menu::Chapters, cx)
                 });
                 // order from the mockup: quality, audio, subtitles, speed, shaders, statistics,
-                // then starting over (the chapters, if any, come after the quality)
+                // shortcuts, then starting over (the chapters, if any, come after the quality)
                 quality_row
                     .into_iter()
                     .chain(chapters_row)
@@ -134,6 +143,7 @@ impl Player {
                         row("m-speed", Icon::Speed, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
                         row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
                         stats_row,
+                        help_row,
                         restart_row,
                     ])
                     .collect()
@@ -491,7 +501,7 @@ impl Player {
             .w(px(if matches!(self.menu, Menu::Shaders | Menu::Sound | Menu::Chapters) { 360. } else { 328. }))
             .max_h(px(match self.menu {
                 Menu::Shaders | Menu::Sound | Menu::Chapters => 520.,
-                Menu::Main => 470., // all its rows, chapters included
+                Menu::Main => 514., // all its rows, chapters included
                 _ => 420.,
             }))
             .overflow_y_scroll()

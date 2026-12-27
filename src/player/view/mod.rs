@@ -145,6 +145,7 @@ impl Render for Player {
             .on_action(cx.listener(Self::close_media))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_stats))
+            .on_action(cx.listener(Self::toggle_help))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
                 // scroll wheel = volume
@@ -173,7 +174,8 @@ impl Render for Player {
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
             .children(self.skip_button(show_ui, cx))
             .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)))
-            .children(self.error_dialog(cx));
+            .children(self.error_dialog(cx))
+            .when(self.show_help, |d| d.child(self.help_overlay(cx)));
 
         let fullscreen = window.is_fullscreen();
         let content = div()

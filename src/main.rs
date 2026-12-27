@@ -16,6 +16,7 @@ mod gpu;
 mod icons;
 mod install;
 mod jellyfin;
+mod keys;
 mod mpv;
 mod paths;
 mod player;
@@ -27,12 +28,12 @@ mod ui;
 mod update;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
-    prelude::*, px, size,
+    App, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, prelude::*,
+    px, size,
 };
 
 use icons::Assets;
-use player::*;
+use player::Player;
 
 /// Command-line mode for Jellyfin (diagnostics):
 /// `--jellyfin-login <server>` (Quick Connect) and `--jellyfin-test`.
@@ -191,9 +192,6 @@ fn jellyfin_cli(args: &[String]) -> Option<i32> {
     }
 }
 
-/// Player shortcuts are disabled while typing in a text field.
-const KEYS: Option<&str> = Some("!TextInput");
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = jellyfin_cli(&args) {
@@ -209,31 +207,7 @@ fn main() {
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         ui::theme::load_fonts(cx);
         ui::theme::set_accent(prefs::get().accent);
-        cx.bind_keys([
-            KeyBinding::new("space", PlayPause, KEYS),
-            KeyBinding::new("k", PlayPause, KEYS),
-            KeyBinding::new("left", SeekBack5, KEYS),
-            KeyBinding::new("right", SeekFwd5, KEYS),
-            KeyBinding::new("j", SeekBack10, KEYS),
-            KeyBinding::new("l", SeekFwd10, KEYS),
-            KeyBinding::new("up", VolumeUp, KEYS),
-            KeyBinding::new("down", VolumeDown, KEYS),
-            KeyBinding::new("m", ToggleMute, KEYS),
-            KeyBinding::new("f", ToggleFullscreen, KEYS),
-            KeyBinding::new("f11", ToggleFullscreen, KEYS),
-            KeyBinding::new("escape", Escape, KEYS),
-            KeyBinding::new("c", CycleSubs, KEYS),
-            KeyBinding::new("s", SkipSegment, KEYS),
-            KeyBinding::new("pageup", PreviousChapter, KEYS),
-            KeyBinding::new("pagedown", NextChapter, KEYS),
-            KeyBinding::new("[", PreviousChapter, KEYS),
-            KeyBinding::new("]", NextChapter, KEYS),
-            KeyBinding::new("ctrl-w", CloseMedia, KEYS),
-            KeyBinding::new("backspace", CloseMedia, KEYS),
-            KeyBinding::new("ctrl-q", Quit, KEYS),
-            KeyBinding::new("q", Quit, KEYS),
-            KeyBinding::new("i", ToggleStats, KEYS),
-        ]);
+        keys::apply(&prefs::get().shortcuts, cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

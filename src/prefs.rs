@@ -91,6 +91,8 @@ pub struct Prefs {
     pub stats_at_launch: bool,
     /// Sound processing (also changed from the player's menu).
     pub sound: crate::audio::Sound,
+    /// Keyboard shortcuts changed by the user (see `keys`).
+    pub shortcuts: crate::keys::Overrides,
 }
 
 impl Default for Prefs {
@@ -109,6 +111,7 @@ impl Default for Prefs {
             start_fullscreen: false,
             stats_at_launch: false,
             sound: Default::default(),
+            shortcuts: Default::default(),
         }
     }
 }

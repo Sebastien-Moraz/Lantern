@@ -8,9 +8,10 @@ mod view;
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use gpui::{App, AppContext, Context, Entity, EventEmitter, Subscription, Window};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
 use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, Session, Sort, normalize_server};
+use crate::keys::{self, Capture, Shortcut};
 use crate::ui::text_field::{TextField, TextFieldEvent};
 
 /// Size of a library page loaded in one go.
@@ -198,6 +199,11 @@ pub struct Browser {
     pref_shaders: [Vec<String>; 2],
     /// Newer release on GitHub ("À propos" card of the preferences).
     update: UpdateStatus,
+    /// Shortcut whose new key is awaited (preferences), and the focus to give back after.
+    capturing: Option<(Shortcut, Option<FocusHandle>)>,
+    capture_focus: FocusHandle,
+    /// Remark on the last key chosen, under its shortcut.
+    shortcut_note: Option<(Shortcut, String)>,
     /// The start page (preference) has been applied.
     started: bool,
     /// No server: local files only (chosen from the login screen).
@@ -269,7 +275,10 @@ impl Browser {
         let search = cx.new(|cx| TextField::new("Rechercher un film, une série, un épisode…", "", cx).bare());
 
         let accent_field = cx.new(|cx| TextField::new("#3FD0F2", &format!("#{:06X}", crate::prefs::get().accent), cx));
+        let capture_focus = cx.focus_handle();
         let subs = vec![
+            // click elsewhere, page left: no key is awaited any more
+            cx.on_blur(&capture_focus, window, |this, window, cx| this.stop_capture(window, cx)),
             // typed color: applied as soon as it is valid
             cx.subscribe(&accent_field, |this, f, _: &TextFieldEvent, cx| {
                 let text = f.read(cx).text.trim().trim_start_matches('#').to_string();
@@ -329,6 +338,9 @@ impl Browser {
             pref_quality: None,
             pref_shaders: Default::default(),
             update: UpdateStatus::Idle,
+            capturing: None,
+            capture_focus,
+            shortcut_note: None,
             recents: Vec::new(),
             search_seq: 0,
             retry_at: None,
@@ -1475,6 +1487,7 @@ impl Browser {
             Nav::Prefs => {
                 self.pref_quality = crate::jellyfin::load_quality();
                 self.pref_shaders = Self::load_pref_shaders();
+                self.shortcut_note = None;
                 self.stack.push(Page::Prefs);
             }
         }
@@ -1517,6 +1530,71 @@ impl Browser {
         let p = crate::prefs::reset();
         self.accent_field.update(cx, |f, cx| f.set_text(&format!("#{:06X}", p.accent), cx));
         self.set_default_quality(None, cx);
+        self.shortcut_note = None;
+        keys::apply(&p.shortcuts, cx);
+        self.prefs_changed(cx);
+    }
+
+    /// The next key pressed becomes the one of `shortcut` (a second click gives up).
+    fn capture_shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        let again = self.capturing.as_ref().is_some_and(|(s, _)| *s == shortcut);
+        self.stop_capture(window, cx);
+        self.shortcut_note = None;
+        if !again {
+            self.capturing = Some((shortcut, window.focused(cx)));
+            window.focus(&self.capture_focus);
+        }
+    }
+
+    fn stop_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, before)) = self.capturing.take() else { return };
+        // (unless the focus has already gone elsewhere)
+        if self.capture_focus.is_focused(window)
+            && let Some(before) = before
+        {
+            window.focus(&before);
+        }
+        cx.notify();
+    }
+
+    fn on_capture_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shortcut) = self.capturing.as_ref().map(|(s, _)| *s) else { return };
+        cx.stop_propagation();
+        match keys::capture(&e.keystroke) {
+            Capture::Ignore => {}
+            Capture::Cancel => self.stop_capture(window, cx),
+            Capture::Reserved => {
+                self.shortcut_note =
+                    Some((shortcut, "0–9, < et > sont réservées à la position et à la vitesse.".into()));
+                cx.notify();
+            }
+            Capture::Key(key) => {
+                let mut owner = None;
+                self.change_shortcuts(|o| owner = keys::assign(o, shortcut, &key), cx);
+                self.shortcut_note =
+                    owner.map(|o| (shortcut, format!("{} ne sert plus à « {} ».", keys::format(&key), o.label())));
+                self.stop_capture(window, cx);
+            }
+        }
+    }
+
+    /// `None`: all of them.
+    fn reset_shortcuts(&mut self, shortcut: Option<Shortcut>, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_capture(window, cx);
+        self.shortcut_note = None;
+        self.change_shortcuts(
+            |o| match shortcut {
+                Some(s) => keys::reset(o, s),
+                None => o.clear(),
+            },
+            cx,
+        );
+    }
+
+    /// Changes the keyboard shortcuts: saved, and in use at once.
+    fn change_shortcuts(&mut self, change: impl FnOnce(&mut keys::Overrides), cx: &mut Context<Self>) {
+        let p = crate::prefs::update(|p| change(&mut p.shortcuts));
+        keys::apply(&p.shortcuts, cx);
         self.prefs_changed(cx);
     }
 

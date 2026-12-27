@@ -110,6 +110,8 @@ pub struct Player {
     /// Shaders embedded in the binary (the project's shaders/ folder).
     available_shaders: Vec<String>,
     show_stats: bool,
+    /// List of the keyboard shortcuts, over everything.
+    show_help: bool,
     /// Prints the stats to the terminal (PLAYER_STATS=1 environment variable).
     log_stats: bool,
     stats: Vec<(&'static str, String)>,
@@ -324,6 +326,7 @@ impl Player {
             shader_category: shaders::Category::default(),
             available_shaders: shaders::available(),
             show_stats: false,
+            show_help: false,
             log_stats: std::env::var_os("PLAYER_STATS").is_some(),
             stats: Vec::new(),
             stat_sample: None,
@@ -446,6 +449,9 @@ impl Player {
         if !self.st.idle && self.ticks == 20 {
             if debug_ui("menu") {
                 self.menu = Menu::Main;
+            }
+            if debug_ui("help") {
+                self.show_help = true;
             }
             if debug_ui("stats") && !self.show_stats {
                 self.show_stats = true;
@@ -614,6 +620,7 @@ impl Player {
             || self.st.idle
             || self.st.paused && !self.mouse_outside
             || self.menu != Menu::Closed
+            || self.show_help
             || self.scrubbing.is_some()
             || self.dragging_volume
             || self.hovering_controls
@@ -663,6 +670,8 @@ impl Player {
     /// `category`: kind of video, which picks the shader chain.
     pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, category: shaders::Category, window: &mut Window) {
         use crate::prefs::SubPref;
+        // a field of the catalogue (server address, search) no longer on screen would keep the keys
+        window.focus(&self.focus);
         let p = crate::prefs::get();
         m.set_string("alang", p.audio_lang.mpv_alang());
         let (slang, sid, fallback, forced) = match p.subtitles {
@@ -747,7 +756,7 @@ fn debug_ui_spec() -> &'static str {
     SPEC.get_or_init(|| std::env::var("PLAYER_UI").unwrap_or_default())
 }
 
-/// `PLAYER_UI=controls,menu,stats,seek:0.4`: forced interface states, to check
+/// `PLAYER_UI=controls,menu,stats,help,seek:0.4`: forced interface states, to check
 /// the rendering with screenshots (without a mouse).
 fn debug_ui(flag: &str) -> bool {
     debug_ui_spec().split(',').any(|p| p == flag)

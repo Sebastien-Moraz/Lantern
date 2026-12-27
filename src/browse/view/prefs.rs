@@ -1,16 +1,19 @@
 //! Preferences: appearance (accent colour), playback defaults,
-//! interface, server. Choices are saved immediately.
+//! interface, keyboard shortcuts, server. Choices are saved immediately.
 
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Stateful, div, prelude::*, px};
 
 use super::{PAD_BOTTOM, PAD_TOP, PAD_X, discreet, page_title, secondary, section_title};
 use crate::browse::{Browser, UpdateStatus};
 use crate::icons::Icon;
 use crate::jellyfin::Quality;
+use crate::keys::{self, Category, Shortcut};
 use crate::prefs::{self, ACCENTS, AudioLang, HIDE_DELAYS, StartPage, SubPref};
 use crate::shaders;
-use crate::ui::theme::{ERR, LINE, OK, S1, T2, accent, c};
-use crate::ui::widgets::{Btn, button, chip, count_badge, icon, overline, progress, segment, segmented, toggle};
+use crate::ui::theme::{ERR, LINE, OK, S1, T2, WARN, accent, c};
+use crate::ui::widgets::{
+    Btn, button, chip, count_badge, icon, icon_button, key_badge, overline, progress, segment, segmented, toggle,
+};
 use crate::update::{self, Check};
 
 /// Default qualities offered (`None`: original).
@@ -141,6 +144,81 @@ impl Browser {
             controls,
             true,
         ))
+    }
+
+    /// Keyboard shortcuts by category: a click on one waits for its new key.
+    fn shortcuts_card(&self, table: &keys::Table, cx: &mut Context<Self>) -> Div {
+        let mut list = card();
+        for (i, category) in Category::ALL.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .px(px(22.))
+                    .pt(px(16.))
+                    .pb(px(6.))
+                    .when(i > 0, |d| d.border_t_1().border_color(c(LINE)))
+                    .child(overline(category.label(), c(T2))),
+            );
+            for s in Shortcut::ALL.into_iter().filter(|s| s.category() == category) {
+                list = list.child(self.shortcut_row(s, table, cx));
+            }
+        }
+        list.pb(px(8.))
+    }
+
+    fn shortcut_row(&self, s: Shortcut, table: &keys::Table, cx: &mut Context<Self>) -> Stateful<Div> {
+        let capturing = self.capturing.as_ref().is_some_and(|(c, _)| *c == s);
+        let note = self.shortcut_note.as_ref().filter(|(n, _)| *n == s).map(|(_, text)| text.clone());
+        let assigned = &table[&s];
+        div()
+            .id(SharedString::from(format!("key-{}", s.key())))
+            .min_h(px(44.))
+            .px(px(22.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|d| d.bg(gpui::white().opacity(0.04)))
+            // `TextInput`: the shortcuts are off, the key reaches `on_capture_key`
+            .when(capturing, |d| {
+                d.key_context("TextInput")
+                    .track_focus(&self.capture_focus)
+                    .on_key_down(cx.listener(Self::on_capture_key))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.capture_shortcut(s, window, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(s.label()))
+                    .children(note.map(|n| div().text_size(px(12.)).text_color(c(WARN)).child(n))),
+            )
+            .map(|d| {
+                if capturing {
+                    d.child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(accent())
+                            .child("Appuie sur une touche… (Échap pour annuler)"),
+                    )
+                } else if assigned.is_empty() {
+                    d.child(div().text_size(px(13.)).text_color(discreet()).child("Aucune touche"))
+                } else {
+                    d.children(assigned.iter().map(|k| key_badge(keys::format(k))))
+                }
+            })
+            // (same width with or without the button: the keys stay aligned)
+            .child(div().size(px(36.)).flex_none().when(keys::is_customized(table, s), |d| {
+                d.child(
+                    icon_button(SharedString::from(format!("key-reset-{}", s.key())), Icon::Retry, false)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.reset_shortcuts(Some(s), window, cx)
+                        })),
+                )
+            }))
     }
 
     pub(super) fn prefs_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -334,6 +412,32 @@ impl Browser {
                 false,
             ));
 
+        // ------------------------------------------------------------ keyboard shortcuts
+        let table = keys::table(&p.shortcuts);
+        let customized = Shortcut::ALL.into_iter().any(|s| keys::is_customized(&table, s));
+        let shortcuts = self.shortcuts_card(&table, cx);
+        let shortcuts_title = div()
+            .mt_8()
+            .mb_3()
+            .min_h(px(40.))
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div().flex_1().min_w_0().child(section_title("Raccourcis clavier")).child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(T2))
+                        .child("Clique sur un raccourci, puis appuie sur sa nouvelle touche."),
+                ),
+            )
+            .when(customized, |d| {
+                d.child(
+                    button("keys-reset", Btn::Ghost, Some(Icon::Retry), "Rétablir les raccourcis")
+                        .on_click(cx.listener(|this, _, window, cx| this.reset_shortcuts(None, window, cx))),
+                )
+            });
+
         // ------------------------------------------------------------ server
         let connected = self.client.is_some();
         let online = connected && self.home.error.is_none();
@@ -438,6 +542,8 @@ impl Browser {
                     .child(sound)
                     .child(div().mt_8().mb_3().child(section_title("Interface")))
                     .child(interface)
+                    .child(shortcuts_title)
+                    .child(shortcuts)
                     .child(div().mt_8().mb_3().child(section_title("Serveur et comptes")))
                     .child(server)
                     .child(div().mt_8().mb_3().child(section_title("À propos")))

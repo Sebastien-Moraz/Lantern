@@ -54,6 +54,7 @@ pub enum Icon {
     Wand,
     Hd,
     Chapters,
+    Keyboard,
     Spinner,
 }
 
@@ -141,6 +142,9 @@ impl Icon {
                 r##"<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 9.5v5M10.5 9.5v5M7 12h3.5M13.5 9.5v5h1.5a2.5 2.5 0 0 0 0-5z"/>"##
             }
             Icon::Chapters => r##"<path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/>"##,
+            Icon::Keyboard => {
+                r##"<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01M8 14h8"/>"##
+            }
             Icon::Spinner => r##"<circle cx="12" cy="12" r="9" stroke-width="2.5" stroke-dasharray="38 100"/>"##,
         };
         format!(
@@ -148,7 +152,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 44] = [
+    pub const ALL: [Icon; 45] = [
         Icon::Home,
         Icon::Logo,
         Icon::Search,
@@ -192,6 +196,7 @@ impl Icon {
         Icon::Wand,
         Icon::Hd,
         Icon::Chapters,
+        Icon::Keyboard,
         Icon::Spinner,
     ];
 }

@@ -23,6 +23,7 @@ actions!(
         CloseMedia,
         Quit,
         ToggleStats,
+        ShowHelp,
     ]
 );
 
@@ -217,7 +218,10 @@ impl Player {
     }
 
     pub(super) fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.st.idle && !window.is_fullscreen() {
+        if self.show_help {
+            self.show_help = false;
+            cx.notify();
+        } else if self.st.idle && !window.is_fullscreen() {
             // catalogue: previous page
             self.browser.update(cx, |b, cx| b.back(cx));
         } else if self.menu != Menu::Closed {
@@ -288,6 +292,13 @@ impl Player {
             self.stat_sample = None;
             self.update_stats(window);
         }
+        cx.notify();
+    }
+
+    /// Opens or closes the list of keyboard shortcuts.
+    pub(super) fn toggle_help(&mut self, _: &ShowHelp, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_help = !self.show_help;
+        self.menu = Menu::Closed;
         cx.notify();
     }
 

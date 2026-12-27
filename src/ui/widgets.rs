@@ -150,6 +150,27 @@ pub fn tag(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
+/// Key of a keyboard shortcut.
+pub fn key_badge(label: impl Into<SharedString>) -> Div {
+    div()
+        .h(px(26.))
+        .min_w(px(28.))
+        .px_2()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(c(S3))
+        .border_1()
+        .border_color(c(LINE))
+        .text_color(c(T1))
+        .text_size(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
 /// Toggle (preferences).
 pub fn toggle(id: impl Into<gpui::ElementId>, on: bool) -> Stateful<Div> {
     let a = accent();
