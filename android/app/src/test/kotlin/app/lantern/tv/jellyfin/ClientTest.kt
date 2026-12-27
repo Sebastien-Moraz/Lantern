@@ -46,6 +46,19 @@ class ClientTest {
     }
 
     @Test
+    fun `capabilities offer remote control of videos`() = runBlocking {
+        answer("", 204)
+        client.reportCapabilities()
+        val request = server.takeRequest()
+        assertEquals("POST /Sessions/Capabilities/Full", "${request.method} ${request.target}")
+        assertEquals(
+            """{"PlayableMediaTypes":["Video"],"SupportedCommands":["PlayState","Play","PlayNext"],""" +
+                """"SupportsMediaControl":true,"SupportsPersistentIdentifier":true}""",
+            request.body!!.utf8(),
+        )
+    }
+
+    @Test
     fun `a refused token is told apart from other errors`() = runBlocking {
         for ((code, unauthorized) in listOf(401 to true, 500 to false)) {
             answer("oops", code)

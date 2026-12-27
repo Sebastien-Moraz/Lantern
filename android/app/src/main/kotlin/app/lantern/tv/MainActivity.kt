@@ -113,7 +113,7 @@ private fun Root() {
     // server tells, while the app is on screen; every minute while it cannot tell
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val client = App.client
-    val live = remember(client) { Live(client) }
+    val live = remember(client) { Live(client, App::onRemote) }
     LaunchedEffect(client.session.userId, client.session.server, catalogueVersion) { App.refreshAvatar() }
     DisposableEffect(live, lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->

@@ -33,6 +33,8 @@ fn replace_block(items: &mut [Item], start: usize, fresh: Vec<Item>) -> bool {
 pub enum BrowseEvent {
     /// Play `item` starting at `start` seconds.
     Play { item: Box<Item>, start: f64 },
+    /// Command of another Jellyfin client (remote control).
+    Remote(crate::jellyfin::live::RemoteCommand),
     /// Play a local file or a URL ("Local files" page).
     PlayLocal(String),
     /// Preferences: default quality (`None`: original).
@@ -689,11 +691,15 @@ impl Browser {
     /// Follows the server's news: the catalogue catches up as soon as something changes
     /// there (once no video plays: `idle`). Returns `true` when the news do not arrive
     /// (not connected): the catalogue is then polled every minute.
+    /// The commands of other clients, received the same way, are passed on to the player.
     pub fn follow_server(&mut self, idle: bool, cx: &mut Context<Self>) -> bool {
         let Some(live) = &self.live else { return true };
         let polled = !live.connected();
         if live.take_changed() {
             self.live_pending = true;
+        }
+        for command in live.take_commands() {
+            cx.emit(BrowseEvent::Remote(command));
         }
         // (`refresh` takes one every 5 s at most: a burst of news gives one or two)
         if self.live_pending && idle && self.refreshed_at.elapsed() >= std::time::Duration::from_secs(5) {

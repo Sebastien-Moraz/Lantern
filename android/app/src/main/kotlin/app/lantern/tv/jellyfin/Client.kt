@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
@@ -550,6 +551,17 @@ class Client(val session: Session) {
     suspend fun reportStart(r: PlaybackReport) = report("/Sessions/Playing", r)
     suspend fun reportProgress(r: PlaybackReport) = report("/Sessions/Playing/Progress", r)
     suspend fun reportStopped(r: PlaybackReport) = report("/Sessions/Playing/Stopped", r)
+
+    /** Tells the server this session can be driven from another client ("Lire sur…"). */
+    suspend fun reportCapabilities() {
+        val body = buildJsonObject {
+            putJsonArray("PlayableMediaTypes") { add("Video") }
+            putJsonArray("SupportedCommands") { listOf("PlayState", "Play", "PlayNext").forEach { add(it) } }
+            put("SupportsMediaControl", true)
+            put("SupportsPersistentIdentifier", true)
+        }
+        call("POST", "/Sessions/Capabilities/Full", body = body.toString())
+    }
 
     private suspend fun report(path: String, r: PlaybackReport) {
         call("POST", path, body = JSON.encodeToString(PlaybackReport.serializer(), r))

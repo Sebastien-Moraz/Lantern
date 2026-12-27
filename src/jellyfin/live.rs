@@ -1,35 +1,53 @@
 //! Server news: Jellyfin's WebSocket (`/socket`) tells as soon as the library changes
 //! (new series, episodes) or the user's data does (watched marks, resume points, from
 //! this device or another one). The catalogue then catches up at once instead of at the
-//! next minute.
+//! next minute. It also brings the commands of another Jellyfin client (web, phone) that
+//! drives this one: see `RemoteCommand`.
 //!
 //! A small WebSocket client of its own, on the TLS already used by `ureq`: one text
 //! message from time to time does not justify another library. It runs in its own
-//! thread, connects again after a cut, and only raises flags read by the interface.
+//! thread, connects again after a cut, and only raises flags and queues commands, both read by
+//! the interface.
 
-use super::Session;
+use super::{Client, Session, TICKS_PER_SEC};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Messages that change what the catalogue shows.
 const CHANGES: &[&str] = &["LibraryChanged", "UserDataChanged"];
 
+/// What another Jellyfin client asks this one to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteCommand {
+    PlayPause,
+    Pause,
+    Unpause,
+    Stop,
+    /// Position in seconds.
+    Seek(f64),
+    NextTrack,
+    /// Plays an item of the server from `start_secs`.
+    Play {
+        item_id: String,
+        start_secs: f64,
+    },
+}
+
 pub struct Live {
     stop: Arc<AtomicBool>,
     changed: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
+    commands: mpsc::Receiver<RemoteCommand>,
 }
 
 impl Live {
     pub fn start(session: &Session) -> Live {
-        let live = Live {
-            stop: Arc::default(),
-            changed: Arc::default(),
-            connected: Arc::default(),
-        };
+        let (sender, commands) = mpsc::channel();
+        let live = Live { stop: Arc::default(), changed: Arc::default(), connected: Arc::default(), commands };
         let (stop, changed, connected) = (live.stop.clone(), live.changed.clone(), live.connected.clone());
         let session = session.clone();
         let _ = std::thread::Builder::new().name("jellyfin-live".into()).spawn(move || {
@@ -38,7 +56,7 @@ impl Live {
             while !stop.load(Ordering::Relaxed) {
                 let began = Instant::now();
                 // (the reason of a cut does not matter: polling covers until the next connection)
-                let _ = listen(&session, again, &stop, &changed, &connected);
+                let _ = listen(&session, again, &stop, &changed, &connected, &sender);
                 again |= connected.swap(false, Ordering::Relaxed);
                 // (a connection that held a while: the next attempt comes quickly)
                 if began.elapsed() > Duration::from_secs(60) {
@@ -59,6 +77,11 @@ impl Live {
         self.changed.swap(false, Ordering::Relaxed)
     }
 
+    /// Commands received since the last call, in their order.
+    pub fn take_commands(&self) -> Vec<RemoteCommand> {
+        self.commands.try_iter().collect()
+    }
+
     /// Connected: the server's news arrive (otherwise the catalogue is polled).
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
@@ -76,7 +99,14 @@ impl<T: Read + Write> Stream for T {}
 
 /// One connection, until it is cut or `stop` is raised.
 /// `again`: a connection held before this one (what changed in between is unknown).
-fn listen(session: &Session, again: bool, stop: &AtomicBool, changed: &AtomicBool, connected: &AtomicBool) -> Result<(), String> {
+fn listen(
+    session: &Session,
+    again: bool,
+    stop: &AtomicBool,
+    changed: &AtomicBool,
+    connected: &AtomicBool,
+    commands: &mpsc::Sender<RemoteCommand>,
+) -> Result<(), String> {
     let (tls, rest) = if let Some(r) = session.server.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = session.server.strip_prefix("http://") {
@@ -147,6 +177,14 @@ fn listen(session: &Session, again: bool, stop: &AtomicBool, changed: &AtomicBoo
     if again {
         changed.store(true, Ordering::Relaxed);
     }
+    // the server now offers this session as a playback target. At each connection: it may
+    // have restarted. In a thread of its own: the socket is read meanwhile.
+    let client = Client::new(session.clone());
+    let _ = std::thread::Builder::new().name("jellyfin-capabilities".into()).spawn(move || {
+        if let Err(e) = client.report_capabilities() {
+            eprintln!("Jellyfin: {e}");
+        }
+    });
 
     let mut keep_alive = Duration::from_secs(30);
     let mut last_sent = Instant::now();
@@ -164,7 +202,7 @@ fn listen(session: &Session, again: bool, stop: &AtomicBool, changed: &AtomicBoo
                 0x0..=0x2 => {
                     message.extend_from_slice(&payload);
                     if fin {
-                        if let Some(every) = handle(&message, changed) {
+                        if let Some(every) = handle(&message, changed, commands) {
                             keep_alive = every;
                         }
                         message.clear();
@@ -182,7 +220,7 @@ fn listen(session: &Session, again: bool, stop: &AtomicBool, changed: &AtomicBoo
 }
 
 /// A message of the server; returns the keep-alive interval when it gives one.
-fn handle(message: &[u8], changed: &AtomicBool) -> Option<Duration> {
+fn handle(message: &[u8], changed: &AtomicBool, commands: &mpsc::Sender<RemoteCommand>) -> Option<Duration> {
     #[derive(serde::Deserialize)]
     struct Message {
         #[serde(rename = "MessageType")]
@@ -194,8 +232,39 @@ fn handle(message: &[u8], changed: &AtomicBool) -> Option<Duration> {
     if CHANGES.contains(&m.kind.as_str()) {
         changed.store(true, Ordering::Relaxed);
     }
+    if let Some(command) = remote_command(&m.kind, &m.data) {
+        let _ = commands.send(command);
+    }
     // "ForceKeepAlive": the server drops the connection after `Data` seconds of silence
     (m.kind == "ForceKeepAlive").then(|| Duration::from_secs((m.data.as_u64().unwrap_or(60) / 2).max(5)))
+}
+
+/// The command carried by a message, `None` if it holds none that Lantern follows.
+fn remote_command(kind: &str, data: &serde_json::Value) -> Option<RemoteCommand> {
+    let secs = |name: &str| data[name].as_i64().map(|t| (t as f64 / TICKS_PER_SEC).max(0.));
+    match kind {
+        "Playstate" => Some(match data["Command"].as_str()? {
+            "PlayPause" => RemoteCommand::PlayPause,
+            "Pause" => RemoteCommand::Pause,
+            "Unpause" => RemoteCommand::Unpause,
+            "Stop" => RemoteCommand::Stop,
+            "NextTrack" => RemoteCommand::NextTrack,
+            "Seek" => RemoteCommand::Seek(secs("SeekPositionTicks")?),
+            _ => return None,
+        }),
+        // (no queue here: "PlayNext" and "PlayLast" are left out)
+        "Play" if data["PlayCommand"] == "PlayNow" => {
+            let ids = data["ItemIds"].as_array()?;
+            // a list may be sent whole, with the place to start from
+            let index = data["StartIndex"].as_u64().unwrap_or(0) as usize;
+            Some(RemoteCommand::Play {
+                item_id: ids.get(index).or(ids.first())?.as_str()?.to_string(),
+                // (clients leave the position out to play from the beginning)
+                start_secs: secs("StartPositionTicks").unwrap_or(0.),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Reads what arrived (nothing in half a second is not an error).
@@ -306,10 +375,60 @@ mod tests {
     #[test]
     fn keep_alive_and_changes() {
         let changed = AtomicBool::new(false);
-        assert_eq!(handle(br#"{"MessageType":"ForceKeepAlive","Data":60}"#, &changed), Some(Duration::from_secs(30)));
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(handle(br#"{"MessageType":"ForceKeepAlive","Data":60}"#, &changed, &tx), Some(Duration::from_secs(30)));
         assert!(!changed.load(Ordering::Relaxed));
-        handle(br#"{"MessageType":"UserDataChanged","Data":{}}"#, &changed);
+        handle(br#"{"MessageType":"UserDataChanged","Data":{}}"#, &changed, &tx);
         assert!(changed.load(Ordering::Relaxed));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The commands a message gives; it must not pass for a change of the catalogue.
+    fn commands(message: &str) -> Vec<RemoteCommand> {
+        let changed = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(handle(message.as_bytes(), &changed, &tx), None);
+        assert!(!changed.load(Ordering::Relaxed));
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn playstate_commands() {
+        for (name, expected) in [
+            ("PlayPause", RemoteCommand::PlayPause),
+            ("Pause", RemoteCommand::Pause),
+            ("Unpause", RemoteCommand::Unpause),
+            ("Stop", RemoteCommand::Stop),
+            ("NextTrack", RemoteCommand::NextTrack),
+        ] {
+            let message = format!(r#"{{"MessageType":"Playstate","Data":{{"Command":"{name}"}}}}"#);
+            assert_eq!(commands(&message), [expected]);
+        }
+        assert_eq!(
+            commands(r#"{"MessageType":"Playstate","Data":{"Command":"Seek","SeekPositionTicks":905000000}}"#),
+            [RemoteCommand::Seek(90.5)]
+        );
+        // no position, unknown command, no data
+        assert_eq!(commands(r#"{"MessageType":"Playstate","Data":{"Command":"Seek"}}"#), []);
+        assert_eq!(commands(r#"{"MessageType":"Playstate","Data":{"Command":"Rewind"}}"#), []);
+        assert_eq!(commands(r#"{"MessageType":"Playstate"}"#), []);
+    }
+
+    #[test]
+    fn play_command() {
+        let play = |id: &str, start_secs| [RemoteCommand::Play { item_id: id.into(), start_secs }];
+        assert_eq!(
+            commands(
+                r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":["a","b"],"StartPositionTicks":600000000}}"#
+            ),
+            play("a", 60.)
+        );
+        assert_eq!(
+            commands(r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":["a","b"],"StartIndex":1}}"#),
+            play("b", 0.)
+        );
+        assert_eq!(commands(r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":[]}}"#), []);
+        assert_eq!(commands(r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayLast","ItemIds":["a"]}}"#), []);
     }
 }
 

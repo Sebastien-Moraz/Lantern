@@ -620,9 +620,24 @@ impl Client {
         self.post("/Sessions/Playing/Stopped", Some(&serde_json::to_value(r).unwrap()))
     }
 
+    /// Tells the server this session can be driven from another client ("Lire sur…").
+    pub fn report_capabilities(&self) -> Result<()> {
+        self.post("/Sessions/Capabilities/Full", Some(&capabilities_body()))
+    }
+
     pub fn new_play_session_id() -> String {
         random_id()
     }
+}
+
+/// Body of `Client::report_capabilities`.
+fn capabilities_body() -> serde_json::Value {
+    json!({
+        "PlayableMediaTypes": ["Video"],
+        "SupportedCommands": ["PlayState", "Play", "PlayNext"],
+        "SupportsMediaControl": true,
+        "SupportsPersistentIdentifier": true,
+    })
 }
 
 /// Body of the `PlaybackInfo` request for a transcoded stream (see `Client::transcode_info`).
@@ -738,6 +753,15 @@ mod tests {
         // a session saved before avatars
         let old = r#"{"server":"s","server_name":"n","user_id":"u","user_name":"n","token":"t","device_id":"d"}"#;
         assert_eq!(serde_json::from_str::<Session>(old).unwrap().primary_image_tag, None);
+    }
+
+    #[test]
+    fn capabilities_offer_remote_control_of_videos() {
+        let body = capabilities_body();
+        assert_eq!(body["PlayableMediaTypes"], json!(["Video"]));
+        assert_eq!(body["SupportedCommands"], json!(["PlayState", "Play", "PlayNext"]));
+        assert_eq!(body["SupportsMediaControl"], true);
+        assert_eq!(body["SupportsPersistentIdentifier"], true);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // series, episodes) or the user's data does (watched marks, resume points, from this
 // device or another one). The catalogue then catches up at once instead of at the next
 // minute, which stays as a fallback while the connection is down.
+// It also brings the commands of another Jellyfin client (web, phone) that drives this one.
 
 package app.lantern.tv.jellyfin
 
@@ -11,7 +12,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -24,7 +33,47 @@ import java.util.concurrent.TimeUnit
 /** Messages that change what the catalogue shows. */
 private val CHANGES = setOf("LibraryChanged", "UserDataChanged")
 
-class Live(private val client: Client) {
+/** What another Jellyfin client asks this one to do. */
+sealed interface RemoteCommand {
+    data object PlayPause : RemoteCommand
+    data object Pause : RemoteCommand
+    data object Unpause : RemoteCommand
+    data object Stop : RemoteCommand
+    data object NextTrack : RemoteCommand
+    data class Seek(val secs: Double) : RemoteCommand
+    data class Play(val itemId: String, val startSecs: Double) : RemoteCommand
+}
+
+/** The command carried by a message of the server, `null` if it holds none that Lantern follows. */
+internal fun remoteCommand(message: JsonObject): RemoteCommand? {
+    val data = message["Data"] as? JsonObject ?: return null
+    fun text(name: String) = (data[name] as? JsonPrimitive)?.contentOrNull
+    fun secs(name: String) = text(name)?.toLongOrNull()?.let { (it / TICKS_PER_SEC).coerceAtLeast(0.0) }
+    return when ((message["MessageType"] as? JsonPrimitive)?.contentOrNull) {
+        "Playstate" -> when (text("Command")) {
+            "PlayPause" -> RemoteCommand.PlayPause
+            "Pause" -> RemoteCommand.Pause
+            "Unpause" -> RemoteCommand.Unpause
+            "Stop" -> RemoteCommand.Stop
+            "NextTrack" -> RemoteCommand.NextTrack
+            "Seek" -> secs("SeekPositionTicks")?.let { RemoteCommand.Seek(it) }
+            else -> null
+        }
+        "Play" -> {
+            // (no queue here: "PlayNext" and "PlayLast" are left out)
+            if (text("PlayCommand") != "PlayNow") return null
+            val ids = data["ItemIds"] as? JsonArray ?: return null
+            // a list may be sent whole, with the place to start from
+            val id = ids.getOrNull(text("StartIndex")?.toIntOrNull() ?: 0) ?: ids.firstOrNull()
+            // (clients leave the position out to play from the beginning)
+            (id as? JsonPrimitive)?.contentOrNull?.let { RemoteCommand.Play(it, secs("StartPositionTicks") ?: 0.0) }
+        }
+        else -> null
+    }
+}
+
+/** `onCommand`: called on the main thread with the commands of other clients. */
+class Live(private val client: Client, private val onCommand: (RemoteCommand) -> Unit) {
     /** Counts the news of the server (read by the interface). */
     var changes by mutableIntStateOf(0)
         private set
@@ -33,6 +82,7 @@ class Live(private val client: Client) {
     var connected by mutableStateOf(false)
         private set
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
     private val socketHttp = http.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
     private var socket: WebSocket? = null
@@ -80,6 +130,9 @@ class Live(private val client: Client) {
                     if (socket !== webSocket) return@post
                     connected = true
                     if (app.lantern.tv.BuildConfig.DEBUG) android.util.Log.d("LanternLive", "connected")
+                    // the server now offers this session as a playback target (at each
+                    // connection: it may have restarted)
+                    scope.launch { runCatching { client.reportCapabilities() } }
                     if (heldBefore) changes++
                     heldBefore = true
                     main.removeCallbacks(sendKeepAlive)
@@ -91,8 +144,10 @@ class Live(private val client: Client) {
                 val message = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
                 val kind = message["MessageType"]?.jsonPrimitive?.content
                 if (app.lantern.tv.BuildConfig.DEBUG) android.util.Log.d("LanternLive", "message $kind")
+                val command = remoteCommand(message)
                 main.post {
                     if (socket !== webSocket) return@post
+                    command?.let(onCommand)
                     when (kind) {
                         in CHANGES -> changes++
                         // the server drops the connection after `Data` seconds of silence

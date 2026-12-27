@@ -1,6 +1,7 @@
 //! Player commands: keyboard shortcuts, mouse, menus.
 
 use super::*;
+use crate::jellyfin::live::RemoteCommand;
 
 actions!(
     player,
@@ -70,6 +71,42 @@ impl Player {
             self.st.paused = !self.st.paused;
             let f = if self.st.paused { Flash::Pause } else { Flash::Play };
             self.flash(f, cx);
+        }
+    }
+
+    /// Command of another Jellyfin client (web, phone) driving this one.
+    pub(super) fn remote_command(&mut self, command: &RemoteCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            RemoteCommand::Play { item_id, start_secs } => {
+                let item = crate::jellyfin::Item { id: item_id.clone(), ..Default::default() };
+                self.play_jellyfin(item, *start_secs, window, cx);
+            }
+            // (even idle: gives up a playback being prepared)
+            RemoteCommand::Stop => self.close_media(&CloseMedia, window, cx),
+            _ if self.st.idle => {}
+            RemoteCommand::PlayPause => self.play_pause(&PlayPause, window, cx),
+            RemoteCommand::Pause => self.set_paused(true, cx),
+            RemoteCommand::Unpause => self.set_paused(false, cx),
+            RemoteCommand::Seek(secs) => {
+                if let Some(m) = &self.mpv {
+                    let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute"]);
+                    self.poke(cx);
+                }
+            }
+            RemoteCommand::NextTrack => {
+                if let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
+                    self.play_next_episode(next, false, window, cx);
+                }
+            }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        let Some(m) = &self.mpv else { return };
+        m.set_flag("pause", paused);
+        if self.st.paused != paused {
+            self.st.paused = paused;
+            self.flash(if paused { Flash::Pause } else { Flash::Play }, cx);
         }
     }
 

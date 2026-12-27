@@ -13,7 +13,8 @@ Liste des fonctionnalités manquantes identifiées pour Lantern (ordinateur et A
   - recherche par acteur / réalisateur depuis la barre de recherche ;
   - tri par note, durée ou aléatoire ;
   - filtres par année, note, résolution / HDR et sélection de plusieurs genres simultanément.
-- **SyncPlay et contrôle à distance** : lecture synchronisée à plusieurs et pilotage de la session depuis un autre client Jellyfin.
+- **SyncPlay** : lecture synchronisée à plusieurs.
+- **File d'attente à distance** : « Lire ensuite » et « Ajouter à la file » depuis un autre client Jellyfin (la lecture immédiate et les commandes de lecture sont déjà prises en charge).
 - **Téléchargement / mode hors-ligne** : mise en cache locale de films ou d'épisodes.
 - **Autres types de bibliothèques Jellyfin** : musique, TV en direct / DVR, photos, livres / livres audio.
 - **Avatars utilisateurs** : afficher les images de profil Jellyfin à la place des simples initiales.

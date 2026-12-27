@@ -101,6 +101,7 @@ import app.lantern.tv.jellyfin.MediaSource
 import app.lantern.tv.jellyfin.MediaStream
 import app.lantern.tv.jellyfin.PlaybackReport
 import app.lantern.tv.jellyfin.QUALITIES
+import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.TICKS_PER_SEC
 import app.lantern.tv.jellyfin.Tracks
@@ -406,7 +407,8 @@ fun Player(screen: PlayerScreen) {
         leaving = true
         App.scope.launch {
             mpv.letGo()
-            App.back()
+            // (another playback may have taken its place meanwhile: it stays)
+            if (App.stack.lastOrNull() === screen) App.back()
         }
     }
 
@@ -607,6 +609,29 @@ fun Player(screen: PlayerScreen) {
         if (controls) return@LaunchedEffect
         delay(8000)
         skipFresh = false
+    }
+
+    // commands of another Jellyfin client (web, phone) driving this one
+    LaunchedEffect(Unit) {
+        App.remoteCommands.collect { command ->
+            if (leaving) return@collect
+            when (command) {
+                RemoteCommand.PlayPause -> mpv.pause(!mpv.paused)
+                RemoteCommand.Pause -> mpv.pause(true)
+                RemoteCommand.Unpause -> mpv.pause(false)
+                RemoteCommand.Stop -> leave()
+                RemoteCommand.NextTrack -> playback?.next?.let { play(it.id, null) }
+                is RemoteCommand.Seek -> if (mpv.loaded) {
+                    // (takes the place of a position being chosen with left/right)
+                    seekTarget = null
+                    mpv.seekTo(if (mpv.duration > 0) command.secs.coerceAtMost((mpv.duration - 1).coerceAtLeast(0.0)) else command.secs)
+                    seekPulse++
+                }
+                is RemoteCommand.Play -> {} // (see `App.onRemote`)
+            }
+            activity++
+            controls = true
+        }
     }
 
     /** Keys while the video itself has the focus (no button, no menu). */

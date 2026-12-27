@@ -16,6 +16,7 @@ import app.lantern.tv.jellyfin.JSON
 import app.lantern.tv.jellyfin.PendingStop
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
+import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Session
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.jellyfin.sameAccount
@@ -26,6 +27,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 
 class LanternApp : Application() {
@@ -326,11 +329,24 @@ object App {
         }
     }
 
-    /** Plays a title chosen on the TV's home screen, in place of what was playing. */
-    fun playFromTv(itemId: String) {
+    private val remote = MutableSharedFlow<RemoteCommand>(extraBufferCapacity = 16)
+
+    /** Commands of another Jellyfin client for the playback on screen (followed by `Player`). */
+    val remoteCommands = remote.asSharedFlow()
+
+    /** A command of another Jellyfin client; without a playback, only `Play` does something. */
+    fun onRemote(command: RemoteCommand) {
+        if (command is RemoteCommand.Play) playFromTv(command.itemId, command.startSecs) else remote.tryEmit(command)
+    }
+
+    /**
+     * Plays a title chosen on the TV's home screen or from another Jellyfin client, in place
+     * of what was playing. `startSecs`: see `PlayerScreen.start`.
+     */
+    fun playFromTv(itemId: String, startSecs: Double? = null) {
         if (!client.session.loggedIn) return
         while (stack.lastOrNull() is PlayerScreen) stack.removeAt(stack.lastIndex)
-        open(PlayerScreen(itemId, null))
+        open(PlayerScreen(itemId, startSecs))
     }
 
     fun open(screen: Screen) {

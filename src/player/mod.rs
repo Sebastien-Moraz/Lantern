@@ -276,6 +276,7 @@ impl Player {
             crate::browse::BrowseEvent::Play { item, start } => {
                 this.play_jellyfin((**item).clone(), *start, window, cx)
             }
+            crate::browse::BrowseEvent::Remote(command) => this.remote_command(command, window, cx),
             crate::browse::BrowseEvent::PlayLocal(source) => {
                 // relative path (drag and drop, clipboard) → absolute
                 let source = if crate::recent::is_url(source) {

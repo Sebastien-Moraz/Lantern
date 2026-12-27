@@ -21,6 +21,7 @@ L'interface est en français. L'application pour ordinateur lit aussi les fichie
 - Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
 - Choix de la langue et des sous-titres, réglages du son (dialogues, mode nuit, volume).
 - Aperçus sur la barre de progression, saut des génériques, épisode suivant.
+- Pilotage à distance depuis Jellyfin Web ou l'application mobile : lancer un titre, pause, avance, arrêt, épisode suivant.
 - Sur ordinateur : agrandissement de l'image par shaders (Anime4K, FSRCNNX), réglable par catégorie.
 
 Les bandes-annonces s'ouvrent dans YouTube : le navigateur sur ordinateur, l'application YouTube sur la TV.

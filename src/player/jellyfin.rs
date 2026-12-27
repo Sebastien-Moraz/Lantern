@@ -391,7 +391,10 @@ impl Player {
     /// re-read first (file, tracks), then the stream is prepared (transcoding if needed).
     pub(super) fn play_jellyfin(&mut self, item: Item, start: f64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
-        self.osd(format!("Chargement de « {} »…", item.name), cx);
+        // (asked for by its id alone: the name is not known yet)
+        let loading =
+            if item.name.is_empty() { "Chargement…".into() } else { format!("Chargement de « {} »…", item.name) };
+        self.osd(loading, cx);
         // one episode after another: no catalogue in between
         self.preparing = self.jellyfin.is_some();
         self.play_seq += 1;
