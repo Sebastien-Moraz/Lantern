@@ -37,6 +37,7 @@ import app.lantern.tv.jellyfin.PublicInfo
 import app.lantern.tv.jellyfin.discoverServers
 import app.lantern.tv.jellyfin.forNewAccount
 import app.lantern.tv.jellyfin.normalizeServer
+import app.lantern.tv.tr
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -84,7 +85,7 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
             try {
                 onReached(client to client.publicInfo())
             } catch (e: JellyfinException) {
-                error = "Connexion impossible : ${e.message}"
+                error = tr("Connexion impossible : ${e.message}", "Could not connect: ${e.message}")
             }
             busy = false
         }
@@ -106,7 +107,7 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
     }
 
     if (saved.isNotEmpty()) {
-        Txt("Comptes déjà connectés", size = 16.sp, color = T2)
+        Txt(tr("Comptes déjà connectés", "Accounts already signed in"), size = 16.sp, color = T2)
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             saved.take(4).forEachIndexed { i, s ->
@@ -115,13 +116,13 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
         }
         Spacer(Modifier.height(26.dp))
     }
-    Txt(if (adding) "Ajouter un compte" else "Connexion à ton serveur Jellyfin", size = 16.sp, color = T2)
+    Txt(if (adding) tr("Ajouter un compte", "Add an account") else tr("Connexion à ton serveur Jellyfin", "Connect to your Jellyfin server"), size = 16.sp, color = T2)
     Spacer(Modifier.height(22.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Field(address, { address = it }, "Adresse (ex. 192.168.1.10:8096)", Modifier.weight(1f).focusRequester(first), url = true) {
+        Field(address, { address = it }, tr("Adresse (ex. 192.168.1.10:8096)", "Address (e.g. 192.168.1.10:8096)"), Modifier.weight(1f).focusRequester(first), url = true) {
             connect(address)
         }
-        PillButton(if (busy) "Connexion…" else "Continuer", { connect(address) }, primary = true)
+        PillButton(if (busy) tr("Connexion…", "Connecting…") else tr("Continuer", "Continue"), { connect(address) }, primary = true)
     }
     error?.let {
         Spacer(Modifier.height(10.dp))
@@ -131,9 +132,9 @@ private fun ServerStep(adding: Boolean, onReached: (Pair<Client, PublicInfo>) ->
     val servers = found
     Txt(
         when {
-            servers == null -> "Recherche des serveurs sur le réseau local…"
-            servers.isEmpty() -> "Aucun serveur trouvé sur le réseau local."
-            else -> "Serveurs trouvés sur le réseau local"
+            servers == null -> tr("Recherche des serveurs sur le réseau local…", "Looking for servers on the local network…")
+            servers.isEmpty() -> tr("Aucun serveur trouvé sur le réseau local.", "No server found on the local network.")
+            else -> tr("Serveurs trouvés sur le réseau local", "Servers found on the local network")
         },
         size = 13.sp,
         color = T3,
@@ -187,13 +188,13 @@ private fun SignInStep(client: Client, info: PublicInfo, adding: Boolean) {
             try {
                 App.useClient(client.withAuth(client.loginPassword(user.trim(), password), info.serverName))
             } catch (e: JellyfinException) {
-                error = if (e.unauthorized) "Nom d'utilisateur ou mot de passe incorrect." else "Connexion impossible : ${e.message}"
+                error = if (e.unauthorized) tr("Nom d'utilisateur ou mot de passe incorrect.", "Wrong user name or password.") else tr("Connexion impossible : ${e.message}", "Could not connect: ${e.message}")
             }
             busy = false
         }
     }
 
-    Txt("Serveur « ${info.serverName} » · Jellyfin ${info.version}", size = 16.sp, color = T2)
+    Txt(tr("Serveur « ${info.serverName} » · Jellyfin ${info.version}", "Server “${info.serverName}” · Jellyfin ${info.version}"), size = 16.sp, color = T2)
     Spacer(Modifier.height(22.dp))
     code?.let {
         Column(Modifier.background(S1, RoundedCornerShape(12.dp)).padding(18.dp).width(524.dp)) {
@@ -202,22 +203,22 @@ private fun SignInStep(client: Client, info: PublicInfo, adding: Boolean) {
             Txt(it, size = 40.sp, weight = FontWeight.ExtraBold, color = ACCENT)
             Spacer(Modifier.height(4.dp))
             Txt(
-                "Sur un appareil déjà connecté à Jellyfin : Paramètres → Quick Connect, puis saisis ce code.",
+                tr("Sur un appareil déjà connecté à Jellyfin : Paramètres → Quick Connect, puis saisis ce code.", "On a device already signed in to Jellyfin: Settings → Quick Connect, then enter this code."),
                 size = 13.sp,
                 color = T2,
             )
         }
         Spacer(Modifier.height(22.dp))
-        Txt("Ou avec ton compte", size = 13.sp, color = T3)
+        Txt(tr("Ou avec ton compte", "Or with your account"), size = 13.sp, color = T3)
         Spacer(Modifier.height(10.dp))
     }
-    Field(user, { user = it }, "Nom d'utilisateur")
+    Field(user, { user = it }, tr("Nom d'utilisateur", "User name"))
     Spacer(Modifier.height(10.dp))
-    Field(password, { password = it }, "Mot de passe", password = true) { signIn() }
+    Field(password, { password = it }, tr("Mot de passe", "Password"), password = true) { signIn() }
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         // (takes the first focus: on a field, the on-screen keyboard would hide the code)
-        PillButton(if (busy) "Connexion…" else "Se connecter", { signIn() }, Modifier.focusRequester(first), primary = true)
+        PillButton(if (busy) tr("Connexion…", "Connecting…") else tr("Se connecter", "Sign in"), { signIn() }, Modifier.focusRequester(first), primary = true)
     }
     error?.let {
         Spacer(Modifier.height(10.dp))

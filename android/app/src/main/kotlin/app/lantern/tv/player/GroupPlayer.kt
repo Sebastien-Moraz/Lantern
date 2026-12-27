@@ -19,6 +19,7 @@ import app.lantern.tv.jellyfin.formatUtc
 import app.lantern.tv.jellyfin.sameId
 import app.lantern.tv.jellyfin.syncPlan
 import app.lantern.tv.jellyfin.toTicks
+import app.lantern.tv.tr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
@@ -117,7 +118,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
     private fun CoroutineScope.receive(c: SyncPlayCommand, onStop: () -> Unit) {
         if (c.command == SyncPlayAction.Stop) {
             sync.unfollow()
-            App.say("Lecture arrêtée pour le groupe")
+            App.say(tr("Lecture arrêtée pour le groupe", "Playback stopped for the group"))
             onStop()
             return
         }

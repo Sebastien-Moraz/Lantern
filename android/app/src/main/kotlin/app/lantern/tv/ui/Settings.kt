@@ -50,12 +50,15 @@ import app.lantern.tv.BuildConfig
 import app.lantern.tv.SettingsScreen
 import app.lantern.tv.StartPage
 import app.lantern.tv.SubPref
+import app.lantern.tv.UiLang
 import app.lantern.tv.UpdateCheck
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.QUALITIES
+import app.lantern.tv.langLabel
 import app.lantern.tv.player.PASSTHROUGH_IN_MPV
 import app.lantern.tv.player.Sound
 import app.lantern.tv.player.passthroughFormats
+import app.lantern.tv.tr
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -75,9 +78,9 @@ fun Settings(screen: SettingsScreen) {
             ) {
                 item("title") {
                     Column {
-                        PageTitle(null, "Réglages", null)
+                        PageTitle(null, tr("Réglages", "Settings"), null)
                         Txt(
-                            "Ces choix s'appliquent à chaque nouvelle lecture. Les menus du lecteur ne changent que la vidéo en cours.",
+                            tr("Ces choix s'appliquent à chaque nouvelle lecture. Les menus du lecteur ne changent que la vidéo en cours.", "These choices apply to each new playback. The player's menus only change the current video."),
                             Modifier.padding(bottom = 8.dp),
                             size = 14.sp,
                             color = T2,
@@ -85,9 +88,9 @@ fun Settings(screen: SettingsScreen) {
                     }
                 }
 
-                item("look") { Section("Apparence") }
+                item("look") { Section(tr("Apparence", "Appearance")) }
                 item("accent") {
-                    ChoiceRow("Couleur de l'interface", "Barre d'avancement, bouton principal, sélection et badges.") {
+                    ChoiceRow(tr("Couleur de l'interface", "Interface colour"), tr("Barre d'avancement, bouton principal, sélection et badges.", "Progress bar, main button, selection and badges.")) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             ACCENTS.forEachIndexed { i, rgb ->
                                 Swatch(rgb, rgb == prefs.accent, Modifier.screenFocus(screen, "accent-$i", default = rgb == prefs.accent)) {
@@ -103,114 +106,132 @@ fun Settings(screen: SettingsScreen) {
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Txt("Aperçu", Modifier.width(70.dp), size = 13.sp, color = T2, weight = FontWeight.SemiBold)
+                        Txt(tr("Aperçu", "Preview"), Modifier.width(70.dp), size = 13.sp, color = T2, weight = FontWeight.SemiBold)
                         Box(Modifier.height(36.dp).background(ACCENT, RoundedCornerShape(8.dp)).padding(horizontal = 14.dp), Alignment.Center) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 IconView(Icon.Play, 15.dp, ON_ACCENT)
-                                Txt("Reprendre à 1:12:05", size = 13.sp, color = ON_ACCENT, weight = FontWeight.Bold)
+                                Txt(tr("Reprendre à 1:12:05", "Resume at 1:12:05"), size = 13.sp, color = ON_ACCENT, weight = FontWeight.Bold)
                             }
                         }
                         Box(Modifier.size(24.dp).background(ACCENT, RoundedCornerShape(50)), Alignment.Center) {
                             Txt("23", size = 11.sp, color = ON_ACCENT, weight = FontWeight.ExtraBold)
                         }
                         ProgressBar(0.38f, Modifier.width(200.dp))
-                        Overline("En cours")
+                        Overline(tr("En cours", "In progress"))
                     }
                 }
 
-                item("playback") { Section("Lecture — valeurs par défaut") }
+                item("playback") { Section(tr("Lecture — valeurs par défaut", "Playback — defaults")) }
                 item("quality") {
                     ChoiceRow(
-                        "Qualité",
-                        "En dessous d'Originale, le serveur convertit la vidéo : utile si le réseau ne suit pas.",
+                        tr("Qualité", "Quality"),
+                        tr("En dessous d'Originale, le serveur convertit la vidéo : utile si le réseau ne suit pas.", "Below Original, the server converts the video: useful if the network cannot keep up."),
                     ) {
-                        Choices(screen, "quality", qualityChoices(), App.quality, { it?.label ?: "Originale" }) { App.chooseQuality(it) }
+                        Choices(screen, "quality", qualityChoices(), App.quality, { it?.label ?: tr("Originale", "Original") }) { App.chooseQuality(it) }
                     }
                 }
                 item("audio") {
                     ChoiceRow(
-                        "Langue audio",
-                        "Reconnue aussi au titre de la piste (« VFF », « Japonais »). Jamais l'audiodescription.",
+                        tr("Langue audio", "Audio language"),
+                        tr(
+                            "Reconnue aussi au titre de la piste (« VFF », « Japonais »). Jamais l'audiodescription. Originale : la piste par défaut du fichier.",
+                            "Also recognized from the track title (“VFF”, “Japanese”). Never audio description. Original: the default track of the file.",
+                        ),
                     ) {
-                        Choices(
-                            screen, "audio",
-                            listOf(Lang.French, Lang.Japanese, Lang.English), prefs.audio,
-                            { when (it) { Lang.French -> "Français"; Lang.Japanese -> "Japonais"; else -> "Anglais" } },
-                        ) { App.choosePrefs(prefs.copy(audio = it)) }
+                        Choices(screen, "audio", Lang.CHOICES, prefs.audio, { langLabel(it) }) { App.choosePrefs(prefs.copy(audio = it)) }
                     }
                 }
                 item("subs") {
                     ChoiceRow(
-                        "Sous-titres",
+                        tr("Sous-titres", "Subtitles"),
                         when (prefs.subtitles) {
-                            SubPref.Auto -> "Audio en français : seulement les passages traduits. Autre langue : sous-titres français complets."
-                            SubPref.Full -> "Sous-titres français complets, quelle que soit la langue de l'audio."
-                            SubPref.Off -> "Aucun sous-titre au départ ; le menu du lecteur en propose toujours."
+                            SubPref.Auto -> tr(
+                                "Audio dans la langue des sous-titres : seulement les passages traduits. Autre langue : sous-titres complets.",
+                                "Audio in the subtitle language: only the translated passages. Another language: full subtitles.",
+                            )
+                            SubPref.Full -> tr("Sous-titres complets, quelle que soit la langue de l'audio.", "Full subtitles, whatever the audio language.")
+                            SubPref.ForcedOnly -> tr("Seulement les passages traduits, quelle que soit la langue de l'audio.", "Only the translated passages, whatever the audio language.")
+                            SubPref.Off -> tr("Aucun sous-titre au départ ; le menu du lecteur en propose toujours.", "No subtitles at first; the player's menu still offers them.")
                         },
                     ) {
                         Choices(
                             screen, "subs",
                             SubPref.entries, prefs.subtitles,
-                            { when (it) { SubPref.Auto -> "Automatiques"; SubPref.Full -> "Toujours complets"; SubPref.Off -> "Désactivés" } },
+                            {
+                                when (it) {
+                                    SubPref.Auto -> tr("Automatiques", "Automatic")
+                                    SubPref.Full -> tr("Toujours complets", "Always full")
+                                    SubPref.ForcedOnly -> tr("Forcés seulement", "Forced only")
+                                    SubPref.Off -> tr("Désactivés", "Off")
+                                }
+                            },
                         ) { App.choosePrefs(prefs.copy(subtitles = it)) }
                     }
                 }
+                item("sublang") {
+                    ChoiceRow(
+                        tr("Langue des sous-titres", "Subtitle language"),
+                        tr("Originale : celle de la piste audio par défaut du fichier.", "Original: that of the file's default audio track."),
+                    ) {
+                        Choices(screen, "sublang", Lang.CHOICES, prefs.subLang, { langLabel(it) }) { App.choosePrefs(prefs.copy(subLang = it)) }
+                    }
+                }
                 item("speed") {
-                    ChoiceRow("Vitesse", null) {
+                    ChoiceRow(tr("Vitesse", "Speed"), null) {
                         Choices(screen, "speed", SPEEDS, prefs.speed, { fmtSpeed(it) }) { App.choosePrefs(prefs.copy(speed = it)) }
                     }
                 }
                 item("resume") {
-                    SwitchRow(screen, "resume", "Reprendre là où je me suis arrêté", "Sinon la lecture repart toujours du début.", prefs.resume) {
+                    SwitchRow(screen, "resume", tr("Reprendre là où je me suis arrêté", "Resume where I left off"), tr("Sinon la lecture repart toujours du début.", "Otherwise playback always starts from the beginning."), prefs.resume) {
                         App.choosePrefs(prefs.copy(resume = it))
                     }
                 }
                 item("skip") {
-                    SwitchRow(screen, "skip", "Passer l'intro automatiquement", "Intros et résumés. Sinon le bouton « Passer l'intro » s'affiche quelques secondes.", prefs.autoSkip) {
+                    SwitchRow(screen, "skip", tr("Passer l'intro automatiquement", "Skip intros automatically"), tr("Intros et résumés. Sinon le bouton « Passer l'intro » s'affiche quelques secondes.", "Intros and recaps. Otherwise the “Skip intro” button shows for a few seconds."), prefs.autoSkip) {
                         App.choosePrefs(prefs.copy(autoSkip = it))
                     }
                 }
                 item("next") {
-                    SwitchRow(screen, "next", "Enchaîner sur l'épisode suivant", "Sinon la lecture s'arrête à la fin de l'épisode.", prefs.autoNext) {
+                    SwitchRow(screen, "next", tr("Enchaîner sur l'épisode suivant", "Go on to the next episode"), tr("Sinon la lecture s'arrête à la fin de l'épisode.", "Otherwise playback stops at the end of the episode."), prefs.autoNext) {
                         App.choosePrefs(prefs.copy(autoNext = it))
                     }
                 }
                 item("hide") {
-                    ChoiceRow("Masquer les contrôles après", "Pendant la lecture, sans appui sur la télécommande.") {
+                    ChoiceRow(tr("Masquer les contrôles après", "Hide the controls after"), tr("Pendant la lecture, sans appui sur la télécommande.", "During playback, without pressing the remote.")) {
                         Choices(screen, "hide", listOf(3, 5, 8, 12), prefs.hideAfter, { "$it s" }) { App.choosePrefs(prefs.copy(hideAfter = it)) }
                     }
                 }
 
-                item("sound") { Section("Son") }
+                item("sound") { Section(tr("Son", "Sound")) }
                 item("output") {
-                    val accepted = if (formats.isEmpty()) "La sortie HDMI n'annonce aucun format Dolby ou DTS."
-                    else "La sortie HDMI accepte : " + formats.joinToString(", ") { it.uppercase() } + "."
+                    val accepted = if (formats.isEmpty()) tr("La sortie HDMI n'annonce aucun format Dolby ou DTS.", "The HDMI output announces no Dolby or DTS format.")
+                    else tr("La sortie HDMI accepte : ", "The HDMI output accepts: ") + formats.joinToString(", ") { it.uppercase() } + "."
                     if (PASSTHROUGH_IN_MPV) {
-                        ChoiceRow("Sortie", "$accepted Le flux d'origine désactive les traitements ci-dessous.") {
+                        ChoiceRow(tr("Sortie", "Output"), accepted + tr(" Le flux d'origine désactive les traitements ci-dessous.", " The original stream turns off the treatments below.")) {
                             Choices(
                                 screen, "output",
                                 listOf(true, false), sound.passthrough && !sound.decoded,
-                                { if (it) "Flux d'origine (HDMI)" else "Décodé par l'appareil" },
+                                { if (it) tr("Flux d'origine (HDMI)", "Original stream (HDMI)") else tr("Décodé par l'appareil", "Decoded by the device") },
                             ) { App.chooseSound(if (it) Sound(passthrough = true) else sound.copy(passthrough = false)) }
                         }
                     } else {
-                        InfoRow("Sortie", "Décodé par l'appareil", accepted)
+                        InfoRow(tr("Sortie", "Output"), tr("Décodé par l'appareil", "Decoded by the device"), accepted)
                     }
                 }
                 item("dialogue") {
-                    SwitchRow(screen, "dialogue", "Renfort des dialogues", "Les voix des pistes 5.1 et 7.1 ressortent davantage.", sound.dialogue) {
+                    SwitchRow(screen, "dialogue", tr("Renfort des dialogues", "Dialogue boost"), tr("Les voix des pistes 5.1 et 7.1 ressortent davantage.", "Voices of 5.1 and 7.1 tracks stand out more."), sound.dialogue) {
                         App.chooseSound(sound.copy(dialogue = it))
                     }
                 }
                 item("night") {
-                    SwitchRow(screen, "night", "Mode nuit", "Moins d'écart entre les passages faibles et les passages forts.", sound.night) {
+                    SwitchRow(screen, "night", tr("Mode nuit", "Night mode"), tr("Moins d'écart entre les passages faibles et les passages forts.", "Less difference between quiet and loud passages."), sound.night) {
                         App.chooseSound(sound.copy(night = it))
                     }
                 }
                 item("normalize") {
                     SwitchRow(
-                        screen, "normalize", "Normalisation du volume",
-                        "Même niveau d'une vidéo à l'autre." + if (PASSTHROUGH_IN_MPV) "" else " Sans effet dans cette version de l'application.",
+                        screen, "normalize", tr("Normalisation du volume", "Volume normalization"),
+                        tr("Même niveau d'une vidéo à l'autre.", "Same level from one video to the next.") + if (PASSTHROUGH_IN_MPV) "" else tr(" Sans effet dans cette version de l'application.", " No effect in this version of the app."),
                         sound.normalize,
                     ) {
                         App.chooseSound(sound.copy(normalize = it))
@@ -218,47 +239,52 @@ fun Settings(screen: SettingsScreen) {
                 }
 
                 item("interface") { Section("Interface") }
+                item("uilang") {
+                    ChoiceRow(tr("Langue de l'interface", "Interface language"), null) {
+                        Choices(screen, "uilang", UiLang.entries, prefs.uiLang, { it.label }) { App.choosePrefs(prefs.copy(uiLang = it)) }
+                    }
+                }
                 item("start") {
-                    ChoiceRow("Ouvrir Lantern sur", null) {
+                    ChoiceRow(tr("Ouvrir Lantern sur", "Open Lantern on"), null) {
                         Choices(
                             screen, "start",
                             StartPage.entries, prefs.startPage,
-                            { when (it) { StartPage.Home -> "Accueil"; StartPage.LastLibrary -> "Dernière bibliothèque" } },
+                            { when (it) { StartPage.Home -> tr("Accueil", "Home"); StartPage.LastLibrary -> tr("Dernière bibliothèque", "Last library") } },
                         ) { App.choosePrefs(prefs.copy(startPage = it)) }
                     }
                 }
                 item("stats") {
-                    SwitchRow(screen, "stats", "Afficher les statistiques au lancement", "Le panneau reste masquable pendant la lecture.", prefs.statsAtLaunch) {
+                    SwitchRow(screen, "stats", tr("Afficher les statistiques au lancement", "Show statistics at start"), tr("Le panneau reste masquable pendant la lecture.", "The panel can still be hidden during playback."), prefs.statsAtLaunch) {
                         App.choosePrefs(prefs.copy(statsAtLaunch = it))
                     }
                 }
 
-                item("account") { Section("Compte") }
+                item("account") { Section(tr("Compte", "Account")) }
                 item("server") {
                     val session = App.client.session
-                    InfoRow("Serveur", session.server, null)
+                    InfoRow(tr("Serveur", "Server"), session.server, null)
                 }
                 item("user") {
                     Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Txt("Utilisateur", size = 16.sp, weight = FontWeight.SemiBold)
+                            Txt(tr("Utilisateur", "User"), size = 16.sp, weight = FontWeight.SemiBold)
                             Txt(App.client.session.userName, size = 13.sp, color = T3)
                         }
-                        PillButton("Changer de compte", { App.open(AccountsScreen()) }, Modifier.screenFocus(screen, "accounts"))
+                        PillButton(tr("Changer de compte", "Switch account"), { App.open(AccountsScreen()) }, Modifier.screenFocus(screen, "accounts"))
                         Spacer(Modifier.width(10.dp))
                         SignOutButton(screen)
                     }
                 }
 
-                item("about") { Section("À propos") }
+                item("about") { Section(tr("À propos", "About")) }
                 item("update") { UpdateRow(screen) }
                 item("version") {
                     Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Txt("Lantern ${BuildConfig.VERSION_NAME}", size = 16.sp, weight = FontWeight.SemiBold)
-                            Txt("Lecteur Jellyfin · lecture par libmpv", size = 13.sp, color = T3)
+                            Txt(tr("Lecteur Jellyfin · lecture par libmpv", "Jellyfin player · playback by libmpv"), size = 13.sp, color = T3)
                         }
-                        PillButton("Rétablir les valeurs par défaut", { App.resetPrefs() }, Modifier.screenFocus(screen, "reset"), icon = Icon.Retry)
+                        PillButton(tr("Rétablir les valeurs par défaut", "Restore defaults"), { App.resetPrefs() }, Modifier.screenFocus(screen, "reset"), icon = Icon.Retry)
                     }
                 }
             }
@@ -274,20 +300,20 @@ private fun UpdateRow(screen: SettingsScreen) {
     val result = screen.update
     val available = (result as? UpdateCheck.Available)?.takeUnless { screen.checkingUpdate }
     val status = when {
-        screen.checkingUpdate -> "Recherche d'une nouvelle version…"
-        result == null -> "Version installée : ${BuildConfig.VERSION_NAME}"
+        screen.checkingUpdate -> tr("Recherche d'une nouvelle version…", "Looking for a new version…")
+        result == null -> tr("Version installée : ${BuildConfig.VERSION_NAME}", "Installed version: ${BuildConfig.VERSION_NAME}")
         else -> result.message(BuildConfig.VERSION_NAME)
     }
-    ChoiceRow("Mises à jour", status) {
+    ChoiceRow(tr("Mises à jour", "Updates"), status) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             PillButton(
-                if (screen.checkingUpdate) "Vérification…" else "Vérifier les mises à jour",
+                if (screen.checkingUpdate) tr("Vérification…", "Checking…") else tr("Vérifier les mises à jour", "Check for updates"),
                 { screen.searchUpdate() },
                 Modifier.screenFocus(screen, "update"),
                 icon = Icon.Retry,
             )
             if (available != null) {
-                PillButton("Voir sur GitHub", { openRelease(context, available.url) }, Modifier.screenFocus(screen, "release"), primary = true)
+                PillButton(tr("Voir sur GitHub", "See on GitHub"), { openRelease(context, available.url) }, Modifier.screenFocus(screen, "release"), primary = true)
             }
         }
     }
@@ -298,7 +324,7 @@ private fun openRelease(context: Context, url: String) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     } catch (e: ActivityNotFoundException) {
-        Toast.makeText(context, "Aucun navigateur : $url", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, tr("Aucun navigateur : $url", "No browser: $url"), Toast.LENGTH_LONG).show()
     }
 }
 
@@ -415,7 +441,7 @@ private fun SignOutButton(screen: SettingsScreen) {
         }
     }
     PillButton(
-        if (confirming) "Appuie encore pour confirmer" else "Se déconnecter",
+        if (confirming) tr("Appuie encore pour confirmer", "Press again to confirm") else tr("Se déconnecter", "Sign out"),
         {
             if (!confirming) {
                 confirming = true

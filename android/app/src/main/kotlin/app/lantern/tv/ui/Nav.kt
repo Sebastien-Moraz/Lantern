@@ -47,6 +47,7 @@ import app.lantern.tv.SearchScreen
 import app.lantern.tv.SettingsScreen
 import app.lantern.tv.SyncPlayScreen
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.tr
 
 /** Width of the closed navigation: the pages start after it. */
 val RAIL_W = 76.dp
@@ -119,8 +120,8 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 Txt("Lantern", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
             }
             Spacer(Modifier.height(10.dp))
-            NavEntry(Icon.Home, "Accueil", place == NavPlace.Home, labels, current, entry = unlisted) { App.navigate(HomeScreen()) }
-            NavEntry(Icon.Search, "Rechercher", place == NavPlace.Search, labels, current) { App.navigate(SearchScreen()) }
+            NavEntry(Icon.Home, tr("Accueil", "Home"), place == NavPlace.Home, labels, current, entry = unlisted) { App.navigate(HomeScreen()) }
+            NavEntry(Icon.Search, tr("Rechercher", "Search"), place == NavPlace.Search, labels, current) { App.navigate(SearchScreen()) }
             // (in a group: its number of participants)
             val group = App.sync?.group
             NavEntry(Icon.Users, if (group != null) "SyncPlay · ${group.participants.size}" else "SyncPlay", place == NavPlace.SyncPlay, labels, current) {
@@ -130,7 +131,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 Spacer(Modifier.height(8.dp))
                 Box(Modifier.height(18.dp).padding(start = 12.dp), Alignment.CenterStart) {
                     if (labels > 0f) {
-                        Txt("BIBLIOTHÈQUES", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
+                        Txt(tr("BIBLIOTHÈQUES", "LIBRARIES"), Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
                     } else {
                         Box(Modifier.width(24.dp).height(1.dp).background(LINE))
                     }
@@ -144,7 +145,7 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 }
             }
             Spacer(Modifier.weight(1f))
-            NavEntry(Icon.Settings, "Réglages", place == NavPlace.Settings, labels, current) {
+            NavEntry(Icon.Settings, tr("Réglages", "Settings"), place == NavPlace.Settings, labels, current) {
                 if (place != NavPlace.Settings) App.navigate(SettingsScreen())
             }
             Spacer(Modifier.height(6.dp))
@@ -208,7 +209,7 @@ private fun NavEntry(
 @Composable
 private fun Account(labels: Float) {
     val session = App.client.session
-    val name = session.userName.ifEmpty { "Compte" }
+    val name = session.userName.ifEmpty { tr("Compte", "Account") }
     Focusable(
         onClick = { App.open(AccountsScreen()) },
         modifier = Modifier.fillMaxWidth(),
@@ -233,7 +234,7 @@ private fun Account(labels: Float) {
                     maxLines = 1,
                 )
                 Txt(
-                    if (focused) "Changer de compte" else session.server.substringAfter("://"),
+                    if (focused) tr("Changer de compte", "Switch account") else session.server.substringAfter("://"),
                     size = 11.sp,
                     color = if (focused) BG.copy(alpha = 0.7f) else T3,
                     maxLines = 1,

@@ -74,7 +74,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
                 runCatching { client.syncPlay(request) }.onFailure {
                     if (request is SyncPlayRequest.SetNewQueue) launch = null
                     // (left: whether the server heard of it no longer matters)
-                    if (App.sync === this@SyncPlay) App.say("SyncPlay : ${it.message}")
+                    if (App.sync === this@SyncPlay) App.say(tr("SyncPlay : ${it.message}", "SyncPlay: ${it.message}"))
                 }
             }
         }
@@ -121,7 +121,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
     fun launch(itemId: String, start: Double?, sourceId: String?) {
         val asked = Launch(itemId, sourceId)
         launch = asked
-        App.say("Lancement pour le groupe…")
+        App.say(tr("Lancement pour le groupe…", "Starting for the group…"))
         scope.launch {
             val from = start ?: if (!App.prefs.resume) 0.0 else runCatching { client.item(itemId).resumeSecs }.getOrDefault(0.0)
             if (launch !== asked || App.sync !== this@SyncPlay) return@launch
@@ -129,7 +129,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
             delay(10_000)
             if (launch === asked && App.sync === this@SyncPlay) {
                 launch = null
-                App.say("Le groupe n'a pas pu lancer cette vidéo")
+                App.say(tr("Le groupe n'a pas pu lancer cette vidéo", "The group could not start this video"))
             }
         }
     }
@@ -153,11 +153,11 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
         when (u.type) {
             SyncPlayUpdateType.UserJoined -> {
                 group = group.copy(participants = (group.participants + user).distinct())
-                App.say("$user a rejoint le groupe")
+                App.say(tr("$user a rejoint le groupe", "$user joined the group"))
             }
             SyncPlayUpdateType.UserLeft -> {
                 group = group.copy(participants = group.participants - user)
-                App.say("$user a quitté le groupe")
+                App.say(tr("$user a quitté le groupe", "$user left the group"))
             }
             SyncPlayUpdateType.StateUpdate ->
                 ((u.data as? JsonObject)?.get("State") as? JsonPrimitive)?.contentOrNull?.let { group = group.copy(state = it) }

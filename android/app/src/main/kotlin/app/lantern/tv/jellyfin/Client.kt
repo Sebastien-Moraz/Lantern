@@ -3,6 +3,8 @@
 // Same requests as the desktop app (src/jellyfin/mod.rs).
 package app.lantern.tv.jellyfin
 
+import app.lantern.tv.genreLabel
+import app.lantern.tv.tr
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -145,7 +147,7 @@ class Client(val session: Session) {
         val target = try {
             url(path).toHttpUrl().newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         } catch (e: IllegalArgumentException) {
-            throw JellyfinException("adresse du serveur invalide")
+            throw JellyfinException(tr("adresse du serveur invalide", "invalid server address"))
         }
         val payload = when {
             body != null -> body.toRequestBody(JSON_TYPE)
@@ -158,15 +160,15 @@ class Client(val session: Session) {
                 val text = resp.body.string()
                 when {
                     resp.isSuccessful -> text
-                    resp.code == 401 -> throw JellyfinException("session expirée ou révoquée", unauthorized = true)
+                    resp.code == 401 -> throw JellyfinException(tr("session expirée ou révoquée", "session expired or revoked"), unauthorized = true)
                     else -> {
                         val detail = text.take(200).trim()
-                        throw JellyfinException("erreur HTTP ${resp.code}" + if (detail.isEmpty()) "" else " — $detail")
+                        throw JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}") + if (detail.isEmpty()) "" else " — $detail")
                     }
                 }
             }
         } catch (e: java.io.IOException) {
-            throw JellyfinException("serveur injoignable (${e.message ?: e.javaClass.simpleName})")
+            throw JellyfinException(tr("serveur injoignable (${e.message ?: e.javaClass.simpleName})", "server unreachable (${e.message ?: e.javaClass.simpleName})"))
         }
     }
 
@@ -178,7 +180,7 @@ class Client(val session: Session) {
         try {
             JSON.decodeFromString<T>(text)
         } catch (e: Exception) {
-            throw JellyfinException("réponse illisible du serveur")
+            throw JellyfinException(tr("réponse illisible du serveur", "unreadable answer from the server"))
         }
     }
 
@@ -190,11 +192,11 @@ class Client(val session: Session) {
             .build()
         try {
             http.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) throw JellyfinException("erreur HTTP ${resp.code}")
+                if (!resp.isSuccessful) throw JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}"))
                 resp.body.bytes()
             }
         } catch (e: java.io.IOException) {
-            throw JellyfinException("serveur injoignable (${e.message ?: e.javaClass.simpleName})")
+            throw JellyfinException(tr("serveur injoignable (${e.message ?: e.javaClass.simpleName})", "server unreachable (${e.message ?: e.javaClass.simpleName})"))
         }
     }
 
@@ -364,11 +366,11 @@ class Client(val session: Session) {
         if (types == "Series") {
             for ((name, wanted) in TAG_GENRES) {
                 val present = filters.tags.any { t -> wanted.any { it.equals(t, ignoreCase = true) } }
-                if (present && name !in genres) genres += name
+                if (present && name !in genres && genreLabel(name) !in genres) genres += name
             }
         }
         // alphabetical, accents ignored ("École" between "Drame" and "Fantasy")
-        val sorted = genres.sortedBy { java.text.Normalizer.normalize(it.lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
+        val sorted = genres.sortedBy { java.text.Normalizer.normalize(genreLabel(it).lowercase(), java.text.Normalizer.Form.NFD).replace(MARKS, "") }
         return filters.copy(genres = sorted)
     }
 
@@ -654,8 +656,8 @@ class Client(val session: Session) {
             }
         }
         val info: PlaybackInfo = decode(call("POST", "/Items/$itemId/PlaybackInfo", listOf("userId" to user), body.toString()))
-        val source = info.mediaSources.firstOrNull() ?: throw JellyfinException("aucune source")
-        if (source.transcodingUrl == null) throw JellyfinException("le serveur refuse de transcoder ce fichier")
+        val source = info.mediaSources.firstOrNull() ?: throw JellyfinException(tr("aucune source", "no source"))
+        if (source.transcodingUrl == null) throw JellyfinException(tr("le serveur refuse de transcoder ce fichier", "the server refuses to transcode this file"))
         return source to info.playSessionId.orEmpty()
     }
 

@@ -67,11 +67,14 @@ import app.lantern.tv.Screen
 import app.lantern.tv.SearchScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.genreLabel
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.LibraryQuery
 import app.lantern.tv.jellyfin.QueryFilters
 import app.lantern.tv.jellyfin.Sort
 import app.lantern.tv.jellyfin.decadeLabel
+import app.lantern.tv.titleCount
+import app.lantern.tv.tr
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 
@@ -207,9 +210,6 @@ internal fun PageTitle(icon: Icon?, title: String, count: String?) {
     }
 }
 
-/** "1 234" (narrow space between thousands, as on the desktop). */
-private fun thousands(n: Int): String = String.format(java.util.Locale.ROOT, "%,d", n).replace(',', '\u202F')
-
 @Composable
 fun Library(screen: LibraryScreen) {
     suspend fun loadMore() {
@@ -320,11 +320,7 @@ fun Library(screen: LibraryScreen) {
 
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
-            val count = when {
-                screen.total > 1 -> "${thousands(screen.total)} titres"
-                screen.total >= 0 -> "${screen.total} titre"
-                else -> null
-            }
+            val count = screen.total.takeIf { it >= 0 }?.let(::titleCount)
             val header: LazyGridScope.() -> Unit = {
                 fullLine("title") { PageTitle(libraryIcon(screen.library), screen.library.name, count) }
                 fullLine("toolbar") { Toolbar(screen) }
@@ -336,9 +332,9 @@ fun Library(screen: LibraryScreen) {
         if (screen.items.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(start = RAIL_W, top = 200.dp)) {
                 when {
-                    screen.error != null -> Notice("Chargement impossible : ${screen.error}", error = true)
-                    screen.total == 0 && screen.query.activeFilterCount > 0 -> Notice("Aucun titre ne correspond à ces filtres.")
-                    screen.total == 0 -> Notice("Cette bibliothèque est vide.")
+                    screen.error != null -> Notice(tr("Chargement impossible : ${screen.error}", "Could not load: ${screen.error}"), error = true)
+                    screen.total == 0 && screen.query.activeFilterCount > 0 -> Notice(tr("Aucun titre ne correspond à ces filtres.", "No title matches these filters."))
+                    screen.total == 0 -> Notice(tr("Cette bibliothèque est vide.", "This library is empty."))
                     else -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
                 }
             }
@@ -414,30 +410,30 @@ private fun FiltersPanel(screen: LibraryScreen) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Txt("Filtres", Modifier.weight(1f), size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 1)
+                Txt(tr("Filtres", "Filters"), Modifier.weight(1f), size = 20.sp, weight = FontWeight.ExtraBold, maxLines = 1)
                 // (always there: it would lose the focus by vanishing once pressed)
-                Chip("Réinitialiser les filtres", false, { screen.query = screen.query.withoutFilters() }, icon = Icon.Retry)
-                Chip("Fermer", false, { closeFilters(screen) })
+                Chip(tr("Réinitialiser les filtres", "Reset filters"), false, { screen.query = screen.query.withoutFilters() }, icon = Icon.Retry)
+                Chip(tr("Fermer", "Close"), false, { closeFilters(screen) })
             }
             MinimalScroll(top = 48.dp, bottom = 28.dp) {
                 Column(
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 22.dp, end = 22.dp, bottom = 24.dp),
                 ) {
-                    FilterSection("État & Qualité") {
-                        Chip("Non vus", q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.focusRequester(focus), icon = Icon.Eye)
-                        Chip("Favoris", q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, icon = Icon.Heart)
+                    FilterSection(tr("État & Qualité", "Status & Quality")) {
+                        Chip(tr("Non vus", "Unwatched"), q.unplayed, { screen.query = q.copy(unplayed = !q.unplayed) }, Modifier.focusRequester(focus), icon = Icon.Eye)
+                        Chip(tr("Favoris", "Favorites"), q.favorites, { screen.query = q.copy(favorites = !q.favorites) }, icon = Icon.Heart)
                         if (App.client.hasResolutionFilter(screen.library)) {
                             Chip("4K", q.only4k, { screen.query = q.copy(only4k = !q.only4k) })
                             Chip("HDR", q.onlyHdr, { screen.query = q.copy(onlyHdr = !q.onlyHdr) })
                         }
                     }
-                    FilterSection("Note minimale") {
-                        Chip("Toutes", q.minRating == null, { screen.query = q.copy(minRating = null) })
+                    FilterSection(tr("Note minimale", "Minimum rating")) {
+                        Chip(tr("Toutes", "Any"), q.minRating == null, { screen.query = q.copy(minRating = null) })
                         for (rating in RATINGS) Chip("$rating+", q.minRating == rating, { screen.query = q.copy(minRating = rating) })
                     }
                     if (filters.years.isNotEmpty()) {
-                        FilterSection("Décennie") {
-                            Chip("Toutes", q.decade == null, { screen.query = q.withDecade(null) })
+                        FilterSection(tr("Décennie", "Decade")) {
+                            Chip(tr("Toutes", "All"), q.decade == null, { screen.query = q.withDecade(null) })
                             for (decade in filters.decades) {
                                 Chip(decadeLabel(decade), q.decade == decade, { screen.query = q.withDecade(decade) })
                             }
@@ -458,7 +454,7 @@ private fun FiltersPanel(screen: LibraryScreen) {
                     }
                     if (filters.genres.isNotEmpty()) {
                         FilterSection("Genres") {
-                            for (genre in filters.genres) Chip(genre, genre in q.genres, { screen.query = q.toggleGenre(genre) })
+                            for (genre in filters.genres) Chip(genreLabel(genre), genre in q.genres, { screen.query = q.toggleGenre(genre) })
                         }
                     }
                 }
@@ -488,10 +484,10 @@ private fun Toolbar(screen: LibraryScreen) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        Txt("Trier par", Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
-        for ((sort, label) in SORTS) {
+        Txt(tr("Trier par", "Sort by"), Modifier.padding(end = 4.dp), size = 12.sp, color = T2, weight = FontWeight.SemiBold)
+        for (sort in Sort.entries) {
             Chip(
-                label,
+                sortLabel(sort),
                 q.sort == sort,
                 // (random order: another click shuffles again)
                 { screen.query = q.copy(sort = sort, reversed = false, shuffle = if (sort == Sort.Random) q.shuffle + 1 else 0) },
@@ -500,14 +496,14 @@ private fun Toolbar(screen: LibraryScreen) {
         }
         val direction = when (q.sort) {
             Sort.Name -> if (q.reversed) "Z → A" else "A → Z"
-            Sort.DateAdded, Sort.Year -> if (q.reversed) "Anciens d'abord" else "Récents d'abord"
-            Sort.Rating -> if (q.reversed) "Moins bons d'abord" else "Meilleurs d'abord"
-            Sort.Runtime -> if (q.reversed) "Courts d'abord" else "Longs d'abord"
+            Sort.DateAdded, Sort.Year -> if (q.reversed) tr("Anciens d'abord", "Oldest first") else tr("Récents d'abord", "Newest first")
+            Sort.Rating -> if (q.reversed) tr("Moins bons d'abord", "Lowest rated first") else tr("Meilleurs d'abord", "Best rated first")
+            Sort.Runtime -> if (q.reversed) tr("Courts d'abord", "Shortest first") else tr("Longs d'abord", "Longest first")
             Sort.Random -> null
         }
         if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
         Chip(
-            "Filtres",
+            tr("Filtres", "Filters"),
             false,
             { openFilters(screen) },
             // (`version`: takes the focus back when the panel closes)
@@ -518,20 +514,20 @@ private fun Toolbar(screen: LibraryScreen) {
     }
 }
 
-private val SORTS = listOf(
-    Sort.Name to "Nom",
-    Sort.DateAdded to "Date d'ajout",
-    Sort.Year to "Année",
-    Sort.Rating to "Note",
-    Sort.Runtime to "Durée",
-    Sort.Random to "Aléatoire",
-)
+private fun sortLabel(sort: Sort): String = when (sort) {
+    Sort.Name -> tr("Nom", "Name")
+    Sort.DateAdded -> tr("Date d'ajout", "Date added")
+    Sort.Year -> tr("Année", "Year")
+    Sort.Rating -> tr("Note", "Rating")
+    Sort.Runtime -> tr("Durée", "Runtime")
+    Sort.Random -> tr("Aléatoire", "Random")
+}
 
 /** Row of the people found by a search, above the titles. */
 @Composable
 private fun PeopleRow(screen: SearchScreen) {
     Column(Modifier.padding(bottom = 6.dp)) {
-        SectionTitle("Personnes", Modifier.padding(bottom = 12.dp))
+        SectionTitle(tr("Personnes", "People"), Modifier.padding(bottom = 12.dp))
         MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             items(screen.people, key = { it.id }) { person ->
                 PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
@@ -579,11 +575,11 @@ fun Search(screen: SearchScreen) {
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
             Column(Modifier.padding(start = PAGE_X, end = EDGE, bottom = 20.dp)) {
-                PageTitle(null, "Rechercher", null)
+                PageTitle(null, tr("Rechercher", "Search"), null)
                 Field(
                     screen.term,
                     { screen.term = it },
-                    "Film, série, épisode, acteur ou réalisateur",
+                    tr("Film, série, épisode, acteur ou réalisateur", "Movie, series, episode, actor or director"),
                     Modifier.width(460.dp).screenFocus(screen, "field", default = true),
                     icon = Icon.Search,
                 )
@@ -595,8 +591,8 @@ fun Search(screen: SearchScreen) {
                         if (screen.people.isNotEmpty()) fullLine("people") { PeopleRow(screen) }
                     }
                 screen.searching -> Box(Modifier.fillMaxSize(), Alignment.TopCenter) { Spinner(Modifier.padding(top = 40.dp)) }
-                screen.term.trim().length >= 2 -> Notice("Aucun résultat pour « ${screen.term.trim()} ».")
-                else -> Notice("Saisis au moins deux lettres.")
+                screen.term.trim().length >= 2 -> Notice(tr("Aucun résultat pour « ${screen.term.trim()} ».", "No result for “${screen.term.trim()}”."))
+                else -> Notice(tr("Saisis au moins deux lettres.", "Type at least two letters."))
             }
         }
         SideNav(NavPlace.Search)

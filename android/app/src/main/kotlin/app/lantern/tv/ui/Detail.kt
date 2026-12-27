@@ -60,11 +60,15 @@ import app.lantern.tv.PersonScreen
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.episodeCount
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.TechRow
 import app.lantern.tv.jellyfin.techRows
 import app.lantern.tv.jellyfin.versionLabels
+import app.lantern.tv.seasonCount
+import app.lantern.tv.tr
+import app.lantern.tv.unwatchedCount
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 
@@ -106,7 +110,7 @@ fun Detail(screen: DetailScreen) {
 
     val item = screen.item
     if (item == null) {
-        screen.error?.let { Notice("Chargement impossible : $it", error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+        screen.error?.let { Notice(tr("Chargement impossible : $it", "Could not load: $it"), error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
         return
     }
 
@@ -151,21 +155,21 @@ fun Detail(screen: DetailScreen) {
                 }
             }
             if (screen.collections.isNotEmpty()) item(key = "collections") {
-                CardsRow("Dans la collection") {
+                CardsRow(tr("Dans la collection", "In the collection")) {
                     items(screen.collections, key = { it.id }) { collection ->
                         PosterCard(collection, Modifier.screenFocus(screen, "collection|${collection.id}")) { openItem(collection) }
                     }
                 }
             }
             if (item.cast.isNotEmpty()) item(key = "cast") {
-                CardsRow("Distribution") {
+                CardsRow(tr("Distribution", "Cast")) {
                     items(item.cast, key = { it.id }) { person ->
                         PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
                     }
                 }
             }
             if (screen.similar.isNotEmpty()) item(key = "similar") {
-                CardsRow("Titres similaires") {
+                CardsRow(tr("Titres similaires", "Similar titles")) {
                     items(screen.similar, key = { it.id }) { other ->
                         PosterCard(other, Modifier.screenFocus(screen, "similar|${other.id}")) { openItem(other) }
                     }
@@ -197,10 +201,10 @@ fun Detail(screen: DetailScreen) {
 private fun EpisodeMenu(ep: Item, onPlayed: () -> Unit, onClose: () -> Unit) {
     val resume = if (App.prefs.resume) ep.resumeSecs else 0.0
     val choices = buildList {
-        add(Choice(if (resume > 1) "Reprendre à ${fmtTime(resume)}" else "Lire", false) { App.open(PlayerScreen(ep.id, null)) })
-        if (resume > 1) add(Choice("Depuis le début", false) { App.open(PlayerScreen(ep.id, 0.0)) })
-        add(Choice(if (ep.played) "Marquer non vu" else "Marquer vu", false, onClick = onPlayed))
-        add(Choice("Fiche de l'épisode", false) { App.open(DetailScreen(ep.id)) })
+        add(Choice(if (resume > 1) tr("Reprendre à ${fmtTime(resume)}", "Resume at ${fmtTime(resume)}") else tr("Lire", "Play"), false) { App.open(PlayerScreen(ep.id, null)) })
+        if (resume > 1) add(Choice(tr("Depuis le début", "From the beginning"), false) { App.open(PlayerScreen(ep.id, 0.0)) })
+        add(Choice(if (ep.played) tr("Marquer non vu", "Mark as unwatched") else tr("Marquer vu", "Mark as watched"), false, onClick = onPlayed))
+        add(Choice(tr("Fiche de l'épisode", "Episode details"), false) { App.open(DetailScreen(ep.id)) })
     }
     val number = ep.indexNumber?.let { "$it. " }.orEmpty()
     ChoiceMenu("$number${ep.name}", choices, onClose = onClose)
@@ -245,7 +249,7 @@ private fun TechInfo(screen: DetailScreen, rows: List<TechRow>) {
             Modifier.fillMaxWidth().background(if (focused) S2 else Color.Transparent).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            SectionTitle("Informations techniques")
+            SectionTitle(tr("Informations techniques", "Technical information"))
             for (row in rows) {
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     Txt(row.label, Modifier.width(110.dp), size = 13.sp, color = T3, weight = FontWeight.SemiBold)
@@ -274,7 +278,7 @@ private fun openTrailer(context: Context, url: String) {
     try {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     } catch (e: ActivityNotFoundException) {
-        Toast.makeText(context, "Aucune application pour lire la bande-annonce (YouTube)", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, tr("Aucune application pour lire la bande-annonce (YouTube)", "No app to play the trailer (YouTube)"), Toast.LENGTH_LONG).show()
     }
 }
 
@@ -328,9 +332,9 @@ private fun facts(screen: DetailScreen, item: Item): List<String> = buildList {
     item.officialRating?.let { add(it) }
     if (item.kind == "Series") {
         val seasons = screen.seasons.size.takeIf { it > 0 } ?: item.childCount
-        seasons?.let { add(if (it > 1) "$it saisons" else "1 saison") }
-        item.recursiveItemCount?.takeIf { it > 0 }?.let { add(if (it > 1) "$it épisodes" else "1 épisode") }
-        item.userData?.unplayedItemCount?.takeIf { it > 0 }?.let { add(if (it > 1) "$it non vus" else "1 non vu") }
+        seasons?.let { add(seasonCount(it)) }
+        item.recursiveItemCount?.takeIf { it > 0 }?.let { add(episodeCount(it)) }
+        item.userData?.unplayedItemCount?.takeIf { it > 0 }?.let { add(unwatchedCount(it)) }
     } else {
         item.runtimeSecs?.takeIf { it >= 60 }?.let { add(fmtRuntime(it)) }
     }
@@ -381,9 +385,9 @@ private fun Actions(screen: DetailScreen, item: Item) {
             if (next != null) {
                 val code = next.episodeCode.orEmpty()
                 val label = when {
-                    next.resumeSecs > 1 -> "Reprendre $code à ${fmtTime(next.resumeSecs)}"
-                    code.isEmpty() -> "Lire"
-                    else -> "Lire $code"
+                    next.resumeSecs > 1 -> tr("Reprendre $code à ${fmtTime(next.resumeSecs)}", "Resume $code at ${fmtTime(next.resumeSecs)}")
+                    code.isEmpty() -> tr("Lire", "Play")
+                    else -> tr("Lire $code", "Play $code")
                 }
                 PillButton(
                     label,
@@ -396,7 +400,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
             val season = screen.seasons.firstOrNull { it.id == screen.season }
             if (season != null) {
                 PillButton(
-                    if (season.played) "Marquer la saison non vue" else "Marquer la saison vue",
+                    if (season.played) tr("Marquer la saison non vue", "Mark season as unwatched") else tr("Marquer la saison vue", "Mark season as watched"),
                     { setPlayed(season.id, !season.played) },
                     Modifier.screenFocus(screen, "season-played"),
                     icon = Icon.Check,
@@ -405,7 +409,7 @@ private fun Actions(screen: DetailScreen, item: Item) {
         } else if (item.isPlayable) {
             val resume = item.resumeSecs
             PillButton(
-                if (resume > 1) "Reprendre à ${fmtTime(resume)}" else "Lire",
+                if (resume > 1) tr("Reprendre à ${fmtTime(resume)}", "Resume at ${fmtTime(resume)}") else tr("Lire", "Play"),
                 { App.open(PlayerScreen(item.id, null, item.source(screen.sourceId)?.id)) },
                 Modifier.screenFocus(screen, "play", default = true),
                 primary = true,
@@ -413,27 +417,27 @@ private fun Actions(screen: DetailScreen, item: Item) {
             )
             if (resume > 1) {
                 PillButton(
-                    "Depuis le début",
+                    tr("Depuis le début", "From the beginning"),
                     { App.open(PlayerScreen(item.id, 0.0, item.source(screen.sourceId)?.id)) },
                     Modifier.screenFocus(screen, "restart"),
                     icon = Icon.Restart,
                 )
             }
             PillButton(
-                if (item.played) "Marquer non vu" else "Marquer vu",
+                if (item.played) tr("Marquer non vu", "Mark as unwatched") else tr("Marquer vu", "Mark as watched"),
                 { setPlayed(item.id, !item.played) },
                 Modifier.screenFocus(screen, "played"),
                 icon = Icon.Check,
             )
         }
         PillButton(
-            if (item.favorite) "Retirer des favoris" else "Favori",
+            if (item.favorite) tr("Retirer des favoris", "Remove from favorites") else tr("Favori", "Favorite"),
             { toggleFavorite(screen, item) },
             Modifier.screenFocus(screen, "favorite"),
             icon = Icon.Heart,
         )
         item.trailerUrl(french = App.prefs.audio == Lang.French)?.let { url ->
-            PillButton("Bande-annonce", { openTrailer(context, url) }, Modifier.screenFocus(screen, "trailer"), icon = Icon.Film)
+            PillButton(tr("Bande-annonce", "Trailer"), { openTrailer(context, url) }, Modifier.screenFocus(screen, "trailer"), icon = Icon.Film)
         }
     }
 }
@@ -541,7 +545,7 @@ private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean, menuClo
                     ep.progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomStart).padding(8.dp).fillMaxWidth(), Color(0x52FFFFFF)) }
                 }
                 Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (current) Overline("À suivre")
+                    if (current) Overline(tr("À suivre", "Next up"))
                     val number = ep.indexNumber?.let { "$it. " }.orEmpty()
                     Txt("$number${ep.name}", size = 16.sp, weight = FontWeight.Bold, maxLines = 1)
                     val facts = listOfNotNull(ep.runtimeSecs?.takeIf { it >= 60 }?.let { fmtRuntime(it) }, leftText(ep)?.substringAfter(" · "))

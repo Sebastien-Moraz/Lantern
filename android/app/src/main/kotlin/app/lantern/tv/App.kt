@@ -163,7 +163,15 @@ class SyncPlayScreen : Screen() {
 }
 
 /** Subtitles chosen at the start of a playback. */
-enum class SubPref { Auto, Full, Off }
+enum class SubPref {
+    /** Only the translated passages when the audio is in the subtitle language, full ones otherwise. */
+    Auto,
+    Full,
+
+    /** Only the translated passages, whatever the audio. */
+    ForcedOnly,
+    Off,
+}
 
 /** Page the app opens on. */
 enum class StartPage { Home, LastLibrary }
@@ -177,6 +185,8 @@ data class Prefs(
     /** Audio language tried first. */
     val audio: app.lantern.tv.jellyfin.Lang = app.lantern.tv.jellyfin.Lang.French,
     val subtitles: SubPref = SubPref.Auto,
+    /** Language of the subtitles. */
+    val subLang: app.lantern.tv.jellyfin.Lang = app.lantern.tv.jellyfin.Lang.French,
     /** Starts where the user stopped; otherwise from the beginning. */
     val resume: Boolean = true,
     /** Skips intros and recaps without asking. */
@@ -194,6 +204,8 @@ data class Prefs(
     val startPage: StartPage = StartPage.Home,
     /** Last library opened (for `StartPage.LastLibrary`). */
     val lastLibraryId: String? = null,
+    /** Language of the interface. */
+    val uiLang: UiLang = UiLang.French,
 )
 
 /**
@@ -203,8 +215,8 @@ data class Prefs(
  */
 class PlayerScreen(val itemId: String, val start: Double?, val sourceId: String? = null, val entry: String? = null) : Screen()
 
-/** Rows of the home page. */
-class HomeRow(val key: String, val title: String, val items: List<Item>, val landscape: Boolean)
+/** Rows of the home page. `library`: name of the library whose latest additions they are. */
+class HomeRow(val key: String, val items: List<Item>, val landscape: Boolean, val library: String? = null)
 class HomeData(val views: List<Item>, val rows: List<HomeRow>)
 
 object App {
@@ -227,8 +239,9 @@ object App {
     var sound by mutableStateOf(Sound())
         private set
 
+    /** (changed through `choosePrefs`, which saves them; the setter is open to the tests only) */
     var prefs by mutableStateOf(Prefs())
-        private set
+        internal set
 
     fun choosePrefs(p: Prefs) {
         prefs = p
@@ -241,9 +254,9 @@ object App {
         if (id != prefs.lastLibraryId) choosePrefs(prefs.copy(lastLibraryId = id))
     }
 
-    /** Back to the default settings (quality, sound, playback); the last library is kept. */
+    /** Back to the default settings (quality, sound, playback); the last library and the language of the interface are kept. */
     fun resetPrefs() {
-        choosePrefs(Prefs(lastLibraryId = prefs.lastLibraryId))
+        choosePrefs(Prefs(lastLibraryId = prefs.lastLibraryId, uiLang = prefs.uiLang))
         chooseQuality(null)
         chooseSound(Sound())
     }
@@ -422,19 +435,19 @@ object App {
                 } else {
                     current?.close(tell = false)
                     sync = SyncPlay(client, group, scope)
-                    say("Groupe « ${group.groupName} » rejoint")
+                    say(tr("Groupe « ${group.groupName} » rejoint", "Joined the group “${group.groupName}”"))
                 }
             }
             SyncPlayUpdateType.NotInGroup, SyncPlayUpdateType.GroupDoesNotExist -> {
                 sync = null
                 current?.close(tell = false)
-                refused(if (u.type == SyncPlayUpdateType.GroupDoesNotExist) "Ce groupe n'existe plus" else "Tu n'es plus dans le groupe")
+                refused(if (u.type == SyncPlayUpdateType.GroupDoesNotExist) tr("Ce groupe n'existe plus", "This group no longer exists") else tr("Tu n'es plus dans le groupe", "You are no longer in the group"))
             }
-            SyncPlayUpdateType.LibraryAccessDenied -> refused("Ton compte n'a pas accès à ce que regarde ce groupe")
+            SyncPlayUpdateType.LibraryAccessDenied -> refused(tr("Ton compte n'a pas accès à ce que regarde ce groupe", "Your account has no access to what this group is watching"))
             SyncPlayUpdateType.GroupLeft -> if (ours) {
                 sync = null
                 current.close(tell = false)
-                say("Tu as quitté le groupe")
+                say(tr("Tu as quitté le groupe", "You left the group"))
             }
             else -> if (ours) current.update(u)
         }
@@ -450,7 +463,7 @@ object App {
         val current = sync ?: return
         sync = null
         current.close(tell = true)
-        say("Tu as quitté le groupe")
+        say(tr("Tu as quitté le groupe", "You left the group"))
     }
 
     /** The group plays a title: in place of what was playing. */

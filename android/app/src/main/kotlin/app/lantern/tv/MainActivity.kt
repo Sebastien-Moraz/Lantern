@@ -52,7 +52,7 @@ suspend fun <T> attempt(onError: (String) -> Unit = {}, block: suspend () -> T):
         block()
     } catch (e: JellyfinException) {
         // (the late answer to an account left meanwhile must not sign the new one out)
-        if (!e.unauthorized) onError(e.message ?: "erreur") else if (App.client === client) App.signOut()
+        if (!e.unauthorized) onError(e.message ?: tr("erreur", "error")) else if (App.client === client) App.signOut()
         null
     }
 }

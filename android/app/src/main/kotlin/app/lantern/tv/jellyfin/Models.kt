@@ -2,6 +2,8 @@
 // Jellyfin writes its fields in PascalCase (see `JSON`); missing ones take their default.
 package app.lantern.tv.jellyfin
 
+import app.lantern.tv.decimal
+import app.lantern.tv.tr
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.Locale
@@ -60,7 +62,7 @@ data class MediaStream(
     val realFrameRate: Float? = null,
     val bitRate: Long? = null,
 ) {
-    val label: String get() = displayTitle ?: language ?: "Piste $index"
+    val label: String get() = displayTitle ?: language ?: tr("Piste $index", "Track $index")
 
     /** Image subtitle (PGS, DVD…): only the server can draw it, into the picture. */
     val isImageSubtitle: Boolean
@@ -130,14 +132,12 @@ fun versionLabels(sources: List<MediaSource>): List<String> {
 /** A row of the technical information: its name, then one or several lines. */
 data class TechRow(val label: String, val lines: List<String>)
 
-private fun decimal(value: String) = value.replace('.', ',')
-
 /** "12,4 Go". */
-private fun gigabytes(size: Long) = decimal(String.format(Locale.ROOT, "%.1f Go", size / 1e9))
+private fun gigabytes(size: Long) = decimal(tr("%.1f Go", "%.1f GB"), size / 1e9)
 
 /** "23,976 i/s". */
 private fun frameRate(rate: Float): String =
-    decimal(String.format(Locale.ROOT, "%.3f", rate).trimEnd('0').trimEnd('.')) + " i/s"
+    decimal(String.format(Locale.ROOT, "%.3f", rate).trimEnd('0').trimEnd('.')) + tr(" i/s", " fps")
 
 private fun videoLine(v: MediaStream): String {
     val width = v.width ?: 0
@@ -162,22 +162,22 @@ private fun videoLine(v: MediaStream): String {
 }
 
 private fun trackLine(s: MediaStream): String {
-    val name = s.displayTitle ?: s.language ?: "Inconnue"
-    return if (s.isForced && !name.lowercase().contains("forc")) "$name (forcés)" else name
+    val name = s.displayTitle ?: s.language ?: tr("Inconnue", "Unknown")
+    return if (s.isForced && !name.lowercase().contains("forc")) tr("$name (forcés)", "$name (forced)") else name
 }
 
 /** "Informations techniques" of a file: video, audio tracks, subtitles, file (as on the desktop). */
 fun techRows(source: MediaSource): List<TechRow> = buildList {
-    source.video?.let(::videoLine)?.takeIf { it.isNotEmpty() }?.let { add(TechRow("Vidéo", listOf(it))) }
+    source.video?.let(::videoLine)?.takeIf { it.isNotEmpty() }?.let { add(TechRow(tr("Vidéo", "Video"), listOf(it))) }
     val audio = source.mediaStreams.filter { it.kind == "Audio" }.map(::trackLine)
     if (audio.isNotEmpty()) add(TechRow("Audio", audio))
     val subtitles = source.mediaStreams.filter { it.kind == "Subtitle" }.map(::trackLine)
-    if (subtitles.isNotEmpty()) add(TechRow("Sous-titres", listOf(subtitles.joinToString(" · "))))
+    if (subtitles.isNotEmpty()) add(TechRow(tr("Sous-titres", "Subtitles"), listOf(subtitles.joinToString(" · "))))
     val file = listOfNotNull(
         (source.path ?: source.container)?.takeIf { it.isNotEmpty() },
         source.size?.let(::gigabytes),
     ).joinToString(" · ")
-    if (file.isNotEmpty()) add(TechRow("Fichier", listOf(file)))
+    if (file.isNotEmpty()) add(TechRow(tr("Fichier", "File"), listOf(file)))
 }
 
 /** Someone who took part in a film or a series. */
@@ -227,7 +227,7 @@ fun List<Chapter>.previousBefore(pos: Double): Int? {
 
 /** Name of the chapter `index`, "Chapitre 3" if it has none. */
 fun List<Chapter>.label(index: Int): String =
-    getOrNull(index)?.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Chapitre ${index + 1}"
+    getOrNull(index)?.name?.trim()?.takeIf { it.isNotEmpty() } ?: tr("Chapitre ${index + 1}", "Chapter ${index + 1}")
 
 /** A catalogue item: library, film, series, season, episode, folder… */
 @Serializable
@@ -353,11 +353,11 @@ private fun decadeYears(decade: Int): IntRange =
     if (decade == BEFORE_DECADES) FIRST_FILM until FIRST_DECADE else decade..decade + 9
 
 /** "Années 2010", "Avant 1980". */
-fun decadeLabel(decade: Int): String = if (decade == BEFORE_DECADES) "Avant $FIRST_DECADE" else "Années $decade"
+fun decadeLabel(decade: Int): String = if (decade == BEFORE_DECADES) tr("Avant $FIRST_DECADE", "Before $FIRST_DECADE") else tr("Années $decade", "${decade}s")
 
 /**
  * Genres the server does not have for series, rebuilt from their tags (same table as the
- * desktop app): shown among the genres, filtered by any of their tags.
+ * desktop app): shown among the genres (see `genreLabel`), filtered by any of their tags.
  */
 val TAG_GENRES: Map<String, List<String>> = linkedMapOf(
     "Romance" to listOf("romance", "romcom", "high school romance", "adult romance"),

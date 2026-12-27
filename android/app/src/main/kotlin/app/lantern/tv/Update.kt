@@ -29,11 +29,11 @@ sealed interface UpdateCheck {
 
     /** Sentence shown to the user; `current`: the installed version. */
     fun message(current: String): String = when (this) {
-        UpToDate -> "À jour ($current)"
-        is Available -> "Version $version disponible — voir sur GitHub : $url"
-        NoRelease -> "Aucune version publiée pour le moment."
-        Offline -> "Impossible de joindre GitHub : vérifie la connexion."
-        Failed -> "GitHub n'a pas pu répondre, réessaie plus tard."
+        UpToDate -> tr("À jour ($current)", "Up to date ($current)")
+        is Available -> tr("Version $version disponible — voir sur GitHub : $url", "Version $version available — see on GitHub: $url")
+        NoRelease -> tr("Aucune version publiée pour le moment.", "No version published yet.")
+        Offline -> tr("Impossible de joindre GitHub : vérifie la connexion.", "Could not reach GitHub: check the connection.")
+        Failed -> tr("GitHub n'a pas pu répondre, réessaie plus tard.", "GitHub could not answer, try again later.")
     }
 }
 

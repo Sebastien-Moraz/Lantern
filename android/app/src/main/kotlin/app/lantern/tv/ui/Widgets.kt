@@ -110,11 +110,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.lantern.tv.App
 import app.lantern.tv.Screen
+import app.lantern.tv.decimal
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.Person
 import coil3.compose.AsyncImage
 import app.lantern.tv.jellyfin.userAvatarUrl
 import app.lantern.tv.jellyfin.Session
+import app.lantern.tv.tr
 import coil3.request.CachePolicy
 import androidx.compose.foundation.shape.CircleShape
 
@@ -350,7 +352,8 @@ fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, track: Color = C
 fun leftText(item: Item): String? {
     val p = item.progress ?: return null
     val left = item.runtimeSecs?.let { (it - item.resumeSecs).coerceAtLeast(0.0) } ?: return null
-    return "${(p * 100).toInt()} % · reste ${fmtRuntime(left)}"
+    val percent = (p * 100).toInt()
+    return tr("$percent % · reste ${fmtRuntime(left)}", "$percent% · ${fmtRuntime(left)} left")
 }
 
 /** Progress bar and what is left ("38 % · reste 24 min"), under a title. */
@@ -543,9 +546,9 @@ val LANDSCAPE_W = 204.dp
 fun cardSubtitle(item: Item, withKind: Boolean = false): String = buildList {
     if (withKind) {
         when (item.kind) {
-            "Movie" -> add("Film")
-            "Series" -> add("Série")
-            "Episode" -> add("Épisode")
+            "Movie" -> add(tr("Film", "Movie"))
+            "Series" -> add(tr("Série", "Series"))
+            "Episode" -> add(tr("Épisode", "Episode"))
         }
     }
     if (item.kind == "Episode") {
@@ -643,7 +646,7 @@ fun PersonCard(person: Person, modifier: Modifier = Modifier, onClick: () -> Uni
         }
         Spacer(Modifier.height(8.dp))
         Txt(person.name, size = 13.sp, color = T1, weight = FontWeight.SemiBold, maxLines = 1)
-        val role = if (person.kind == "Director") "Réalisation" else person.role.orEmpty()
+        val role = if (person.kind == "Director") tr("Réalisation", "Director") else person.role.orEmpty()
         if (role.isNotEmpty()) Txt(role, size = 12.sp, color = T3, maxLines = 1)
     }
 }
@@ -702,7 +705,7 @@ fun MetaLine(parts: List<String>, modifier: Modifier = Modifier, rating: Float? 
             if (parts.isNotEmpty()) Txt("·", size = 13.sp, color = T3)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconView(Icon.StarFilled, 13.dp, WARN)
-                Txt("%.1f".format(rating), size = 13.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
+                Txt(decimal("%.1f", rating), size = 13.sp, color = T2, weight = FontWeight.Medium, maxLines = 1)
             }
         }
     }

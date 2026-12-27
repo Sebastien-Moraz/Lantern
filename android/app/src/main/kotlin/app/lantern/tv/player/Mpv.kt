@@ -11,6 +11,9 @@
 // are forwarded to the main thread.
 package app.lantern.tv.player
 
+import app.lantern.tv.channelCount
+import app.lantern.tv.decimal
+import app.lantern.tv.tr
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.media.AudioManager
@@ -363,27 +366,29 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         fun n(name: String) = s(name)?.toDoubleOrNull()
         return buildList {
             val size = "${s("video-params/w") ?: "?"}×${s("video-params/h") ?: "?"}"
-            add("Vidéo" to listOfNotNull(s("video-format")?.uppercase(), size, n("container-fps")?.let { "%.3f i/s".format(it) }).joinToString(" · "))
-            s("video-params/gamma")?.let { add("Couleurs" to listOfNotNull(it, s("video-params/primaries"), s("video-params/pixelformat")).joinToString(" · ")) }
-            add("Décodage" to when (val hw = s("hwdec-current")) {
-                null, "no" -> "logiciel (processeur)"
-                else -> "matériel ($hw)"
+            add(tr("Vidéo", "Video") to listOfNotNull(s("video-format")?.uppercase(), size, n("container-fps")?.let { decimal(tr("%.3f i/s", "%.3f fps"), it) }).joinToString(" · "))
+            s("video-params/gamma")?.let { add(tr("Couleurs", "Colours") to listOfNotNull(it, s("video-params/primaries"), s("video-params/pixelformat")).joinToString(" · ")) }
+            add(tr("Décodage", "Decoding") to when (val hw = s("hwdec-current")) {
+                null, "no" -> tr("logiciel (processeur)", "software (processor)")
+                else -> tr("matériel ($hw)", "hardware ($hw)")
             })
-            add("Sortie" to listOfNotNull(
-                if (drawsSubtitles) "par le GPU, avec les sous-titres stylés" else "directe, à la résolution de la vidéo",
-                n("display-fps")?.let { "écran %.2f Hz".format(it) },
-                n("estimated-vf-fps")?.let { "affiché %.2f i/s".format(it) },
+            add(tr("Sortie", "Output") to listOfNotNull(
+                if (drawsSubtitles) tr("par le GPU, avec les sous-titres stylés", "through the GPU, with the styled subtitles") else tr("directe, à la résolution de la vidéo", "direct, at the resolution of the video"),
+                n("display-fps")?.let { decimal(tr("écran %.2f Hz", "screen %.2f Hz"), it) },
+                n("estimated-vf-fps")?.let { decimal(tr("affiché %.2f i/s", "shown %.2f fps"), it) },
             ).joinToString(" · "))
-            add("Images perdues" to "${s("frame-drop-count") ?: "0"} à l'affichage · ${s("decoder-frame-drop-count") ?: "0"} au décodage")
-            n("video-bitrate")?.let { add("Débit vidéo" to "%.1f Mb/s".format(it / 1e6)) }
+            val late = s("frame-drop-count") ?: "0"
+            val undecoded = s("decoder-frame-drop-count") ?: "0"
+            add(tr("Images perdues", "Dropped frames") to tr("$late à l'affichage · $undecoded au décodage", "$late on display · $undecoded in decoding"))
+            n("video-bitrate")?.let { add(tr("Débit vidéo", "Video bitrate") to decimal("%.1f Mb/s", it / 1e6)) }
             // ("spdif-eac3": the track goes out as it is, decoded by the amplifier or the TV)
             val out = s("audio-out-params/format")
             add("Audio" to listOfNotNull(
                 s("audio-codec-name")?.uppercase(),
-                s("audio-params/channel-count")?.let { "$it canaux" },
-                if (out?.startsWith("spdif") == true) "flux d'origine (passthrough)" else s("audio-out-params/channel-count")?.let { "sortie $it canaux" },
+                s("audio-params/channel-count")?.let { channelCount(it) },
+                if (out?.startsWith("spdif") == true) tr("flux d'origine (passthrough)", "original stream (passthrough)") else s("audio-out-params/channel-count")?.let { tr("sortie ", "output ") + channelCount(it) },
             ).joinToString(" · "))
-            n("demuxer-cache-duration")?.let { add("Cache" to "%.0f s en avance".format(it)) }
+            n("demuxer-cache-duration")?.let { add("Cache" to decimal(tr("%.0f s en avance", "%.0f s ahead"), it)) }
         }
     }
 

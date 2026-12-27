@@ -21,6 +21,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import app.lantern.tv.decimal
 import app.lantern.tv.jellyfin.trickplayFor
 import app.lantern.tv.player.Trickplay
 import androidx.compose.animation.animateContentSize
@@ -92,10 +93,7 @@ import app.lantern.tv.App
 import app.lantern.tv.PlayerScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
-import app.lantern.tv.SubPref
 import app.lantern.tv.jellyfin.Carry
-import app.lantern.tv.jellyfin.Lang
-import app.lantern.tv.jellyfin.SubWish
 import app.lantern.tv.jellyfin.Chapter
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
@@ -122,6 +120,7 @@ import app.lantern.tv.player.UpNext
 import app.lantern.tv.player.triggerStart
 import app.lantern.tv.player.passthroughFormats
 import app.lantern.tv.player.Track
+import app.lantern.tv.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -202,28 +201,21 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
     /** Choices made by hand earlier in this series. */
     private fun carry(): Carry? = App.carry?.takeIf { it.first == item.seriesId }?.second
 
-    /** Subtitle asked for by the settings (`null`: the automatic rule). */
-    private fun prefSub(): SubWish? = when (App.prefs.subtitles) {
-        SubPref.Auto -> null
-        SubPref.Full -> SubWish.Track(Lang.French, forced = false)
-        SubPref.Off -> SubWish.Off
-    }
-
-    /** What to start with: the choices made in the series, otherwise the settings. */
-    private fun wanted(): Carry {
-        val c = carry()
-        return Carry(audio = c?.audio ?: App.prefs.audio, sub = c?.sub ?: prefSub())
-    }
-
-    /** Tracks to start with (see `Tracks.pick`): never an image subtitle, which would need a transcode. */
+    /**
+     * Tracks to start with, from the choices made in the series, otherwise the settings (see
+     * `Tracks.pick`): never an image subtitle, which would need a transcode.
+     */
     fun defaults(): Wish {
-        val (a, s) = Tracks.pick(source, wanted())
+        val prefs = App.prefs
+        val (a, s) = Tracks.pick(source, carry(), prefs.audio, prefs.subtitles, prefs.subLang)
         return Wish(a, s?.takeIf { !it.isImageSubtitle })
     }
 
-    /** Subtitle going with the audio track `a` (forced for French audio, full otherwise). */
-    fun subtitleFor(a: MediaStream): MediaStream? =
-        Tracks.pick(source, Carry(audio = Tracks.lang(a), sub = prefSub())).second?.takeIf { !it.isImageSubtitle }
+    /** Subtitle going with the audio track `a`, by the settings (see `Tracks.subtitle`). */
+    fun subtitleFor(a: MediaStream): MediaStream? {
+        val prefs = App.prefs
+        return Tracks.subtitle(source, a, null, prefs.audio, prefs.subtitles, prefs.subLang).takeIf { it?.isImageSubtitle != true }
+    }
 
     /** A track chosen by hand: kept for the next episodes of the series. */
     fun rememberAudio(a: MediaStream) {
@@ -301,7 +293,7 @@ private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters
 internal val SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
 
 /** "1,25×", "1×". */
-internal fun fmtSpeed(speed: Double) = speed.toString().removeSuffix(".0").replace('.', ',') + "×"
+internal fun fmtSpeed(speed: Double) = decimal(speed.toString().removeSuffix(".0")) + "×"
 
 /**
  * A line of a menu. `detail`: second line (current value); `opens`: leads to another
@@ -394,7 +386,7 @@ fun Player(screen: PlayerScreen) {
                 val item = client.item(itemId)
                 val source = item.source(sourceId)
                 if (source == null) {
-                    error = "aucun fichier lisible pour cet élément"
+                    error = tr("aucun fichier lisible pour cet élément", "no playable file for this item")
                     return@attempt
                 }
                 val p = Playback(client, item, source)
@@ -444,7 +436,7 @@ fun Player(screen: PlayerScreen) {
         val p = playback ?: return
         notice = message
         App.scope.launch {
-            attempt({ notice = "Changement impossible : $it" }) {
+            attempt({ notice = tr("Changement impossible : $it", "Could not change: $it") }) {
                 open(p, quality, mpv.pos, audio, burn, Wish(audio, subtitle), force)
             }
         }
@@ -520,7 +512,7 @@ fun Player(screen: PlayerScreen) {
             delay(2500)
             if (!mpv.hardwareDecoding()) {
                 reload(App.quality, current.currentAudio(mpv.tracks), null, current.currentSubtitle(mpv.tracks),
-                    "Format non décodé par l'appareil : conversion par le serveur", force = true)
+                    tr("Format non décodé par l'appareil : conversion par le serveur", "Format not decoded by the device: converted by the server"), force = true)
             }
         }
     }
@@ -597,11 +589,11 @@ fun Player(screen: PlayerScreen) {
     }
 
     LaunchedEffect(mpv.failed) {
-        if (mpv.failed) error = "le fichier n'a pas pu être ouvert"
+        if (mpv.failed) error = tr("le fichier n'a pas pu être ouvert", "the file could not be opened")
     }
 
     LaunchedEffect(mpv.cutOff) {
-        if (mpv.cutOff) error = "la lecture s'est arrêtée à ${fmtTime(mpv.pos)} : la connexion au serveur a sans doute été perdue"
+        if (mpv.cutOff) error = tr("la lecture s'est arrêtée à ${fmtTime(mpv.pos)} : la connexion au serveur a sans doute été perdue", "playback stopped at ${fmtTime(mpv.pos)}: the connection to the server was probably lost")
     }
 
     // statistics refreshed every second while shown (read off the main thread)
@@ -612,10 +604,10 @@ fun Player(screen: PlayerScreen) {
         }
         while (true) {
             val method = when (val q = playback?.stream?.quality) {
-                null -> "Directe, sans transcodage"
-                else -> "Transcodée par le serveur · ${q.label}"
+                null -> tr("Directe, sans transcodage", "Direct, without transcoding")
+                else -> tr("Transcodée par le serveur · ${q.label}", "Transcoded by the server · ${q.label}")
             }
-            stats = listOf("Lecture" to method) + withContext(Dispatchers.Default) { mpv.stats() }
+            stats = listOf(tr("Lecture", "Playback") to method) + withContext(Dispatchers.Default) { mpv.stats() }
             delay(1000)
         }
     }
@@ -702,7 +694,7 @@ fun Player(screen: PlayerScreen) {
         val mine = followed() == null || App.sync?.leader == true
         if (App.prefs.autoSkip && mine && s.kind in setOf("Intro", "Recap") && id !in autoSkipped) {
             autoSkipped += id
-            notice = if (s.kind == "Intro") "Intro passée" else "Résumé passé"
+            notice = if (s.kind == "Intro") tr("Intro passée", "Intro skipped") else tr("Résumé passé", "Recap skipped")
             seekTo(s.end)
         }
     }
@@ -861,11 +853,11 @@ fun Player(screen: PlayerScreen) {
         if (message != null) {
             Box(Modifier.fillMaxSize().background(BG), Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Txt("Lecture impossible", size = 22.sp, weight = FontWeight.Bold)
+                    Txt(tr("Lecture impossible", "Playback failed"), size = 22.sp, weight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
                     Txt(message, size = 14.sp, color = T2)
                     Spacer(Modifier.height(8.dp))
-                    Txt("Retour pour revenir au catalogue.", size = 13.sp, color = T3)
+                    Txt(tr("Retour pour revenir au catalogue.", "Press back to return to the catalogue."), size = 13.sp, color = T3)
                 }
             }
             return@Box
@@ -926,11 +918,11 @@ fun Player(screen: PlayerScreen) {
 
         if (segment != null && menu == null && !upNextShown) {
             val label = when {
-                segment.kind == "Intro" -> "Passer l'intro"
-                segment.kind == "Recap" -> "Passer le résumé"
-                segmentEndsFile && current?.next != null -> "Épisode suivant"
-                segmentEndsFile -> "Terminer"
-                else -> "Passer le générique"
+                segment.kind == "Intro" -> tr("Passer l'intro", "Skip intro")
+                segment.kind == "Recap" -> tr("Passer le résumé", "Skip recap")
+                segmentEndsFile && current?.next != null -> tr("Épisode suivant", "Next episode")
+                segmentEndsFile -> tr("Terminer", "Finish")
+                else -> tr("Passer le générique", "Skip credits")
             }
             val icon = if (segmentEndsFile && current?.next != null) Icon.Next else Icon.ChevronRight
             AnimatedVisibility(
@@ -974,7 +966,7 @@ fun Player(screen: PlayerScreen) {
                         val follow = !current.subByHand
                         val sub = if (follow) current.subtitleFor(a) else text
                         when {
-                            quality != null -> reload(quality, a, if (follow) null else stream.burned, sub, "Changement de piste audio…")
+                            quality != null -> reload(quality, a, if (follow) null else stream.burned, sub, tr("Changement de piste audio…", "Changing audio track…"))
                             else -> {
                                 current.selectAudio(mpv, a)
                                 if (follow) current.selectText(mpv, sub)
@@ -982,99 +974,99 @@ fun Player(screen: PlayerScreen) {
                         }
                     }
                 }
-                Menu.Subtitles -> "Sous-titres" to listOf(
-                    Choice("Désactivés", nowSub == null) {
+                Menu.Subtitles -> tr("Sous-titres", "Subtitles") to listOf(
+                    Choice(tr("Désactivés", "Off"), nowSub == null) {
                         current.rememberSubtitle(null)
-                        if (stream?.burned != null) reload(App.quality, nowAudio, null, null, "Sous-titres désactivés…") else current.selectText(mpv, null)
+                        if (stream?.burned != null) reload(App.quality, nowAudio, null, null, tr("Sous-titres désactivés…", "Turning subtitles off…")) else current.selectText(mpv, null)
                     },
                 ) + current.subtitles.map { sub ->
-                    Choice(sub.label + if (sub.isImageSubtitle) " (incrusté par le serveur)" else "", sub == nowSub) {
+                    Choice(sub.label + if (sub.isImageSubtitle) tr(" (incrusté par le serveur)", " (burned in by the server)") else "", sub == nowSub) {
                         current.rememberSubtitle(sub)
                         when {
                             // image subtitle: only the server can draw it, into a transcoded picture
-                            sub.isImageSubtitle -> reload(quality ?: App.quality, nowAudio, sub, null, "Sous-titres incrustés par le serveur…")
-                            stream?.burned != null -> reload(App.quality, nowAudio, null, sub, "Changement de sous-titres…")
+                            sub.isImageSubtitle -> reload(quality ?: App.quality, nowAudio, sub, null, tr("Sous-titres incrustés par le serveur…", "Subtitles burned in by the server…"))
+                            stream?.burned != null -> reload(App.quality, nowAudio, null, sub, tr("Changement de sous-titres…", "Changing subtitles…"))
                             else -> current.selectText(mpv, sub)
                         }
                     }
                 }
                 Menu.Sound -> {
                     val sound = App.sound
-                    val amp = "Ampli / barre de son : flux d'origine · " +
-                        if (formats.isEmpty()) "aucun format accepté" else formats.joinToString(", ") { it.uppercase() }
+                    val amp = tr("Ampli / barre de son : flux d'origine · ", "Amplifier / sound bar: original stream · ") +
+                        if (formats.isEmpty()) tr("aucun format accepté", "no format accepted") else formats.joinToString(", ") { it.uppercase() }
                     // (the two output choices only exist when this libmpv can do passthrough)
                     val output = if (!PASSTHROUGH_IN_MPV) emptyList() else listOf(
                         // (the treatments need the decoded sound: they are turned off)
                         Choice(amp, sound.passthrough && !sound.decoded) {
                             App.chooseSound(Sound(passthrough = true))
                         },
-                        Choice("Décodé par l'appareil", !sound.passthrough || sound.decoded) {
+                        Choice(tr("Décodé par l'appareil", "Decoded by the device"), !sound.passthrough || sound.decoded) {
                             App.chooseSound(sound.copy(passthrough = false))
                         },
                     )
                     // (without the audio filters, the treatments go through a stereo mix)
-                    val stereo = if (PASSTHROUGH_IN_MPV) "" else " (stéréo)"
-                    "Son" to output + listOf(
-                        Choice("Renfort des dialogues$stereo", sound.dialogue) {
+                    val stereo = if (PASSTHROUGH_IN_MPV) "" else tr(" (stéréo)", " (stereo)")
+                    tr("Son", "Sound") to output + listOf(
+                        Choice(tr("Renfort des dialogues$stereo", "Dialogue boost$stereo"), sound.dialogue) {
                             App.chooseSound(sound.copy(dialogue = !sound.dialogue))
                         },
-                        Choice("Mode nuit$stereo", sound.night) {
+                        Choice(tr("Mode nuit$stereo", "Night mode$stereo"), sound.night) {
                             App.chooseSound(sound.copy(night = !sound.night))
                         },
                         Choice(
-                            "Normalisation du volume",
+                            tr("Normalisation du volume", "Volume normalization"),
                             sound.normalize,
-                            if (PASSTHROUGH_IN_MPV) null else "Sans effet dans cette version de l'application",
+                            if (PASSTHROUGH_IN_MPV) null else tr("Sans effet dans cette version de l'application", "No effect in this version of the app"),
                         ) {
                             App.chooseSound(sound.copy(normalize = !sound.normalize))
                         },
                     )
                 }
-                Menu.Settings -> "Réglages" to listOfNotNull(
+                Menu.Settings -> tr("Réglages", "Settings") to listOfNotNull(
                     App.sync?.group?.let { g ->
                         Choice("SyncPlay", false, groupBadge(g), opens = true) { menu = Menu.Group }
                     },
-                    Choice("Qualité", false, quality?.label ?: "Originale · ${current.source.resolutionLabel.orEmpty()}", opens = true) {
+                    Choice(tr("Qualité", "Quality"), false, quality?.label ?: tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), opens = true) {
                         menu = Menu.Quality
                     },
                     current.item.chapters.takeIf { it.isNotEmpty() }?.let { chapters ->
-                        Choice("Chapitres", false, chapters.currentAt(mpv.pos)?.let { chapters.label(it) } ?: "${chapters.size}", opens = true) {
+                        Choice(tr("Chapitres", "Chapters"), false, chapters.currentAt(mpv.pos)?.let { chapters.label(it) } ?: "${chapters.size}", opens = true) {
                             menu = Menu.Chapters
                         }
                     },
-                    Choice("Son", false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
+                    Choice(tr("Son", "Sound"), false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
                         menu = Menu.Sound
                     },
                     // (a group plays at the normal speed)
-                    if (followed() != null) null else Choice("Vitesse", false, fmtSpeed(mpv.speed), opens = true) {
+                    if (followed() != null) null else Choice(tr("Vitesse", "Speed"), false, fmtSpeed(mpv.speed), opens = true) {
                         menu = Menu.Speed
                     },
-                    Choice("Recommencer depuis le début", false) { seekTo(0.0) },
-                    Choice("Statistiques de lecture", showStats, if (showStats) "Affichées" else "Masquées") { showStats = !showStats },
+                    Choice(tr("Recommencer depuis le début", "Start over"), false) { seekTo(0.0) },
+                    Choice(tr("Statistiques de lecture", "Playback statistics"), showStats, if (showStats) tr("Affichées", "Shown") else tr("Masquées", "Hidden")) { showStats = !showStats },
                 )
                 Menu.Chapters -> {
                     val chapters = current.item.chapters
                     val now = chapters.currentAt(mpv.pos)
-                    "Chapitres" to chapters.mapIndexed { i, c ->
+                    tr("Chapitres", "Chapters") to chapters.mapIndexed { i, c ->
                         Choice(chapters.label(i), i == now, fmtTime(c.startSecs)) { seekToChapter(i) }
                     }
                 }
                 Menu.Group -> (App.sync?.group?.groupName ?: "SyncPlay") to listOf(
-                    Choice("Rester dans le groupe", true, App.sync?.group?.participants?.joinToString(", ")) {},
-                    Choice("Quitter le groupe", false) { App.leaveGroup() },
+                    Choice(tr("Rester dans le groupe", "Stay in the group"), true, App.sync?.group?.participants?.joinToString(", ")) {},
+                    Choice(tr("Quitter le groupe", "Leave the group"), false) { App.leaveGroup() },
                 )
-                Menu.Speed -> "Vitesse" to SPEEDS.map { s ->
+                Menu.Speed -> tr("Vitesse", "Speed") to SPEEDS.map { s ->
                     Choice(fmtSpeed(s), s == mpv.speed) { mpv.setSpeed(s) }
                 }
-                Menu.Quality -> "Qualité" to listOf(
-                    Choice("Originale · ${current.source.resolutionLabel.orEmpty()}", quality == null) {
+                Menu.Quality -> tr("Qualité", "Quality") to listOf(
+                    Choice(tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), quality == null) {
                         App.chooseQuality(null)
-                        if (quality != null) reload(null, nowAudio, null, text, "Passage en qualité originale…")
+                        if (quality != null) reload(null, nowAudio, null, text, tr("Passage en qualité originale…", "Switching to original quality…"))
                     },
                 ) + QUALITIES.filter { it.needsTranscode(current.source) }.map { q ->
                     Choice(q.label, q == quality) {
                         App.chooseQuality(q)
-                        if (q != quality) reload(q, nowAudio, stream?.burned, text, "Passage en ${q.label}…")
+                        if (q != quality) reload(q, nowAudio, stream?.burned, text, tr("Passage en ${q.label}…", "Switching to ${q.label}…"))
                     }
                 }
             }
@@ -1145,7 +1137,7 @@ private fun Controls(
                 Txt(now.format(clock), size = 19.sp, weight = FontWeight.Bold)
                 if (mpv.duration > 0) {
                     val end = now.plusSeconds(((mpv.duration - shown) / mpv.speed).coerceAtLeast(0.0).toLong())
-                    Txt("Fin à ${end.format(clock)}", size = 12.sp, color = T2, weight = FontWeight.Medium)
+                    Txt(tr("Fin à ${end.format(clock)}", "Ends at ${end.format(clock)}"), size = 12.sp, color = T2, weight = FontWeight.Medium)
                 }
                 App.sync?.group?.let { g ->
                     Spacer(Modifier.height(6.dp))
@@ -1185,7 +1177,7 @@ private fun Controls(
             ) {
                 RoundButton(
                     if (mpv.paused) Icon.Play else Icon.Pause,
-                    if (mpv.paused) "Lecture" else "Pause",
+                    if (mpv.paused) tr("Lecture", "Play") else "Pause",
                     onPlayPause,
                     Modifier.focusRequester(buttons),
                     big = true,
@@ -1193,16 +1185,16 @@ private fun Controls(
                 RoundButton(Icon.Back10, "−10 s", { onSeek(-10.0) })
                 RoundButton(Icon.Fwd10, "+10 s", { onSeek(10.0) })
                 if (playback?.next != null) {
-                    RoundButton(Icon.Next, "Épisode suivant", onNext)
+                    RoundButton(Icon.Next, tr("Épisode suivant", "Next episode"), onNext)
                 }
                 Spacer(Modifier.weight(1f))
                 if (playback != null && playback.audio.size > 1) {
                     RoundButton(Icon.Audio, "Audio", { onMenu(Menu.Audio) })
                 }
                 if (playback != null && playback.subtitles.isNotEmpty()) {
-                    RoundButton(Icon.Subtitles, "Sous-titres", { onMenu(Menu.Subtitles) })
+                    RoundButton(Icon.Subtitles, tr("Sous-titres", "Subtitles"), { onMenu(Menu.Subtitles) })
                 }
-                RoundButton(Icon.Settings, "Réglages", { onMenu(Menu.Settings) })
+                RoundButton(Icon.Settings, tr("Réglages", "Settings"), { onMenu(Menu.Settings) })
             }
         }
     }
@@ -1329,9 +1321,9 @@ private fun UpNextCard(
                 App.client.landscapeUrl(next)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             }
             Column(Modifier.weight(1f)) {
-                Overline("Épisode suivant")
+                Overline(tr("Épisode suivant", "Next episode"))
                 Txt(listOfNotNull(next.episodeCode, next.name).joinToString(" · "), size = 14.sp, weight = FontWeight.Bold, maxLines = 2)
-                Txt("Dans ${state.secondsLeft} s", size = 13.sp, color = T2)
+                Txt(tr("Dans ${state.secondsLeft} s", "In ${state.secondsLeft} s"), size = 13.sp, color = T2)
             }
         }
         ProgressBar(state.fraction, Modifier.fillMaxWidth())
@@ -1348,8 +1340,8 @@ private fun UpNextCard(
                 .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PillButton("Lire maintenant", onPlay, Modifier.focusRequester(playFocus), primary = true, icon = Icon.Play)
-            PillButton("Annuler", onCancel)
+            PillButton(tr("Lire maintenant", "Play now"), onPlay, Modifier.focusRequester(playFocus), primary = true, icon = Icon.Play)
+            PillButton(tr("Annuler", "Cancel"), onCancel)
         }
     }
 }

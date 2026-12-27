@@ -25,19 +25,20 @@ import app.lantern.tv.AddAccountScreen
 import app.lantern.tv.App
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.sameAccount
+import app.lantern.tv.tr
 
 @Composable
 fun Accounts(screen: AccountsScreen) {
     Column(Modifier.fillMaxSize(), Arrangement.Center, Alignment.CenterHorizontally) {
-        Txt("Qui regarde ?", size = 30.sp, weight = FontWeight.ExtraBold)
+        Txt(tr("Qui regarde ?", "Who's watching?"), size = 30.sp, weight = FontWeight.ExtraBold)
         Spacer(Modifier.height(34.dp))
         LazyRow(contentPadding = PaddingValues(horizontal = EDGE, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(26.dp)) {
             items(App.accounts, key = { "${it.server}|${it.userId}" }) { account ->
-                val name = account.userName.ifEmpty { "Compte" }
+                val name = account.userName.ifEmpty { tr("Compte", "Account") }
                 val current = account.sameAccount(App.client.session)
                 Tile(
                     name,
-                    if (current) "Compte actuel" else account.serverName.ifEmpty { account.server.substringAfter("://") },
+                    if (current) tr("Compte actuel", "Current account") else account.serverName.ifEmpty { account.server.substringAfter("://") },
                     Modifier.screenFocus(screen, account.userId, default = current),
                     { if (current) App.back() else App.useClient(Client(account)) },
                 ) {
@@ -47,7 +48,7 @@ fun Accounts(screen: AccountsScreen) {
                 }
             }
             item(key = "add") {
-                Tile("Ajouter un compte", null, Modifier.screenFocus(screen, "add"), { App.open(AddAccountScreen()) }) {
+                Tile(tr("Ajouter un compte", "Add an account"), null, Modifier.screenFocus(screen, "add"), { App.open(AddAccountScreen()) }) {
                     IconView(Icon.Add, 40.dp, T2)
                 }
             }

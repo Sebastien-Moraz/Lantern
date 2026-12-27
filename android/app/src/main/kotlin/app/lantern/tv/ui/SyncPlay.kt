@@ -33,24 +33,25 @@ import app.lantern.tv.SyncPlayScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.jellyfin.SyncPlayGroup
 import app.lantern.tv.jellyfin.SyncPlayRequest
+import app.lantern.tv.tr
 import kotlinx.coroutines.delay
 
 /** What a group is doing, in words. */
 internal fun stateLabel(group: SyncPlayGroup): String = when (group.state) {
-    "Playing" -> "Lecture en cours"
-    "Paused" -> "En pause"
-    "Waiting" -> "En attente des participants"
-    else -> "Rien en lecture"
+    "Playing" -> tr("Lecture en cours", "Playing")
+    "Paused" -> tr("En pause", "Paused")
+    "Waiting" -> tr("En attente des participants", "Waiting for participants")
+    else -> tr("Rien en lecture", "Nothing playing")
 }
 
 /** "Salon · 3", shown in the player. */
 internal fun groupBadge(group: SyncPlayGroup): String =
-    "${group.groupName} · ${group.participants.size}" + if (group.state == "Waiting") " · en attente" else ""
+    "${group.groupName} · ${group.participants.size}" + if (group.state == "Waiting") tr(" · en attente", " · waiting") else ""
 
 /** Error of the server, or what it means for a group. */
 private fun groupError(e: String) =
     // (a right of the account, given in the server's dashboard)
-    if ("erreur HTTP 403" in e) "Ton compte n'a pas le droit d'utiliser SyncPlay." else e
+    if ("HTTP 403" in e) tr("Ton compte n'a pas le droit d'utiliser SyncPlay.", "Your account is not allowed to use SyncPlay.") else e
 
 @Composable
 fun SyncPlayPage(screen: SyncPlayScreen) {
@@ -75,7 +76,7 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
         attempt({ screen.error = groupError(it) }) {
             App.client.syncPlay(request)
             delay(10_000)
-            screen.error = "Le serveur n'a pas répondu."
+            screen.error = tr("Le serveur n'a pas répondu.", "The server did not answer.")
         }
         screen.entering = null
     }
@@ -91,7 +92,7 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
                 Column {
                     PageTitle(Icon.Users, "SyncPlay", null)
                     Txt(
-                        "Regarde une vidéo à plusieurs : lecture, pause et avancement sont les mêmes pour tout le groupe.",
+                        tr("Regarde une vidéo à plusieurs : lecture, pause et avancement sont les mêmes pour tout le groupe.", "Watch a video together: play, pause and position are the same for the whole group."),
                         Modifier.padding(bottom = 12.dp),
                         size = 14.sp,
                         color = T2,
@@ -105,8 +106,8 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
                 item("create") {
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         PillButton(
-                            "Créer un groupe",
-                            { enter(SyncPlayRequest.New("Groupe de ${App.client.session.userName}")) },
+                            tr("Créer un groupe", "Create a group"),
+                            { enter(SyncPlayRequest.New(tr("Groupe de ${App.client.session.userName}", "${App.client.session.userName}'s group"))) },
                             Modifier.screenFocus(screen, "create", default = true),
                             primary = true,
                             icon = Icon.Add,
@@ -114,11 +115,11 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
                         if (screen.entering != null) Spinner(size = 24.dp)
                     }
                 }
-                item("open") { SectionTitle("Groupes ouverts", Modifier.padding(top = 22.dp, bottom = 4.dp)) }
+                item("open") { SectionTitle(tr("Groupes ouverts", "Open groups"), Modifier.padding(top = 22.dp, bottom = 4.dp)) }
                 val groups = screen.groups
                 when {
                     groups == null -> if (screen.error == null) item("loading") { Spinner(size = 28.dp) }
-                    groups.isEmpty() -> item("none") { Txt("Aucun groupe sur le serveur pour l'instant.", size = 14.sp, color = T3) }
+                    groups.isEmpty() -> item("none") { Txt(tr("Aucun groupe sur le serveur pour l'instant.", "No group on the server yet."), size = 14.sp, color = T3) }
                     else -> items(groups, key = { it.groupId }) { g ->
                         GroupRow(g, Modifier.screenFocus(screen, g.groupId)) { enter(SyncPlayRequest.Join(g.groupId)) }
                     }
@@ -150,7 +151,7 @@ private fun GroupRow(group: SyncPlayGroup, modifier: Modifier, onJoin: () -> Uni
                     maxLines = 1,
                 )
             }
-            Txt("Rejoindre", size = 14.sp, color = if (focused) BG else ACCENT, weight = FontWeight.Bold, maxLines = 1)
+            Txt(tr("Rejoindre", "Join"), size = 14.sp, color = if (focused) BG else ACCENT, weight = FontWeight.Bold, maxLines = 1)
         }
     }
 }
@@ -169,8 +170,8 @@ private fun JoinedGroup(screen: SyncPlayScreen, group: SyncPlayGroup) {
             for (name in group.participants) Tag(name)
         }
         Spacer(Modifier.height(18.dp))
-        Txt("Lance un film ou un épisode du catalogue : il démarre chez tout le monde.", size = 13.sp, color = T2)
+        Txt(tr("Lance un film ou un épisode du catalogue : il démarre chez tout le monde.", "Play a movie or an episode from the catalogue: it starts for everyone."), size = 13.sp, color = T2)
         Spacer(Modifier.height(18.dp))
-        PillButton("Quitter le groupe", { App.leaveGroup() }, Modifier.screenFocus(screen, "leave", default = true), icon = Icon.SignOut)
+        PillButton(tr("Quitter le groupe", "Leave the group"), { App.leaveGroup() }, Modifier.screenFocus(screen, "leave", default = true), icon = Icon.SignOut)
     }
 }

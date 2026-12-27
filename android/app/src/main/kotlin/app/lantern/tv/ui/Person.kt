@@ -13,6 +13,8 @@ import app.lantern.tv.App
 import app.lantern.tv.PersonScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
+import app.lantern.tv.titleCount
+import app.lantern.tv.tr
 
 @Composable
 fun PersonPage(screen: PersonScreen) {
@@ -24,11 +26,11 @@ fun PersonPage(screen: PersonScreen) {
         items != null -> Box(Modifier.fillMaxSize().padding(start = 20.dp)) {
             PosterGrid(screen, screen.grid, items, withKind = true) {
                 fullLine("title") {
-                    PageTitle(null, screen.person.name, if (items.size > 1) "${items.size} titres" else "${items.size} titre")
+                    PageTitle(null, screen.person.name, titleCount(items.size))
                 }
             }
         }
-        screen.error != null -> Notice("Chargement impossible : ${screen.error}", error = true)
+        screen.error != null -> Notice(tr("Chargement impossible : ${screen.error}", "Could not load: ${screen.error}"), error = true)
         else -> Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
     }
 }

@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
 import app.lantern.tv.BuildConfig
+import app.lantern.tv.tr
 
 data class Sound(
     /** Sends Dolby / DTS tracks as they are when the amplifier, sound bar or TV takes them. */
@@ -31,11 +32,11 @@ data class Sound(
 
     /** Short description; `custom`: with the app's own ffmpeg (see `PASSTHROUGH_IN_MPV`). */
     fun describe(custom: Boolean) = listOfNotNull(
-        if (custom && passthrough && !decoded) "flux d'origine" else null,
-        if (dialogue) "dialogues" else null,
-        if (night) "nuit" else null,
-        if (custom && normalize) "normalisé" else null,
-    ).joinToString(" · ").ifEmpty { "décodé" }
+        if (custom && passthrough && !decoded) tr("flux d'origine", "original stream") else null,
+        if (dialogue) tr("dialogues", "dialogue") else null,
+        if (night) tr("nuit", "night") else null,
+        if (custom && normalize) tr("normalisé", "normalized") else null,
+    ).joinToString(" · ").ifEmpty { tr("décodé", "decoded") }
 
     fun encode() = "$passthrough,$dialogue,$night,$normalize"
 

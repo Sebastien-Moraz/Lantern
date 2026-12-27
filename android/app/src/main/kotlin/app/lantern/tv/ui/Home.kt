@@ -59,6 +59,8 @@ import app.lantern.tv.StartPage
 import app.lantern.tv.attempt
 import app.lantern.tv.catalogueVersion
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.seasonCount
+import app.lantern.tv.tr
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -74,11 +76,11 @@ private suspend fun loadHome(): HomeData = coroutineScope {
     val libraries = views.await().filter { it.collectionType in setOf("movies", "tvshows") }
     val latest = libraries.map { lib -> lib to async { client.latest(lib.id, 16) } }
     val rows = buildList {
-        add(HomeRow("resume", "Reprendre", resume.await(), landscape = true))
-        add(HomeRow("nextup", "À suivre", nextUp.await(), landscape = true))
-        add(HomeRow("favorites", "Favoris", favorites.await(), landscape = false))
+        add(HomeRow("resume", resume.await(), landscape = true))
+        add(HomeRow("nextup", nextUp.await(), landscape = true))
+        add(HomeRow("favorites", favorites.await(), landscape = false))
         for ((lib, items) in latest) {
-            add(HomeRow("latest-${lib.id}", "Ajouts récents — ${lib.name}", items.await(), landscape = false))
+            add(HomeRow("latest-${lib.id}", items.await(), landscape = false, library = lib.name))
         }
     }.filter { it.items.isNotEmpty() }
     // (the navigation lists what plays video: no music, books or photos)
@@ -142,7 +144,7 @@ fun Home(screen: HomeScreen) {
 
     val data = screen.data
     if (data == null) {
-        screen.error?.let { Notice("Chargement impossible : $it", error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
+        screen.error?.let { Notice(tr("Chargement impossible : $it", "Could not load: $it"), error = true) } ?: Box(Modifier.fillMaxSize(), Alignment.Center) { Spinner() }
         return
     }
 
@@ -156,7 +158,7 @@ fun Home(screen: HomeScreen) {
         Column(Modifier.fillMaxSize().padding(start = RAIL_W).focusRestorer()) {
             Hero(described, Modifier.padding(top = 30.dp).height(226.dp))
             if (data.rows.isEmpty()) {
-                Notice("Rien à afficher pour l'instant : choisis une bibliothèque à gauche.")
+                Notice(tr("Rien à afficher pour l'instant : choisis une bibliothèque à gauche.", "Nothing to show yet: choose a library on the left."))
             }
             // the row of the focused card is kept at the top of the list: its cards sit
             // just under its title, whatever the direction the focus came from
@@ -228,12 +230,20 @@ private fun Backdrop(item: Item?) {
     }
 }
 
+/** Title of a row (made when it is shown: the language may change while the rows are kept). */
+private fun rowTitle(row: HomeRow): String = when (row.key) {
+    "resume" -> tr("Reprendre", "Continue watching")
+    "nextup" -> tr("À suivre", "Next up")
+    "favorites" -> tr("Favoris", "Favorites")
+    else -> tr("Ajouts récents — ", "Recently added — ") + row.library.orEmpty()
+}
+
 /** What the row of a card says about it, above its title: "REPRENDRE", "À SUIVRE"… */
 private fun overline(row: HomeRow): String = when {
-    row.key == "resume" -> "Reprendre"
-    row.key == "nextup" -> "À suivre"
-    row.key == "favorites" -> "Favori"
-    else -> "Ajout récent · " + row.title.substringAfter("— ")
+    row.key == "resume" -> tr("Reprendre", "Continue watching")
+    row.key == "nextup" -> tr("À suivre", "Next up")
+    row.key == "favorites" -> tr("Favori", "Favorite")
+    else -> tr("Ajout récent · ", "Recently added · ") + row.library.orEmpty()
 }
 
 /** Overline, title (its logo when there is one), facts, progress and overview of the focused card. */
@@ -259,7 +269,7 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
                 }
                 item.productionYear?.let { add("$it") }
                 item.runtimeSecs?.takeIf { item.kind != "Series" }?.let { add(fmtRuntime(it)) }
-                if (item.kind == "Series") item.childCount?.let { add(if (it > 1) "$it saisons" else "1 saison") }
+                if (item.kind == "Series") item.childCount?.let { add(seasonCount(it)) }
                 if (item.genres.isNotEmpty()) add(item.genres.take(3).joinToString(", "))
             },
             rating = item.communityRating,
@@ -278,7 +288,7 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
 @Composable
 private fun CardRow(screen: HomeScreen, data: HomeData, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
     Column(Modifier.padding(bottom = 20.dp)) {
-        SectionTitle(row.title, Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
+        SectionTitle(rowTitle(row), Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
         LazyRow(
             state = screen.rows.getOrPut(row.key) { LazyListState() },
             contentPadding = PaddingValues(start = PAGE_X, end = EDGE),
