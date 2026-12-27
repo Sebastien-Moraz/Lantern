@@ -35,7 +35,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 private const val CLIENT_NAME = "Lantern"
-private const val CLIENT_VERSION = "0.1.0"
+private val CLIENT_VERSION get() = app.lantern.tv.BuildConfig.VERSION_NAME
 
 /** Fields requested for lists (posters, progress): without the overviews. */
 private const val LIST_FIELDS = "PrimaryImageAspectRatio,ChildCount"

@@ -367,6 +367,13 @@ impl Browser {
                 )
         }));
 
+        let about = card().child(row(
+            concat!("Lantern ", env!("CARGO_PKG_VERSION")),
+            Some("Lecteur Jellyfin · lecture par libmpv"),
+            div(),
+            true,
+        ));
+
         let page = div()
             .id("prefs")
             .size_full()
@@ -402,7 +409,9 @@ impl Browser {
                     .child(div().mt_8().mb_3().child(section_title("Interface")))
                     .child(interface)
                     .child(div().mt_8().mb_3().child(section_title("Serveur et comptes")))
-                    .child(server),
+                    .child(server)
+                    .child(div().mt_8().mb_3().child(section_title("À propos")))
+                    .child(about),
             );
         self.scrolling(page, cx)
     }
