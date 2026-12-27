@@ -50,6 +50,8 @@ sealed class Screen {
 class HomeScreen : Screen() {
     var data by mutableStateOf<HomeData?>(null)
     var error by mutableStateOf<String?>(null)
+    /** The "Ouvrir Lantern sur" preference has been applied once for this session. */
+    var startPageApplied = false
     val list = LazyListState()
     val rows = HashMap<String, LazyListState>()
 }
@@ -117,6 +119,9 @@ class SettingsScreen : Screen() {
 /** Subtitles chosen at the start of a playback. */
 enum class SubPref { Auto, Full, Off }
 
+/** Page the app opens on. */
+enum class StartPage { Home, LastLibrary }
+
 /**
  * Playback settings (the "Réglages" page), kept between launches. A track chosen by hand
  * in a series still wins for its next episodes.
@@ -136,6 +141,13 @@ data class Prefs(
     val hideAfter: Int = 5,
     /** Accent of the interface, RGB (see `ACCENTS`). */
     val accent: Int = 0x3FD0F2,
+    /** Speed each playback starts at. */
+    val speed: Double = 1.0,
+    /** Shows the statistics panel when a playback starts. */
+    val statsAtLaunch: Boolean = false,
+    val startPage: StartPage = StartPage.Home,
+    /** Last library opened (for `StartPage.LastLibrary`). */
+    val lastLibraryId: String? = null,
 )
 
 /** `start`: position in seconds; `null` resumes where the user stopped (if the settings say so). */
@@ -174,9 +186,14 @@ object App {
             .putString("prefs", JSON.encodeToString(Prefs.serializer(), p)).apply()
     }
 
-    /** Back to the default settings (quality, sound, playback). */
+    /** A library was opened: the app can open on it next time. */
+    fun rememberLibrary(id: String) {
+        if (id != prefs.lastLibraryId) choosePrefs(prefs.copy(lastLibraryId = id))
+    }
+
+    /** Back to the default settings (quality, sound, playback); the last library is kept. */
     fun resetPrefs() {
-        choosePrefs(Prefs())
+        choosePrefs(Prefs(lastLibraryId = prefs.lastLibraryId))
         chooseQuality(null)
         chooseSound(Sound())
     }

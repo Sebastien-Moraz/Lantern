@@ -279,10 +279,16 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
-private enum class Menu { Audio, Subtitles, Settings, Quality, Sound }
+private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed }
 
 /** Menus opened from "Réglages": back returns to it. */
-private val SUBMENUS = setOf(Menu.Quality, Menu.Sound)
+private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed)
+
+/** Playback speeds on offer. */
+internal val SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+
+/** "1,25×", "1×". */
+internal fun fmtSpeed(speed: Double) = speed.toString().removeSuffix(".0").replace('.', ',') + "×"
 
 /**
  * A line of a menu. `detail`: second line (current value); `opens`: leads to another
@@ -321,7 +327,7 @@ fun Player(screen: PlayerScreen) {
     var rootFocused by remember { mutableStateOf(false) }
     // statistics panel: `null` when hidden
     var stats by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
-    var showStats by remember { mutableStateOf(false) }
+    var showStats by remember { mutableStateOf(App.prefs.statsAtLaunch) }
     var wantButtons by remember { mutableStateOf(false) }
     // short message at the top right (quality change…)
     var notice by remember { mutableStateOf<String?>(null) }
@@ -411,6 +417,8 @@ fun Player(screen: PlayerScreen) {
     LaunchedEffect(Unit) {
         runCatching { root.requestFocus() }
         mpv.applySound(App.sound, formats)
+        // (once: the next episodes keep the speed chosen in the menu)
+        mpv.setSpeed(App.prefs.speed)
         play(screen.itemId, screen.start)
     }
 
@@ -839,19 +847,29 @@ fun Player(screen: PlayerScreen) {
                         if (formats.isEmpty()) "aucun format accepté" else formats.joinToString(", ") { it.uppercase() }
                     // (the two output choices only exist when this libmpv can do passthrough)
                     val output = if (!PASSTHROUGH_IN_MPV) emptyList() else listOf(
+                        // (the treatments need the decoded sound: they are turned off)
                         Choice(amp, sound.passthrough && !sound.decoded) {
                             App.chooseSound(Sound(passthrough = true))
                         },
-                        Choice("Décodé par l'appareil", !sound.passthrough && !sound.decoded) {
-                            App.chooseSound(Sound(passthrough = false))
+                        Choice("Décodé par l'appareil", !sound.passthrough || sound.decoded) {
+                            App.chooseSound(sound.copy(passthrough = false))
                         },
                     )
+                    // (without the audio filters, the treatments go through a stereo mix)
+                    val stereo = if (PASSTHROUGH_IN_MPV) "" else " (stéréo)"
                     "Son" to output + listOf(
-                        Choice("Renfort des dialogues (stéréo)", sound.dialogue) {
+                        Choice("Renfort des dialogues$stereo", sound.dialogue) {
                             App.chooseSound(sound.copy(dialogue = !sound.dialogue))
                         },
-                        Choice("Mode nuit (stéréo)", sound.night) {
+                        Choice("Mode nuit$stereo", sound.night) {
                             App.chooseSound(sound.copy(night = !sound.night))
+                        },
+                        Choice(
+                            "Normalisation du volume",
+                            sound.normalize,
+                            if (PASSTHROUGH_IN_MPV) null else "Sans effet dans cette version de l'application",
+                        ) {
+                            App.chooseSound(sound.copy(normalize = !sound.normalize))
                         },
                     )
                 }
@@ -862,9 +880,15 @@ fun Player(screen: PlayerScreen) {
                     Choice("Son", false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
                         menu = Menu.Sound
                     },
+                    Choice("Vitesse", false, fmtSpeed(mpv.speed), opens = true) {
+                        menu = Menu.Speed
+                    },
                     Choice("Recommencer depuis le début", false) { mpv.seekTo(0.0) },
                     Choice("Statistiques de lecture", showStats, if (showStats) "Affichées" else "Masquées") { showStats = !showStats },
                 )
+                Menu.Speed -> "Vitesse" to SPEEDS.map { s ->
+                    Choice(fmtSpeed(s), s == mpv.speed) { mpv.setSpeed(s) }
+                }
                 Menu.Quality -> "Qualité" to listOf(
                     Choice("Originale · ${current.source.resolutionLabel.orEmpty()}", quality == null) {
                         App.chooseQuality(null)
@@ -943,7 +967,7 @@ private fun Controls(
             Column(horizontalAlignment = Alignment.End) {
                 Txt(now.format(clock), size = 19.sp, weight = FontWeight.Bold)
                 if (mpv.duration > 0) {
-                    val end = now.plusSeconds((mpv.duration - shown).coerceAtLeast(0.0).toLong())
+                    val end = now.plusSeconds(((mpv.duration - shown) / mpv.speed).coerceAtLeast(0.0).toLong())
                     Txt("Fin à ${end.format(clock)}", size = 12.sp, color = T2, weight = FontWeight.Medium)
                 }
             }

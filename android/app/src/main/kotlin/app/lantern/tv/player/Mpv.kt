@@ -72,6 +72,10 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     var duration by mutableDoubleStateOf(0.0)
     var paused by mutableStateOf(false)
 
+    /** Playback speed, kept from one file to the next (see `setSpeed`). */
+    var speed by mutableDoubleStateOf(1.0)
+        private set
+
     /** Waiting for the network (or the file is not opened yet). */
     var buffering by mutableStateOf(true)
 
@@ -115,6 +119,12 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     }.getOrDefault(0)
     private var effect: DynamicsProcessing? = null
     private var sound: Sound? = null
+    private var formats: List<String> = emptyList()
+
+    /** What mpv was last given for the sound: options, filters, and the channels they are for. */
+    private var audioOptions: Map<String, String>? = null
+    private var filters = ""
+    private var layout = ""
     private val displays = context.getSystemService(DisplayManager::class.java)
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {}
@@ -183,6 +193,8 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         lib.observeProperty("container-fps", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         lib.observeProperty("video-params/aspect", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
         lib.observeProperty("sub-text", MPVLib.MpvFormat.MPV_FORMAT_STRING)
+        // (the audio filters depend on the channels of the track)
+        if (PASSTHROUGH_IN_MPV) lib.observeProperty("audio-params/channels", MPVLib.MpvFormat.MPV_FORMAT_STRING)
     }
 
     /** Runs on the main thread, unless the player is gone. */
@@ -196,6 +208,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         when (property) {
             "track-list" -> readTracks()
             "sub-text" -> ui { subtitle = "" }
+            "audio-params/channels" -> ui { layoutKnown("") }
         }
     }
 
@@ -229,6 +242,13 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             if (app.lantern.tv.BuildConfig.DEBUG) android.util.Log.d("lantern", "subtitle: ${value.length} characters")
             ui { subtitle = value }
         }
+        if (property == "audio-params/channels") ui { layoutKnown(value) }
+    }
+
+    /** Channels of the track being played ("5.1(side)"), empty while there is none. */
+    private fun layoutKnown(value: String) {
+        layout = value
+        updateFilters()
     }
 
     override fun event(eventId: Int) {
@@ -442,33 +462,75 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
      */
     fun applySound(value: Sound, formats: List<String>) {
         if (destroyed || value == sound) return
-        val first = sound == null
         sound = value
+        this.formats = formats
+        updateAudio()
+    }
+
+    /** Playback speed, 1 being the normal one. (`JvmName`: the setter of `speed` has the same name) */
+    @JvmName("changeSpeed")
+    fun setSpeed(value: Double) {
+        if (destroyed || value == speed) return
+        speed = value
+        send { lib.setPropertyDouble("speed", value) }
+        // (a compressed track cannot be sped up: it is decoded meanwhile)
+        if (sound != null) updateAudio()
+    }
+
+    /** Sets mpv's audio options from `sound` and `speed`. */
+    private fun updateAudio() {
+        val value = sound ?: return
+        val options = if (PASSTHROUGH_IN_MPV) {
+            // the treatments are audio filters (see `updateFilters`)
+            val direct = value.passthrough && !value.decoded && speed == 1.0
+            mapOf("audio-spdif" to if (direct) formats.joinToString(",") else "")
+        } else {
+            fallbackOptions(value)
+        }
+        // (filters no longer wanted go first: they cannot take a compressed track)
+        if (!value.decoded) updateFilters()
+        if (options != audioOptions) {
+            val first = audioOptions == null
+            audioOptions = options
+            // a track being played is closed, then opened again with the new output
+            val current = if (first || !loaded) null else tracks.firstOrNull { it.type == "audio" && it.selected }?.id
+            send {
+                if (current != null) lib.setPropertyString("aid", "no")
+                for ((k, v) in options) lib.setPropertyString(k, v)
+                if (current != null) lib.setPropertyString("aid", "$current")
+            }
+        }
+        updateFilters()
+    }
+
+    /** Sets mpv's audio filters for the "Son" setting and the channels of the track. */
+    private fun updateFilters() {
+        if (!PASSTHROUGH_IN_MPV) return
+        val af = audioFilters(sound ?: return, layout)
+        if (af == filters) return
+        filters = af
+        send { lib.setPropertyString("af", af) }
+    }
+
+    /**
+     * The treatments without the audio filters (published libmpv): mpv's own mix into
+     * stereo and the system's sound effects. The normalisation has no equivalent there.
+     */
+    private fun fallbackOptions(value: Sound): Map<String, String> {
         // mpv's own mix into stereo: the only place where the centre channel can be
-        // raised (this build has no audio filter); +4.6 dB on top of the usual -3 dB
-        val stereo = value.decoded
-        val compressor = if (value.night) nightEffect(true) else if (value.dialogue) nightEffect(false) else null
+        // raised; +4.6 dB on top of the usual -3 dB
+        val stereo = value.dialogue || value.night
         effect?.release()
-        effect = compressor
-        for ((k, v) in listOf(
-            "audio-spdif" to if (value.passthrough && !value.decoded) formats.joinToString(",") else "",
+        effect = if (stereo) nightEffect(value.night) else null
+        val limited = effect != null
+        return mapOf(
             "audio-channels" to if (stereo) "stereo" else "auto-safe",
             "audio-swresample-o" to if (value.dialogue) "center_mix_level=1.2" else "",
             // the raised centre must not clip: the limiter of `nightEffect`, or a quieter mix
-            "audio-normalize-downmix" to if (value.dialogue && compressor == null) "yes" else "no",
+            "audio-normalize-downmix" to if (value.dialogue && !limited) "yes" else "no",
             // without the system's compressor: at least the one described in Dolby tracks
-            "ad-lavc-ac3drc" to if (value.night && compressor == null) "1" else "0",
-        )) {
-            send { lib.setPropertyString(k, v) }
-        }
-        // a track being played is opened again with the new output
-        if (!first && loaded) {
-            val current = tracks.firstOrNull { it.type == "audio" && it.selected }?.id ?: return
-            send {
-                lib.setPropertyString("aid", "no")
-                lib.setPropertyString("aid", "$current")
-            }
-        }
+            "ad-lavc-ac3drc" to if (value.night && !limited) "1" else "0",
+        )
     }
 
     /**

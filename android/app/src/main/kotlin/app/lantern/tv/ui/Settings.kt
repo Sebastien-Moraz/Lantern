@@ -43,9 +43,12 @@ import app.lantern.tv.AccountsScreen
 import app.lantern.tv.App
 import app.lantern.tv.BuildConfig
 import app.lantern.tv.SettingsScreen
+import app.lantern.tv.StartPage
 import app.lantern.tv.SubPref
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.QUALITIES
+import app.lantern.tv.player.PASSTHROUGH_IN_MPV
+import app.lantern.tv.player.Sound
 import app.lantern.tv.player.passthroughFormats
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -146,6 +149,11 @@ fun Settings(screen: SettingsScreen) {
                         ) { App.choosePrefs(prefs.copy(subtitles = it)) }
                     }
                 }
+                item("speed") {
+                    ChoiceRow("Vitesse", null) {
+                        Choices(screen, "speed", SPEEDS, prefs.speed, { fmtSpeed(it) }) { App.choosePrefs(prefs.copy(speed = it)) }
+                    }
+                }
                 item("resume") {
                     SwitchRow(screen, "resume", "Reprendre là où je me suis arrêté", "Sinon la lecture repart toujours du début.", prefs.resume) {
                         App.choosePrefs(prefs.copy(resume = it))
@@ -169,12 +177,19 @@ fun Settings(screen: SettingsScreen) {
 
                 item("sound") { Section("Son") }
                 item("output") {
-                    InfoRow(
-                        "Sortie",
-                        "Décodé par l'appareil",
-                        if (formats.isEmpty()) "La sortie HDMI n'annonce aucun format Dolby ou DTS."
-                        else "La sortie HDMI accepte : " + formats.joinToString(", ") { it.uppercase() } + ".",
-                    )
+                    val accepted = if (formats.isEmpty()) "La sortie HDMI n'annonce aucun format Dolby ou DTS."
+                    else "La sortie HDMI accepte : " + formats.joinToString(", ") { it.uppercase() } + "."
+                    if (PASSTHROUGH_IN_MPV) {
+                        ChoiceRow("Sortie", "$accepted Le flux d'origine désactive les traitements ci-dessous.") {
+                            Choices(
+                                screen, "output",
+                                listOf(true, false), sound.passthrough && !sound.decoded,
+                                { if (it) "Flux d'origine (HDMI)" else "Décodé par l'appareil" },
+                            ) { App.chooseSound(if (it) Sound(passthrough = true) else sound.copy(passthrough = false)) }
+                        }
+                    } else {
+                        InfoRow("Sortie", "Décodé par l'appareil", accepted)
+                    }
                 }
                 item("dialogue") {
                     SwitchRow(screen, "dialogue", "Renfort des dialogues", "Les voix des pistes 5.1 et 7.1 ressortent davantage.", sound.dialogue) {
@@ -184,6 +199,31 @@ fun Settings(screen: SettingsScreen) {
                 item("night") {
                     SwitchRow(screen, "night", "Mode nuit", "Moins d'écart entre les passages faibles et les passages forts.", sound.night) {
                         App.chooseSound(sound.copy(night = it))
+                    }
+                }
+                item("normalize") {
+                    SwitchRow(
+                        screen, "normalize", "Normalisation du volume",
+                        "Même niveau d'une vidéo à l'autre." + if (PASSTHROUGH_IN_MPV) "" else " Sans effet dans cette version de l'application.",
+                        sound.normalize,
+                    ) {
+                        App.chooseSound(sound.copy(normalize = it))
+                    }
+                }
+
+                item("interface") { Section("Interface") }
+                item("start") {
+                    ChoiceRow("Ouvrir Lantern sur", null) {
+                        Choices(
+                            screen, "start",
+                            StartPage.entries, prefs.startPage,
+                            { when (it) { StartPage.Home -> "Accueil"; StartPage.LastLibrary -> "Dernière bibliothèque" } },
+                        ) { App.choosePrefs(prefs.copy(startPage = it)) }
+                    }
+                }
+                item("stats") {
+                    SwitchRow(screen, "stats", "Afficher les statistiques au lancement", "Le panneau reste masquable pendant la lecture.", prefs.statsAtLaunch) {
+                        App.choosePrefs(prefs.copy(statsAtLaunch = it))
                     }
                 }
 
