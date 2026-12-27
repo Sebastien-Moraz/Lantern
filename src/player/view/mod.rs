@@ -172,7 +172,11 @@ impl Render for Player {
             // after the top bar: it covers the top of the panel and would take
             // the clicks meant for its close button
             .when(self.show_stats && !self.st.idle, |d| d.child(self.stats_panel(cx)))
-            .children(self.skip_button(show_ui, cx))
+            // (the card takes the place of the "Passer" button)
+            .children(match self.up_next_card(show_ui, cx) {
+                Some(card) => Some(card.into_any_element()),
+                None => self.skip_button(show_ui, cx).map(IntoElement::into_any_element),
+            })
             .when(self.menu != Menu::Closed && !self.st.idle, |d| d.child(self.settings_menu(cx)))
             .children(self.error_dialog(cx))
             .when(self.show_help, |d| d.child(self.help_overlay(cx)));

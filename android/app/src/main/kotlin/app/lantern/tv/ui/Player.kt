@@ -58,6 +58,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.os.SystemClock
+import coil3.compose.AsyncImage
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -115,6 +117,8 @@ import app.lantern.tv.leftScreen
 import app.lantern.tv.player.Mpv
 import app.lantern.tv.player.PASSTHROUGH_IN_MPV
 import app.lantern.tv.player.Sound
+import app.lantern.tv.player.UpNext
+import app.lantern.tv.player.triggerStart
 import app.lantern.tv.player.passthroughFormats
 import app.lantern.tv.player.Track
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +152,8 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
     var wish: Wish? = null
     var segments by mutableStateOf<List<MediaSegment>>(emptyList())
     var next by mutableStateOf<Item?>(null)
+    /** Card announcing the next episode. */
+    var upNext by mutableStateOf(UpNext())
     val audio = source.streams("Audio")
 
     /** The GPU of a TV box can draw this video (and the subtitles over it): 1080p at most, SDR. */
@@ -340,6 +346,7 @@ fun Player(screen: PlayerScreen) {
     val root = remember { FocusRequester() }
     val buttons = remember { FocusRequester() }
     val skipFocus = remember { FocusRequester() }
+    val upNextFocus = remember { FocusRequester() }
     // the skip button shows by itself for a few seconds when a segment starts, then only
     // with the controls
     var skipFresh by remember { mutableStateOf(false) }
@@ -368,9 +375,9 @@ fun Player(screen: PlayerScreen) {
     }
 
     /** Opens an item (its version `sourceId`): its record, the stream, then the extras (segments, next episode). */
-    fun play(itemId: String, start: Double?, sourceId: String? = null) {
+    fun play(itemId: String, start: Double?, sourceId: String? = null, finished: Boolean = mpv.ended) {
         val previous = playback
-        val ending = previous?.stream?.let { previous.report(mpv, finished = mpv.ended) }
+        val ending = previous?.stream?.let { previous.report(mpv, finished) }
         App.scope.launch {
             if (previous != null && ending != null) {
                 close(previous, ending)
@@ -394,6 +401,18 @@ fun Player(screen: PlayerScreen) {
                 if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
             }
         }
+    }
+
+    /**
+     * Goes on to the next episode. `finished`: the current one reached its end, it is
+     * reported as watched. It is paused while the next one is prepared.
+     */
+    fun playNext(finished: Boolean = false) {
+        val p = playback ?: return
+        val next = p.next ?: return
+        p.upNext = p.upNext.start()
+        mpv.pause(true)
+        play(next.id, null, finished = finished)
     }
 
     /** Reopens the current item at the current position with another quality or track. */
@@ -511,8 +530,31 @@ fun Player(screen: PlayerScreen) {
     // end of the file: next episode, otherwise back to the catalogue
     LaunchedEffect(mpv.ended) {
         if (!mpv.ended) return@LaunchedEffect
-        val next = playback?.next
-        if (next != null && App.prefs.autoNext) play(next.id, null) else leave()
+        val p = playback
+        when {
+            // (the next episode is already being prepared)
+            p?.upNext?.started == true -> {}
+            p?.next != null && p.upNext.followsEnd && App.prefs.autoNext -> playNext(finished = true)
+            else -> leave()
+        }
+    }
+
+    // the "Épisode suivant" card and its countdown
+    LaunchedEffect(Unit) {
+        var last = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(200)
+            val now = SystemClock.elapsedRealtime()
+            val dt = (now - last) / 1000.0
+            last = now
+            val p = playback ?: continue
+            // until the file is open, the position is still the previous one's
+            if (!mpv.loaded || mpv.url != p.stream?.url || mpv.duration <= 0) continue
+            val trigger = if (p.next != null && App.prefs.autoNext) triggerStart(mpv.duration, p.segments) else null
+            val running = !mpv.paused && !mpv.buffering && menu == null && seekTarget == null && error == null && !leaving
+            p.upNext = p.upNext.tick(mpv.pos, trigger, dt, running)
+            if (p.upNext.due) playNext(finished = true)
+        }
     }
 
     LaunchedEffect(mpv.failed) {
@@ -554,6 +596,9 @@ fun Player(screen: PlayerScreen) {
         seekTarget = null
     }
 
+    // the card takes the place of the "Passer" button, and the focus when it shows
+    val upNextShown = current?.upNext?.visible == true && current.next != null && menu == null && error == null
+
     // the controls hide on their own while the video plays
     LaunchedEffect(activity, mpv.paused, menu, seekTarget) {
         if (mpv.paused || menu != null || seekTarget != null) return@LaunchedEffect
@@ -561,7 +606,7 @@ fun Player(screen: PlayerScreen) {
         controls = false
     }
     LaunchedEffect(controls, menu) {
-        if (!controls && menu == null) runCatching { root.requestFocus() }
+        if (!controls && menu == null) runCatching { (if (upNextShown) upNextFocus else root).requestFocus() }
     }
     LaunchedEffect(wantButtons, controls) {
         if (wantButtons && controls) {
@@ -575,6 +620,11 @@ fun Player(screen: PlayerScreen) {
     }
     // credits running to the end of the file: skipping them ends the item
     val segmentEndsFile = segment != null && segment.kind == "Outro" && mpv.duration > 0 && segment.end >= mpv.duration - 3
+
+    LaunchedEffect(upNextShown) {
+        // (a menu keeps its own focus)
+        if (menu == null) runCatching { (if (upNextShown) upNextFocus else root).requestFocus() }
+    }
 
     fun seekBy(delta: Double) {
         if (!mpv.loaded) return
@@ -597,10 +647,9 @@ fun Player(screen: PlayerScreen) {
     fun skipSegment() {
         val s = segment ?: return
         skipFresh = false
-        val next = current?.next
         when {
             // credits up to the end: straight to the next episode, which the button names
-            segmentEndsFile && next != null -> play(next.id, null)
+            segmentEndsFile && current?.next != null -> playNext(finished = true)
             // (the end of the file is handled above: back to the catalogue)
             segmentEndsFile -> mpv.ended = true
             else -> mpv.seekTo(s.end)
@@ -637,7 +686,7 @@ fun Player(screen: PlayerScreen) {
                 RemoteCommand.Pause -> mpv.pause(true)
                 RemoteCommand.Unpause -> mpv.pause(false)
                 RemoteCommand.Stop -> leave()
-                RemoteCommand.NextTrack -> playback?.next?.let { play(it.id, null) }
+                RemoteCommand.NextTrack -> playNext()
                 is RemoteCommand.Seek -> if (mpv.loaded) {
                     // (takes the place of a position being chosen with left/right)
                     seekTarget = null
@@ -660,7 +709,7 @@ fun Player(screen: PlayerScreen) {
         when (event.key) {
             Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                 // (the skip button, shown alone, answers OK)
-                if (segment != null && skipFresh && !controls) {
+                if (segment != null && skipFresh && !controls && !upNextShown) {
                     skipSegment()
                 } else {
                     mpv.pause(!mpv.paused)
@@ -670,7 +719,8 @@ fun Player(screen: PlayerScreen) {
             Key.DirectionLeft -> seekBy(-step)
             Key.DirectionRight -> seekBy(step)
             Key.DirectionUp -> {
-                if (controls && segment != null) runCatching { skipFocus.requestFocus() }
+                if (upNextShown) runCatching { upNextFocus.requestFocus() }
+                else if (controls && segment != null) runCatching { skipFocus.requestFocus() }
                 controls = true
             }
             Key.DirectionDown -> {
@@ -692,7 +742,7 @@ fun Player(screen: PlayerScreen) {
             AndroidKeyEvent.KEYCODE_MEDIA_STOP -> { if (event.type == KeyEventType.KeyDown) leave(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (event.type == KeyEventType.KeyDown) seekBy(30.0); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { if (event.type == KeyEventType.KeyDown) seekBy(-30.0); true }
-            AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) current?.next?.let { play(it.id, null) }; true }
+            AndroidKeyEvent.KEYCODE_MEDIA_NEXT -> { if (event.type == KeyEventType.KeyDown) playNext(); true }
             // chapters: only on remotes (or keyboards) that have these keys, the others use the menu
             AndroidKeyEvent.KEYCODE_PAGE_UP, AndroidKeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> {
                 if (event.type == KeyEventType.KeyDown) current?.item?.chapters?.previousBefore(seekTarget ?: mpv.pos)?.let { seekToChapter(it) }
@@ -718,6 +768,7 @@ fun Player(screen: PlayerScreen) {
                 menu = null
                 wantButtons = true
             }
+            upNextShown -> current?.let { it.upNext = it.upNext.cancel() }
             controls && !mpv.paused && error == null -> controls = false
             else -> leave()
         }
@@ -793,7 +844,7 @@ fun Player(screen: PlayerScreen) {
                 barFocused = rootFocused,
                 buttons = buttons,
                 onMenu = { menu = it },
-                onNext = { current?.next?.let { play(it.id, null) } },
+                onNext = { playNext() },
                 onPlayPause = { mpv.pause(!mpv.paused) },
                 onSeek = { seekBy(it) },
                 onUp = { runCatching { root.requestFocus() } },
@@ -818,7 +869,21 @@ fun Player(screen: PlayerScreen) {
             }
         }
 
-        if (segment != null && menu == null) {
+        val nextEpisode = current?.next
+        if (upNextShown && nextEpisode != null) {
+            Box(Modifier.align(Alignment.BottomEnd).padding(end = EDGE, bottom = if (controls) 140.dp else 40.dp)) {
+                UpNextCard(
+                    nextEpisode,
+                    current.upNext,
+                    playFocus = upNextFocus,
+                    onPlay = { playNext(finished = true) },
+                    onCancel = { current.upNext = current.upNext.cancel() },
+                    onDown = { runCatching { root.requestFocus() } },
+                )
+            }
+        }
+
+        if (segment != null && menu == null && !upNextShown) {
             val label = when {
                 segment.kind == "Intro" -> "Passer l'intro"
                 segment.kind == "Recap" -> "Passer le résumé"
@@ -1178,6 +1243,57 @@ private fun RoundButton(icon: Icon, label: String, onClick: () -> Unit, modifier
                 Spacer(Modifier.width(7.dp))
                 Txt(label, size = 12.sp, color = BG, weight = FontWeight.Bold, maxLines = 1)
             }
+        }
+    }
+}
+
+/**
+ * "Épisode suivant": what follows, the countdown, and the two ways out of it. Left/right
+ * move between the buttons, down goes back to the video (`onDown`).
+ */
+@Composable
+private fun UpNextCard(
+    next: Item,
+    state: UpNext,
+    playFocus: FocusRequester,
+    onPlay: () -> Unit,
+    onCancel: () -> Unit,
+    onDown: () -> Unit,
+) {
+    Column(
+        Modifier
+            .width(380.dp)
+            .background(Color(0xF012151A), RoundedCornerShape(12.dp))
+            .border(1.dp, LINE, RoundedCornerShape(12.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(128.dp, 72.dp).clip(RoundedCornerShape(8.dp)).background(S2)) {
+                App.client.landscapeUrl(next)?.let { AsyncImage(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+            }
+            Column(Modifier.weight(1f)) {
+                Overline("Épisode suivant")
+                Txt(listOfNotNull(next.episodeCode, next.name).joinToString(" · "), size = 14.sp, weight = FontWeight.Bold, maxLines = 2)
+                Txt("Dans ${state.secondsLeft} s", size = 13.sp, color = T2)
+            }
+        }
+        ProgressBar(state.fraction, Modifier.fillMaxWidth())
+        Row(
+            Modifier
+                .onPreviewKeyEvent {
+                    if (it.key == Key.DirectionDown) {
+                        if (it.type == KeyEventType.KeyDown) onDown()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PillButton("Lire maintenant", onPlay, Modifier.focusRequester(playFocus), primary = true, icon = Icon.Play)
+            PillButton("Annuler", onCancel)
         }
     }
 }

@@ -201,6 +201,110 @@ impl Player {
         )
     }
 
+    /// "Épisode suivant": what follows, the countdown, and the two ways out of it, at the
+    /// bottom right like the "Passer" button.
+    pub(super) fn up_next_card(
+        &self,
+        controls_shown: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let j = self.jellyfin.as_ref().filter(|j| !self.st.idle && j.up_next.visible())?;
+        let next = j.next_episode.clone()?;
+        let (left, fraction) = (j.up_next.seconds_left(), j.up_next.fraction());
+        let thumbnail = self.browser.read(cx).thumbnail(&next);
+        let title = match next.episode_code() {
+            Some(code) => format!("{code} · {}", next.name),
+            None => next.name.clone(),
+        };
+        Some(
+            div()
+                .id("up-next")
+                .occlude()
+                .absolute()
+                .right(px(24.))
+                .bottom(px(if controls_shown { 124. } else { 32. }))
+                .w(px(380.))
+                .max_w(relative(0.9))
+                .p(px(14.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .rounded(px(12.))
+                .bg(theme::c(theme::BG).opacity(0.94))
+                .border_1()
+                .border_color(theme::c(theme::LINE))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(128.))
+                                .h(px(72.))
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .bg(theme::c(theme::S2))
+                                .children(
+                                    thumbnail.map(|i| img(i).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::accent())
+                                        .child("Épisode suivant"),
+                                )
+                                .child(div().font_weight(FontWeight::BOLD).truncate().child(title))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(theme::c(theme::T2))
+                                        .child(format!("Dans {left} s")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(white().opacity(0.25))
+                        .child(div().h_full().w(relative(fraction)).rounded(px(2.)).bg(theme::accent())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button("up-next-play", Btn::Primary, Some(Icon::Play), "Lire maintenant")
+                                .flex_1()
+                                .on_click(
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.play_next_episode(next.clone(), true, w, cx)
+                                    }),
+                                ),
+                        )
+                        .child(button("up-next-cancel", Btn::Secondary, None, "Annuler").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(j) = &mut this.jellyfin {
+                                    j.up_next.cancel();
+                                    cx.notify();
+                                }
+                            },
+                        ))),
+                ),
+        )
+    }
+
     /// Playback failed: explanation, technical detail, and what to do.
     pub(super) fn error_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let detail = self.error.clone()?;

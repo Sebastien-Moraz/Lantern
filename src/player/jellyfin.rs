@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use super::trickplay::Trickplay;
+use super::up_next::{self, UpNext};
 use super::*;
 use crate::jellyfin::tracks::{self, Carry};
 use crate::jellyfin::{
@@ -120,6 +121,10 @@ pub(super) struct JellyfinPlayback {
     pub(super) segments: Vec<MediaSegment>,
     /// Next episode of the series, if there is one.
     pub(super) next_episode: Option<Item>,
+    /// Card announcing the next episode.
+    pub(super) up_next: UpNext,
+    /// Last time the countdown was advanced.
+    up_next_at: Instant,
     _trickplay_task: Option<gpui::Task<()>>,
     /// A subtitle was chosen by hand: it no longer follows the audio track.
     sub_by_hand: bool,
@@ -517,6 +522,8 @@ impl Player {
             trickplay,
             segments: std::mem::take(&mut stream.segments),
             next_episode: stream.next_episode.take(),
+            up_next: UpNext::default(),
+            up_next_at: Instant::now(),
             shown_segment: None,
             _trickplay_task: trickplay_task,
         });
@@ -1014,12 +1021,43 @@ impl Player {
                 j.last_pos = duration;
             }
             j.position_frozen = true;
+            j.up_next.start();
         }
         if let Some(m) = &self.mpv {
             m.set_flag("pause", true);
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
         self.play_jellyfin(next, None, start, window, cx);
+    }
+
+    /// Advances the "Épisode suivant" card (every `tick`): the next episode starts when
+    /// its countdown runs out.
+    pub(super) fn up_next_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let st = &self.st;
+        let running = !st.paused
+            && !st.buffering
+            && self.error.is_none()
+            && self.menu == Menu::Closed
+            && self.scrubbing.is_none();
+        let Some(j) = &mut self.jellyfin else { return };
+        let dt = j.up_next_at.elapsed().as_secs_f64().min(1.);
+        j.up_next_at = Instant::now();
+        // until the file is open, the position is still the previous one's
+        if st.idle || !j.post_load.done || st.duration <= 0. {
+            return;
+        }
+        let trigger = (crate::prefs::get().autoplay_next && j.next_episode.is_some())
+            .then(|| up_next::trigger_start(st.duration, &j.segments))
+            .flatten();
+        let was_visible = j.up_next.visible();
+        let start = j.up_next.tick(st.pos, trigger, dt, running);
+        // (also while paused: the thumbnail may just have arrived)
+        if was_visible || j.up_next.visible() {
+            cx.notify();
+        }
+        if start && let Some(next) = j.next_episode.clone() {
+            self.play_next_episode(next, true, window, cx);
+        }
     }
 
     /// Jumps to the end of the current segment ("Passer…" button or S key).
@@ -1154,6 +1192,8 @@ mod tests {
             trickplay: None,
             segments: Vec::new(),
             next_episode: None,
+            up_next: UpNext::default(),
+            up_next_at: Instant::now(),
             _trickplay_task: None,
             sub_by_hand: false,
             position_frozen: false,

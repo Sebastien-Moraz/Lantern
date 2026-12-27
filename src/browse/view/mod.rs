@@ -241,6 +241,11 @@ impl Browser {
         }
     }
 
+    /// 16:9 picture of `item` for the player (its blurred preview while it loads).
+    pub fn thumbnail(&self, item: &Item) -> Option<Arc<RenderImage>> {
+        self.picture(item, Shape::Thumb).map(|p| p.image)
+    }
+
     /// Disc of an account (32 px): its initial, covered by its avatar when it has one.
     pub(super) fn avatar(&self, account: Option<&Session>, initial: String) -> Div {
         let picture = account

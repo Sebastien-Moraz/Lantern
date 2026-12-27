@@ -3,12 +3,14 @@
 //! - `actions`: commands (keyboard, mouse, menus);
 //! - `jellyfin`: playback from a Jellyfin server and playback reporting;
 //! - `stats`: statistics panel;
+//! - `up_next`: "Épisode suivant" countdown at the end of an episode;
 //! - `view`: the interface.
 
 mod actions;
 mod jellyfin;
 mod stats;
 mod trickplay;
+mod up_next;
 mod view;
 
 use stats::StatSample;
@@ -476,6 +478,7 @@ impl Player {
             }
         }
         self.jellyfin_tick(cx);
+        self.up_next_tick(window, cx);
         // catalogue on screen: caught up with the server's news as they come, otherwise
         // (no connection for them) every minute: new episodes, watched marks
         let idle = self.st.idle;
@@ -730,7 +733,8 @@ impl Player {
         }
         let Some(j) = self.jellyfin.as_ref() else { return false };
         let Some(next) = j.next_episode.clone() else { return false };
-        if self.autoplayed_for.as_deref() == Some(j.item.id.as_str()) {
+        // "Annuler" on the card: this episode ends like the last one
+        if !j.up_next.follows_end() || self.autoplayed_for.as_deref() == Some(j.item.id.as_str()) {
             return false;
         }
         self.autoplayed_for = Some(j.item.id.clone());
