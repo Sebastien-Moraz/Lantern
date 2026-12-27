@@ -129,6 +129,10 @@ struct Shared {
     backend: Mutex<String>,
     /// Player state (updated by the event thread).
     player: Mutex<PlayerState>,
+    /// The playback is shared with a SyncPlay group: the desktop's seeks are not done but
+    /// kept here, for the interface to ask the group.
+    grouped: AtomicBool,
+    asked_seek: Mutex<Option<f64>>,
     /// Stops the event thread.
     events_stop: AtomicBool,
     /// Notifies the UI (from the render / event threads).
@@ -299,6 +303,8 @@ impl Mpv {
             #[cfg(windows)]
             video_window,
             player: Mutex::new(PlayerState::default()),
+            grouped: AtomicBool::new(false),
+            asked_seek: Mutex::new(None),
             events_stop: AtomicBool::new(false),
             notify: Box::new(notify),
         });
@@ -512,6 +518,31 @@ impl Mpv {
     /// until the first frame of the new stream.
     pub fn set_freeze(&self, freeze: bool) {
         self.shared.freeze.store(freeze, Ordering::Relaxed);
+    }
+    /// The playback follows a SyncPlay group (or no longer does).
+    pub fn follow_group(&self, on: bool) {
+        self.shared.grouped.store(on, Ordering::Relaxed);
+        *self.shared.asked_seek.lock().unwrap() = None;
+    }
+    /// Seek asked by the desktop (MPRIS), in seconds: in a group, left to the interface.
+    #[cfg(target_os = "linux")]
+    pub fn seek_from_desktop(&self, secs: f64) {
+        if self.shared.grouped.load(Ordering::Relaxed) {
+            *self.shared.asked_seek.lock().unwrap() = Some(secs);
+        } else {
+            let _ = self.command(&["seek", &format!("{:.3}", secs.max(0.)), "absolute"]);
+        }
+    }
+    /// Speed asked by the desktop (MPRIS): in a group, everyone has the same.
+    #[cfg(target_os = "linux")]
+    pub fn speed_from_desktop(&self, speed: f64) {
+        if !self.shared.grouped.load(Ordering::Relaxed) {
+            self.set_f64("speed", speed);
+        }
+    }
+    /// The seek the desktop asked for since the last call.
+    pub fn take_asked_seek(&self) -> Option<f64> {
+        self.shared.asked_seek.lock().unwrap().take()
     }
     pub fn toggle_pause(&self) {
         let paused = self.get_flag("pause").unwrap_or(false);

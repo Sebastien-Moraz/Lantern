@@ -40,6 +40,13 @@ impl Player {
     }
 
     pub(super) fn seek_to_fraction(&mut self, f: f32, fast: bool) {
+        if self.follows_group() {
+            // (the group is not dragged along with the bar: only where it is released counts)
+            if !fast {
+                self.ask_seek(f as f64 * self.st.duration);
+            }
+            return;
+        }
         if let Some(m) = &self.mpv {
             m.seek_percent(f as f64 * 100., fast);
         }
@@ -69,6 +76,9 @@ impl Player {
         if self.st.idle {
             return;
         }
+        if self.ask_pause(!self.st.paused) {
+            return;
+        }
         if let Some(m) = &self.mpv {
             m.toggle_pause();
             self.st.paused = !self.st.paused;
@@ -84,17 +94,22 @@ impl Player {
                 let item = crate::jellyfin::Item { id: item_id.clone(), ..Default::default() };
                 self.play_jellyfin(item, None, *start_secs, window, cx);
             }
+            RemoteCommand::SyncPlay(c) => self.sync_command(c, window, cx),
+            RemoteCommand::SyncPlayUpdate(u) => self.sync_update(u, window, cx),
+            RemoteCommand::Reconnected => self.rejoin_group(),
             // (even idle: gives up a playback being prepared)
             RemoteCommand::Stop => self.close_media(&CloseMedia, window, cx),
             _ if self.st.idle => {}
             RemoteCommand::PlayPause => self.play_pause(&PlayPause, window, cx),
-            RemoteCommand::Pause => self.set_paused(true, cx),
-            RemoteCommand::Unpause => self.set_paused(false, cx),
-            RemoteCommand::Seek(secs) => {
-                if let Some(m) = &self.mpv {
-                    let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute"]);
-                    self.poke(cx);
+            RemoteCommand::Pause | RemoteCommand::Unpause => {
+                let paused = *command == RemoteCommand::Pause;
+                if !self.ask_pause(paused) {
+                    self.set_paused(paused, cx);
                 }
+            }
+            RemoteCommand::Seek(secs) => {
+                self.seek_to(*secs);
+                self.poke(cx);
             }
             RemoteCommand::NextTrack => {
                 if let Some(next) = self.jellyfin.as_ref().and_then(|j| j.next_episode.clone()) {
@@ -104,7 +119,28 @@ impl Player {
         }
     }
 
-    fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+    /// Goes to a position (seconds), with the group if there is one.
+    pub(super) fn seek_to(&mut self, secs: f64) {
+        if !self.ask_seek(secs)
+            && let Some(m) = &self.mpv
+        {
+            let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute"]);
+        }
+    }
+
+    pub(super) fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        if self.follows_group() {
+            self.osd("En groupe, la vitesse reste à 1×", cx);
+            return;
+        }
+        if let Some(m) = &self.mpv {
+            m.set_f64("speed", speed);
+            self.st.speed = speed;
+        }
+        self.osd(format!("Vitesse : {}", fmt_speed(speed)), cx);
+    }
+
+    pub(super) fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
         let Some(m) = &self.mpv else { return };
         m.set_flag("pause", paused);
         if self.st.paused != paused {
@@ -117,7 +153,11 @@ impl Player {
         if self.st.idle {
             return;
         }
-        if let Some(m) = &self.mpv {
+        if self.follows_group() {
+            self.ask_seek(self.seek_base() + secs);
+            self.flash(if secs < 0. { Flash::Back } else { Flash::Fwd }, cx);
+            self.poke(cx);
+        } else if let Some(m) = &self.mpv {
             m.seek_relative(secs);
             self.flash(if secs < 0. { Flash::Back } else { Flash::Fwd }, cx);
             self.poke(cx);
@@ -132,13 +172,11 @@ impl Player {
     pub(super) fn seek_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(start) = self.chapters().get(index).map(Chapter::start_secs) else { return };
         let label = chapter_label(self.chapters(), index);
-        if let Some(m) = &self.mpv {
-            let _ = m.command(&["seek", &format!("{start:.3}"), "absolute"]);
-            // (at once: pressing again before mpv is there goes one chapter further)
-            self.st.pos = start;
-            self.osd(label, cx);
-            self.poke(cx);
-        }
+        self.seek_to(start);
+        // (at once: pressing again before mpv is there goes one chapter further)
+        self.st.pos = start;
+        self.osd(label, cx);
+        self.poke(cx);
     }
 
     pub(super) fn go_to_previous_chapter(&mut self, _: &PreviousChapter, _: &mut Window, cx: &mut Context<Self>) {
@@ -172,10 +210,8 @@ impl Player {
     /// "Recommencer depuis le début" (menu).
     pub(super) fn restart(&mut self, cx: &mut Context<Self>) {
         self.menu = Menu::Closed;
-        if let Some(m) = &self.mpv {
-            let _ = m.command(&["seek", "0", "absolute"]);
-            self.osd("Depuis le début", cx);
-        }
+        self.seek_to(0.);
+        self.osd("Depuis le début", cx);
         cx.notify();
     }
 
@@ -253,6 +289,12 @@ impl Player {
     }
 
     pub(super) fn close_media(&mut self, _: &CloseMedia, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_for_group();
+        self.stop_playback(window, cx);
+    }
+
+    /// Stops the video here (the group, if any, is not told).
+    pub(super) fn stop_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
@@ -324,11 +366,7 @@ impl Player {
             '<' | '>' => {
                 let i = SPEEDS.iter().position(|s| (s - self.st.speed).abs() < 1e-3).unwrap_or(3);
                 let i = if ch == '<' { i.saturating_sub(1) } else { (i + 1).min(SPEEDS.len() - 1) };
-                if let Some(m) = &self.mpv {
-                    m.set_f64("speed", SPEEDS[i]);
-                    self.st.speed = SPEEDS[i];
-                }
-                self.osd(format!("Vitesse : {}", fmt_speed(SPEEDS[i])), cx);
+                self.set_speed(SPEEDS[i], cx);
             }
             _ => {}
         }

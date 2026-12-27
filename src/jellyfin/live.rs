@@ -2,14 +2,14 @@
 //! (new series, episodes) or the user's data does (watched marks, resume points, from
 //! this device or another one). The catalogue then catches up at once instead of at the
 //! next minute. It also brings the commands of another Jellyfin client (web, phone) that
-//! drives this one: see `RemoteCommand`.
+//! drives this one, and the ones of the SyncPlay group it is in: see `RemoteCommand`.
 //!
 //! A small WebSocket client of its own, on the TLS already used by `ureq`: one text
 //! message from time to time does not justify another library. It runs in its own
 //! thread, connects again after a cut, and only raises flags and queues commands, both read by
 //! the interface.
 
-use super::{Client, Session, TICKS_PER_SEC};
+use super::{Client, Session, SyncPlayCommand, SyncPlayGroupUpdate, TICKS_PER_SEC};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -35,6 +35,12 @@ pub enum RemoteCommand {
         item_id: String,
         start_secs: f64,
     },
+    /// Command for every player of the SyncPlay group.
+    SyncPlay(SyncPlayCommand),
+    /// News of the SyncPlay group.
+    SyncPlayUpdate(SyncPlayGroupUpdate),
+    /// The connection is back after a cut: what the group did meanwhile is unknown.
+    Reconnected,
 }
 
 pub struct Live {
@@ -114,7 +120,10 @@ fn listen(
     } else {
         return Err("adresse du serveur sans http(s)".into());
     };
-    let (authority, base) = rest.split_once('/').map(|(a, p)| (a, format!("/{}", p.trim_end_matches('/')))).unwrap_or((rest, String::new()));
+    let (authority, base) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{}", p.trim_end_matches('/'))))
+        .unwrap_or((rest, String::new()));
     let default_port = if tls { 443 } else { 80 };
     // "host", "host:port", "[v6]" or "[v6]:port"
     let (host, port) = match authority.strip_prefix('[').and_then(|a| a.split_once(']')) {
@@ -124,11 +133,7 @@ fn listen(
             None => (authority, default_port),
         },
     };
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("adresse introuvable")?;
+    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("adresse introuvable")?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
     // short reads: `stop` and the keep-alive are looked at between them
@@ -176,6 +181,7 @@ fn listen(
     connected.store(true, Ordering::Relaxed);
     if again {
         changed.store(true, Ordering::Relaxed);
+        let _ = commands.send(RemoteCommand::Reconnected);
     }
     // the server now offers this session as a playback target. At each connection: it may
     // have restarted. In a thread of its own: the socket is read meanwhile.
@@ -263,6 +269,9 @@ fn remote_command(kind: &str, data: &serde_json::Value) -> Option<RemoteCommand>
                 start_secs: secs("StartPositionTicks").unwrap_or(0.),
             })
         }
+        // (one this version does not know is left out)
+        "SyncPlayCommand" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlay),
+        "SyncPlayGroupUpdate" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlayUpdate),
         _ => None,
     }
 }
@@ -376,7 +385,10 @@ mod tests {
     fn keep_alive_and_changes() {
         let changed = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel();
-        assert_eq!(handle(br#"{"MessageType":"ForceKeepAlive","Data":60}"#, &changed, &tx), Some(Duration::from_secs(30)));
+        assert_eq!(
+            handle(br#"{"MessageType":"ForceKeepAlive","Data":60}"#, &changed, &tx),
+            Some(Duration::from_secs(30))
+        );
         assert!(!changed.load(Ordering::Relaxed));
         handle(br#"{"MessageType":"UserDataChanged","Data":{}}"#, &changed, &tx);
         assert!(changed.load(Ordering::Relaxed));
@@ -412,6 +424,81 @@ mod tests {
         assert_eq!(commands(r#"{"MessageType":"Playstate","Data":{"Command":"Seek"}}"#), []);
         assert_eq!(commands(r#"{"MessageType":"Playstate","Data":{"Command":"Rewind"}}"#), []);
         assert_eq!(commands(r#"{"MessageType":"Playstate"}"#), []);
+    }
+
+    #[test]
+    fn sync_play_commands() {
+        use crate::jellyfin::SyncPlayAction;
+        for (name, action) in [
+            ("Unpause", SyncPlayAction::Unpause),
+            ("Pause", SyncPlayAction::Pause),
+            ("Stop", SyncPlayAction::Stop),
+            ("Seek", SyncPlayAction::Seek),
+        ] {
+            let message = format!(
+                r#"{{"MessageType":"SyncPlayCommand","MessageId":"m","Data":{{"GroupId":"g","PlaylistItemId":"p",
+                "When":"2026-01-02T03:04:05.6789012Z","PositionTicks":905000000,"Command":"{name}",
+                "EmittedAt":"2026-01-02T03:04:05Z"}}}}"#
+            );
+            assert_eq!(
+                commands(&message),
+                [RemoteCommand::SyncPlay(SyncPlayCommand {
+                    group_id: "g".into(),
+                    playlist_item_id: "p".into(),
+                    when: "2026-01-02T03:04:05.6789012Z".into(),
+                    position_ticks: Some(905_000_000),
+                    command: action,
+                })]
+            );
+        }
+        // no position (it may be null), unknown command, no data
+        let null = r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g","When":"x","PositionTicks":null,"Command":"Stop"}}"#;
+        assert!(matches!(&commands(null)[..], [RemoteCommand::SyncPlay(c)] if c.position_ticks.is_none()));
+        let unknown = r#"{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g","When":"x","Command":"Dance"}}"#;
+        assert_eq!(commands(unknown), []);
+        assert_eq!(commands(r#"{"MessageType":"SyncPlayCommand"}"#), []);
+    }
+
+    #[test]
+    fn sync_play_group_updates() {
+        use crate::jellyfin::{SyncPlayGroup, SyncPlayQueue, SyncPlayUpdateType as T};
+        let update = |kind: &str, data: &str| {
+            let message = format!(
+                r#"{{"MessageType":"SyncPlayGroupUpdate","Data":{{"GroupId":"g","Type":"{kind}","Data":{data}}}}}"#
+            );
+            match commands(&message).pop() {
+                Some(RemoteCommand::SyncPlayUpdate(u)) => u,
+                other => panic!("{other:?}"),
+            }
+        };
+        for (name, kind) in [
+            ("UserJoined", T::UserJoined),
+            ("UserLeft", T::UserLeft),
+            ("GroupLeft", T::GroupLeft),
+            ("StateUpdate", T::StateUpdate),
+            ("NotInGroup", T::NotInGroup),
+            ("GroupDoesNotExist", T::GroupDoesNotExist),
+            ("SomethingNew", T::Unknown),
+        ] {
+            assert_eq!(update(name, r#""Ana""#).update_type, kind);
+        }
+        assert_eq!(update("UserJoined", r#""Ana""#).data, "Ana");
+
+        let joined =
+            update("GroupJoined", r#"{"GroupId":"g","GroupName":"Soirée","State":"Idle","Participants":["Ana"]}"#);
+        let group: SyncPlayGroup = serde_json::from_value(joined.data).unwrap();
+        assert_eq!((group.group_name.as_str(), group.state.as_str(), group.participants.len()), ("Soirée", "Idle", 1));
+
+        let queue = r#"{"Reason":"NewPlaylist","LastUpdate":"2026-01-02T03:04:05Z","Playlist":[
+            {"ItemId":"i1","PlaylistItemId":"p1"},{"ItemId":"i2","PlaylistItemId":"p2"}],
+            "PlayingItemIndex":1,"StartPositionTicks":600000000,"IsPlaying":false,"ShuffleMode":"Sorted"}"#;
+        let queue: SyncPlayQueue = serde_json::from_value(update("PlayQueue", queue).data).unwrap();
+        assert_eq!(queue.current().unwrap().item_id, "i2");
+        assert_eq!(queue.start_position_ticks, 600_000_000);
+        assert!(queue.restarts());
+        let empty: SyncPlayQueue =
+            serde_json::from_str(r#"{"Reason":"Queue","Playlist":[],"PlayingItemIndex":-1}"#).unwrap();
+        assert!(empty.current().is_none() && !empty.restarts());
     }
 
     #[test]

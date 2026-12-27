@@ -56,6 +56,7 @@ pub enum Icon {
     Hd,
     Chapters,
     Keyboard,
+    Users,
     Spinner,
     Download,
     Trash,
@@ -149,6 +150,9 @@ impl Icon {
             Icon::Keyboard => {
                 r##"<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6.5 10h.01M10.2 10h.01M13.8 10h.01M17.5 10h.01M8 14h8"/>"##
             }
+            Icon::Users => {
+                r##"<circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 19.5a6.5 6.5 0 0 1 13 0"/><path d="M15.5 5.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.3"/>"##
+            }
             Icon::Spinner => r##"<circle cx="12" cy="12" r="9" stroke-width="2.5" stroke-dasharray="38 100"/>"##,
             Icon::Download => {
                 r##"<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/>"##
@@ -162,7 +166,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 48] = [
+    pub const ALL: [Icon; 49] = [
         Icon::Home,
         Icon::Logo,
         Icon::Search,
@@ -208,6 +212,7 @@ impl Icon {
         Icon::Hd,
         Icon::Chapters,
         Icon::Keyboard,
+        Icon::Users,
         Icon::Spinner,
         Icon::Download,
         Icon::Trash,

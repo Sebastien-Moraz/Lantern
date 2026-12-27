@@ -4,11 +4,13 @@
 //! - `jellyfin`: playback from a Jellyfin server and playback reporting;
 //! - `stats`: statistics panel;
 //! - `up_next`: "Épisode suivant" countdown at the end of an episode;
+//! - `syncplay`: playback shared with a group;
 //! - `view`: the interface.
 
 mod actions;
 mod jellyfin;
 mod stats;
+mod syncplay;
 mod trickplay;
 mod up_next;
 mod view;
@@ -93,6 +95,7 @@ enum Menu {
     Quality,
     Sound,
     Chapters,
+    Group,
 }
 
 #[derive(Clone, Copy)]
@@ -166,6 +169,8 @@ pub struct Player {
     browser: Entity<crate::browse::Browser>,
     /// Current Jellyfin playback (reporting sent to the server).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
+    /// SyncPlay group joined.
+    sync: Option<syncplay::SyncPlay>,
     /// The next episode is being prepared (server requests) while the previous one has
     /// ended, or the server's conversion of a file mpv could not play: the player stays on
     /// screen rather than flashing the catalogue.
@@ -268,6 +273,7 @@ impl Player {
         cx.on_app_quit(|this, cx| {
             this.stop_jellyfin_blocking();
             this.browser.read(cx).offline().shutdown();
+            this.leave_group_blocking();
             // rendering stops cleanly before the program ends
             if let Some(m) = &this.mpv {
                 m.shutdown();
@@ -288,6 +294,7 @@ impl Player {
             crate::browse::BrowseEvent::Play { item, source, start } => {
                 this.play_jellyfin((**item).clone(), source.clone(), *start, window, cx)
             }
+            crate::browse::BrowseEvent::LeaveGroup => this.leave_group(cx),
             crate::browse::BrowseEvent::Remote(command) => this.remote_command(command, window, cx),
             crate::browse::BrowseEvent::PlayLocal(source) => {
                 // relative path (drag and drop, clipboard) → absolute
@@ -363,6 +370,7 @@ impl Player {
             desktop,
             browser,
             jellyfin: None,
+            sync: None,
             carry: None,
             preparing: false,
             play_seq: 0,
@@ -480,6 +488,7 @@ impl Player {
         }
         self.jellyfin_tick(cx);
         self.up_next_tick(window, cx);
+        self.sync_tick(cx);
         // catalogue on screen: caught up with the server's news as they come, otherwise
         // (no connection for them) every minute: new episodes, watched marks
         let idle = self.st.idle;
@@ -580,9 +589,11 @@ impl Player {
         if st.idle && !self.st.idle {
             self.clear_frame(window, cx);
             // played to the end: the next episode follows on, otherwise back to the catalogue
-            if std::mem::take(&mut self.ended_naturally) && self.autoplay_next(window, cx) {
+            let finished = std::mem::take(&mut self.ended_naturally);
+            if finished && self.autoplay_next(window, cx) {
                 st.idle = false; // the next episode is being prepared: no catalogue meanwhile
             } else {
+                self.ended_in_group(finished);
                 self.stop_jellyfin(cx);
             }
         }
@@ -641,8 +652,10 @@ impl Player {
 
     fn load(&mut self, source: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.mpv.clone() else { return };
+        self.stop_for_group();
         self.stop_jellyfin(cx);
         self.preparing = false;
+        self.play_seq += 1; // (a title being prepared, for the group for instance, gives way)
         self.local_chapters.clear();
         self.clear_frame(window, cx);
         // local file: the library is unknown, the folder or file name may tell
@@ -723,13 +736,16 @@ impl Player {
             None => self.last_local.clone().map(Retry::Local),
         };
         self.error = Some(detail.into());
+        self.lost_group();
         cx.notify();
     }
 
     /// End of an episode: the next episode starts ("Enchaîner" preference).
     /// Returns `true` if a playback was started.
     fn autoplay_next(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !crate::prefs::get().autoplay_next {
+        // (in a group, one player goes on with the next episode for all)
+        let grouped = self.follows_group();
+        if !crate::prefs::get().autoplay_next || grouped && !self.leads_group() {
             return false;
         }
         let Some(j) = self.jellyfin.as_ref() else { return false };
@@ -751,7 +767,8 @@ impl Player {
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
         self.play_jellyfin(next, None, start, window, cx);
-        true
+        // (the group's next title comes from the server: the catalogue shows meanwhile)
+        !grouped
     }
 }
 

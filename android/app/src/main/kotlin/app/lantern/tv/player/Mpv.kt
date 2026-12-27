@@ -82,6 +82,10 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
     /** The file is opened: tracks are known, seeking works. */
     var loaded by mutableStateOf(false)
 
+    /** Times playback (re)started at a new place: file opened, seek finished. */
+    var restarts = 0
+        private set
+
     /** The address of the file asked for last (`loaded` is about it once true). */
     var url by mutableStateOf<String?>(null)
         private set
@@ -113,6 +117,9 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
      */
     private var holding = false
     private var holdId = 0
+
+    /** Once released, the file stays paused: its SyncPlay group starts it. */
+    private var startsPaused = false
     /** Audio session of mpv's output: the system's sound effects are attached to it. */
     private val audioSession = runCatching {
         context.getSystemService(AudioManager::class.java).generateAudioSessionId()
@@ -268,6 +275,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
                     if (fps <= 0) frameRateKnown(rate)
                 }
             }
+            MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> ui { restarts++ }
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
                 // ended before it was opened: unreadable file, server unreachable…
                 if (opening && !opened) ui { failed = true }
@@ -343,7 +351,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             if (!destroyed && holding && id == holdId) {
                 holding = false
                 buffering = !loaded
-                send { lib.setPropertyBoolean("pause", false) }
+                if (!startsPaused) send { lib.setPropertyBoolean("pause", false) }
             }
         }, delay)
     }
@@ -383,7 +391,7 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
 
     /** Opens `url`, starting at `start` seconds. */
     /** `with`: the audio ("aid", `null` for mpv's choice) and subtitle ("sid") to open it with. */
-    fun load(url: String, start: Double, with: Pair<String?, String> = null to "auto") {
+    fun load(url: String, start: Double, with: Pair<String?, String> = null to "auto", startPaused: Boolean = false) {
         if (destroyed) return
         loaded = false
         buffering = true
@@ -395,7 +403,8 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         subtitle = ""
         duration = 0.0
         tracks = emptyList()
-        paused = false
+        paused = startPaused
+        startsPaused = startPaused
         // held until the frame rate of the video is known and the screen has followed
         holding = true
         holdId++
@@ -422,12 +431,23 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
         send { lib.setPropertyBoolean("pause", value) }
     }
 
-    fun seekTo(secs: Double) {
+    /** `exact`: not the nearest place the decoder can start from. */
+    fun seekTo(secs: Double, exact: Boolean = false) {
         if (destroyed) return
         pos = secs
         ended = false
         val to = "%.2f".format(java.util.Locale.ROOT, secs)
-        send { lib.command(arrayOf("seek", to, "absolute")) }
+        send { lib.command(arrayOf("seek", to, if (exact) "absolute+exact" else "absolute")) }
+    }
+
+    /** The position to the millisecond (`pos` is in whole seconds), or `pos` if mpv does not answer. */
+    suspend fun exactPos(): Double {
+        if (destroyed) return pos
+        val answer = runCatching { cmd.submit<Double?> { if (destroyed) null else lib.getPropertyDouble("time-pos") } }.getOrNull() ?: return pos
+        return withTimeoutOrNull(1000) {
+            while (!answer.isDone) delay(5)
+            runCatching { answer.get() }.getOrNull()
+        } ?: pos
     }
 
     /** `id`: an audio track of `tracks`. */

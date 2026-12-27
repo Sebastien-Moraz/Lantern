@@ -1,0 +1,231 @@
+// SyncPlay (watching together): what the server sends and is sent about a group, its clock,
+// and the decisions that keep a player with its group. As src/jellyfin/syncplay.rs.
+//
+// The server leads: a pause or a seek asked here is only sent to it, and applied when the
+// command comes back, as on the other players. Its commands name a moment of its own clock.
+package app.lantern.tv.jellyfin
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import java.time.Instant
+import java.time.OffsetDateTime
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
+/** A group of clients watching together. */
+@Serializable
+data class SyncPlayGroup(
+    val groupId: String = "",
+    val groupName: String = "",
+    /** Names of the users in the group. */
+    val participants: List<String> = emptyList(),
+    /** "Idle", "Waiting" (somebody is loading), "Paused", "Playing". */
+    val state: String = "",
+)
+
+enum class SyncPlayAction { Unpause, Pause, Stop, Seek }
+
+/** What the server asks every player of the group to do, at the same moment. */
+@Serializable
+data class SyncPlayCommand(
+    val groupId: String,
+    /** Moment to do it (UTC, clock of the server). */
+    @SerialName("When") val at: String,
+    val command: SyncPlayAction,
+    /** Position of the group at that moment. */
+    val positionTicks: Long? = null,
+    /** Entry of the group's queue the command is about. */
+    val playlistItemId: String = "",
+)
+
+enum class SyncPlayUpdateType {
+    UserJoined, UserLeft, GroupJoined, GroupLeft, StateUpdate, PlayQueue, NotInGroup, GroupDoesNotExist,
+    LibraryAccessDenied, Unknown,
+}
+
+/** News of the group; `data`: a user name, a `SyncPlayGroup`, a `SyncPlayQueue`, by `type`. */
+@Serializable
+data class SyncPlayGroupUpdate(
+    val groupId: String = "",
+    // (one this version does not know is read as the default)
+    val type: SyncPlayUpdateType = SyncPlayUpdateType.Unknown,
+    val data: JsonElement? = null,
+)
+
+@Serializable
+data class SyncPlayQueueItem(val itemId: String = "", val playlistItemId: String = "")
+
+/** The queue of the group (`PlayQueue` update). */
+@Serializable
+data class SyncPlayQueue(
+    val reason: String = "",
+    val playlist: List<SyncPlayQueueItem> = emptyList(),
+    val playingItemIndex: Int = -1,
+    val startPositionTicks: Long = 0,
+) {
+    val current: SyncPlayQueueItem? get() = playlist.getOrNull(playingItemIndex)
+
+    /**
+     * The group is (re)starting its current item, and waits for everyone to be ready; the
+     * other updates only rearrange what comes next.
+     */
+    val restarts: Boolean get() = reason in setOf("NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem")
+}
+
+/** Answer of `/GetUtcTime`: when the request arrived, when the answer left. */
+@Serializable
+data class UtcTime(val requestReceptionTime: String = "", val responseTransmissionTime: String = "")
+
+/** Jellyfin writes the same identifier with or without dashes. */
+fun sameId(a: String, b: String): Boolean = a.replace("-", "").equals(b.replace("-", ""), ignoreCase = true)
+
+fun toTicks(secs: Double): Long = (secs.coerceAtLeast(0.0) * TICKS_PER_SEC).roundToLong()
+
+// ------------------------------------------------------------ requests
+
+/** State of this player, for `Ready` and `Buffering`. */
+data class SyncPlayReport(
+    /** Moment of the measure (UTC, clock of the server). */
+    val at: String,
+    val positionTicks: Long,
+    val isPlaying: Boolean,
+    val playlistItemId: String,
+)
+
+sealed class SyncPlayRequest(val path: String, val body: JsonObject? = null) {
+    class New(name: String) : SyncPlayRequest("/SyncPlay/New", buildJsonObject { put("GroupName", name) })
+    class Join(groupId: String) : SyncPlayRequest("/SyncPlay/Join", buildJsonObject { put("GroupId", groupId) })
+    data object Leave : SyncPlayRequest("/SyncPlay/Leave")
+    class SetNewQueue(itemId: String, startTicks: Long) : SyncPlayRequest(
+        "/SyncPlay/SetNewQueue",
+        buildJsonObject {
+            putJsonArray("PlayingQueue") { add(itemId) }
+            put("PlayingItemPosition", 0)
+            put("StartPositionTicks", startTicks)
+        },
+    )
+    data object Pause : SyncPlayRequest("/SyncPlay/Pause")
+    data object Unpause : SyncPlayRequest("/SyncPlay/Unpause")
+    class Seek(ticks: Long) : SyncPlayRequest("/SyncPlay/Seek", buildJsonObject { put("PositionTicks", ticks) })
+    data object Stop : SyncPlayRequest("/SyncPlay/Stop")
+    class Ready(report: SyncPlayReport) : SyncPlayRequest("/SyncPlay/Ready", body(report))
+    class Buffering(report: SyncPlayReport) : SyncPlayRequest("/SyncPlay/Buffering", body(report))
+
+    /** The group no longer waits for this player (it does not follow), or does again. */
+    class SetIgnoreWait(ignore: Boolean) :
+        SyncPlayRequest("/SyncPlay/SetIgnoreWait", buildJsonObject { put("IgnoreWait", ignore) })
+
+    /** Travel time to the server, in ms. */
+    class Ping(ms: Long) : SyncPlayRequest("/SyncPlay/Ping", buildJsonObject { put("Ping", ms) })
+
+    private companion object {
+        fun body(r: SyncPlayReport) = buildJsonObject {
+            put("When", r.at)
+            put("PositionTicks", r.positionTicks)
+            put("IsPlaying", r.isPlaying)
+            put("PlaylistItemId", r.playlistItemId)
+        }
+    }
+}
+
+// ------------------------------------------------------------ clock
+
+/** "2026-01-02T03:04:05.6789012Z" → milliseconds since 1970, `null` if it cannot be read. */
+fun parseUtc(text: String): Long? =
+    // (without a time zone: UTC all the same)
+    listOf(text, "${text}Z").firstNotNullOfOrNull { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() }
+
+fun formatUtc(ms: Long): String = Instant.ofEpochMilli(ms).toString()
+
+/**
+ * One measure of the server's clock. `offset`: its clock minus this device's; `delay`: time
+ * spent on the network, both ways (the shorter, the more reliable the offset). In ms.
+ */
+data class ClockSample(val offset: Long, val delay: Long)
+
+/** From the request's departure and the answer's arrival (this device's clock, in ms). */
+fun clockSample(sent: Long, received: Long, server: UtcTime): ClockSample? {
+    val arrived = parseUtc(server.requestReceptionTime) ?: return null
+    val left = parseUtc(server.responseTransmissionTime) ?: return null
+    return ClockSample(
+        offset = ((arrived - sent) + (left - received)) / 2,
+        delay = ((received - sent) - (left - arrived)).coerceAtLeast(0),
+    )
+}
+
+// ------------------------------------------------------------ decisions
+
+/**
+ * When and where to apply a command of the group: once `delay` ms have passed (0: at once),
+ * at `position` seconds.
+ */
+data class SyncPlan(val delay: Long, val position: Double?)
+
+/**
+ * `now`: the server's clock, in ms. A playback that started a moment ago (late message) is
+ * caught up with; a pause or a seek has one position, whatever the delay.
+ */
+fun syncPlan(command: SyncPlayCommand, now: Long): SyncPlan {
+    val ahead = (parseUtc(command.at) ?: now) - now
+    val position = command.positionTicks?.let { it / TICKS_PER_SEC }
+    return SyncPlan(
+        // (more than a few seconds ahead: the clocks disagree, better now than never)
+        delay = if (ahead in 0..10_000) ahead else 0,
+        position = if (command.command == SyncPlayAction.Unpause && ahead < 0) position?.minus(ahead / 1000.0) else position,
+    )
+}
+
+/** Position of a group playing since `at` (server's clock, ms), in seconds. */
+data class Timeline(val position: Double, val at: Long) {
+    fun positionAt(now: Long): Double = position + (now - at).coerceAtLeast(0) / 1000.0
+}
+
+sealed interface Correction {
+    /** Playback speed that brings the player back to its group without a jump (1: with it). */
+    data class Speed(val value: Double) : Correction
+    data object Seek : Correction
+}
+
+/**
+ * What keeps the player with its group; `drift`: seconds it is behind (negative: ahead).
+ * `speed`: the current one, so that a correction goes on until the drift is gone.
+ */
+fun correction(drift: Double, speed: Double): Correction = when {
+    abs(drift) > 2 -> Correction.Seek
+    // (5 % is not heard: the pitch is kept)
+    abs(drift) > (if (speed != 1.0) 0.03 else 0.12) -> Correction.Speed(1 + (drift / 4).coerceIn(-0.05, 0.05))
+    else -> Correction.Speed(1.0)
+}
+
+/**
+ * Tells a pause made out of the player's sight from the one a command of the group has just
+ * caused: only the first is to be sent to the group, the second would come back forever.
+ * Times in ms.
+ */
+class EchoGuard {
+    private var expected = false
+
+    /** The change was asked of mpv and is not seen yet: until then. */
+    private var settling: Long? = null
+
+    /** mpv has just been told to pause (or go on) for the group. */
+    fun expect(paused: Boolean, now: Long) {
+        expected = paused
+        settling = now + 1500
+    }
+
+    /** What mpv does now; the new state if the group did not ask for it. */
+    fun observe(paused: Boolean, now: Long): Boolean? {
+        if (paused != expected && settling?.let { now < it } == true) return null
+        settling = null
+        if (paused == expected) return null
+        expected = paused
+        return paused
+    }
+}

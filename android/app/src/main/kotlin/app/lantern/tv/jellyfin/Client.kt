@@ -681,6 +681,17 @@ class Client(val session: Session) {
         call("POST", "/Sessions/Capabilities/Full", body = body.toString())
     }
 
+    /** SyncPlay groups open on the server. */
+    suspend fun syncPlayGroups(): List<SyncPlayGroup> = get("/SyncPlay/List")
+
+    /** Sends a request about the group this session is in (or is to join, create). */
+    suspend fun syncPlay(request: SyncPlayRequest) {
+        call("POST", request.path, body = request.body?.toString())
+    }
+
+    /** The server's clock (see `clockSample`). */
+    suspend fun utcTime(): UtcTime = get("/GetUtcTime")
+
     private suspend fun report(path: String, r: PlaybackReport) {
         call("POST", path, body = JSON.encodeToString(PlaybackReport.serializer(), r))
     }

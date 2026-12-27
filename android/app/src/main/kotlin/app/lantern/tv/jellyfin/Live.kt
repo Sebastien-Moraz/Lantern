@@ -2,7 +2,8 @@
 // series, episodes) or the user's data does (watched marks, resume points, from this
 // device or another one). The catalogue then catches up at once instead of at the next
 // minute, which stays as a fallback while the connection is down.
-// It also brings the commands of another Jellyfin client (web, phone) that drives this one.
+// It also brings the commands of another Jellyfin client (web, phone) that drives this one,
+// and the ones of the SyncPlay group it is in.
 
 package app.lantern.tv.jellyfin
 
@@ -42,6 +43,15 @@ sealed interface RemoteCommand {
     data object NextTrack : RemoteCommand
     data class Seek(val secs: Double) : RemoteCommand
     data class Play(val itemId: String, val startSecs: Double) : RemoteCommand
+
+    /** Command for every player of the SyncPlay group. */
+    data class SyncPlay(val command: SyncPlayCommand) : RemoteCommand
+
+    /** News of the SyncPlay group. */
+    data class SyncPlayUpdate(val update: SyncPlayGroupUpdate) : RemoteCommand
+
+    /** The news arrive (again): what the group did meanwhile is unknown. */
+    data object Connected : RemoteCommand
 }
 
 /** The command carried by a message of the server, `null` if it holds none that Lantern follows. */
@@ -68,6 +78,11 @@ internal fun remoteCommand(message: JsonObject): RemoteCommand? {
             // (clients leave the position out to play from the beginning)
             (id as? JsonPrimitive)?.contentOrNull?.let { RemoteCommand.Play(it, secs("StartPositionTicks") ?: 0.0) }
         }
+        // (one this version does not know is left out)
+        "SyncPlayCommand" -> runCatching { JSON.decodeFromJsonElement(SyncPlayCommand.serializer(), data) }
+            .getOrNull()?.let { RemoteCommand.SyncPlay(it) }
+        "SyncPlayGroupUpdate" -> runCatching { JSON.decodeFromJsonElement(SyncPlayGroupUpdate.serializer(), data) }
+            .getOrNull()?.let { RemoteCommand.SyncPlayUpdate(it) }
         else -> null
     }
 }
@@ -135,6 +150,7 @@ class Live(private val client: Client, private val onCommand: (RemoteCommand) ->
                     scope.launch { runCatching { client.reportCapabilities() } }
                     if (heldBefore) changes++
                     heldBefore = true
+                    onCommand(RemoteCommand.Connected)
                     main.removeCallbacks(sendKeepAlive)
                     main.postDelayed(sendKeepAlive, keepAlive)
                 }

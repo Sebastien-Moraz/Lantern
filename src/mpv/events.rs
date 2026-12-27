@@ -31,6 +31,8 @@ pub struct PlayerState {
     pub tracks_gen: u64,
     /// Incremented for each file loaded.
     pub file_gen: u64,
+    /// Incremented when playback (re)starts at a new place: file opened, seek finished.
+    pub restart_gen: u64,
     /// Channel layout of the audio track as decoded ("stereo", "5.1(side)"…), empty without one.
     pub audio_layout: String,
 }
@@ -56,6 +58,7 @@ impl Default for PlayerState {
             cache_end: 0.,
             tracks_gen: 0,
             file_gen: 0,
+            restart_gen: 0,
             audio_layout: String::new(),
         }
     }
@@ -122,7 +125,10 @@ pub(super) fn event_loop(handle: Handle, shared: Arc<Shared>) {
                 drop(st);
                 (shared.notify)(Change::State);
             }
-            EVENT_PLAYBACK_RESTART => (shared.notify)(Change::Seeked),
+            EVENT_PLAYBACK_RESTART => {
+                shared.player.lock().unwrap().restart_gen += 1;
+                (shared.notify)(Change::Seeked)
+            }
             EVENT_PROPERTY_CHANGE => {
                 let prop = unsafe { &*(ev.data as *const MpvEventProperty) };
                 let Some(&(name, _)) = OBSERVED.get(ev.reply_userdata as usize) else { continue };

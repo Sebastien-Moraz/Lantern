@@ -114,6 +114,7 @@ import app.lantern.tv.jellyfin.nextAfter
 import app.lantern.tv.jellyfin.previousBefore
 import app.lantern.tv.jellyfin.randomId
 import app.lantern.tv.leftScreen
+import app.lantern.tv.player.GroupPlayer
 import app.lantern.tv.player.Mpv
 import app.lantern.tv.player.PASSTHROUGH_IN_MPV
 import app.lantern.tv.player.Sound
@@ -291,10 +292,10 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         stream?.burned ?: subtitles.firstOrNull { !it.isImageSubtitle && mpvSubtitle(it, tracks)?.selected == true }
 }
 
-private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters }
+private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters, Group }
 
 /** Menus opened from "Réglages": back returns to it. */
-private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters)
+private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters, Menu.Group)
 
 /** Playback speeds on offer. */
 internal val SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
@@ -318,6 +319,9 @@ internal class Choice(
 fun Player(screen: PlayerScreen) {
     val context = LocalContext.current
     val mpv = remember { Mpv(context) }
+    // opened by the SyncPlay group: pauses, seeks and stops go through it while it is followed
+    val group = remember { screen.entry?.let { entry -> App.sync?.let { GroupPlayer(it, entry, mpv) } } }
+    fun followed(): GroupPlayer? = group?.takeIf { it.following }
     var playback by remember { mutableStateOf<Playback?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -370,7 +374,9 @@ fun Player(screen: PlayerScreen) {
         mpv.closeFile()
         mpv.drawSubtitles(stream.quality == null && stream.burned == null && p.gpuCanDraw &&
             wish.subtitle?.codec?.lowercase() in setOf("ass", "ssa"))
-        mpv.load(stream.url, pos, p.startTracks(stream, wish))
+        val shared = followed()
+        shared?.opening(again = old != null)
+        mpv.load(stream.url, pos, p.startTracks(stream, wish), startPaused = shared != null)
         runCatching { p.client.reportStart(p.report(mpv)) }
     }
 
@@ -404,15 +410,33 @@ fun Player(screen: PlayerScreen) {
     }
 
     /**
-     * Goes on to the next episode. `finished`: the current one reached its end, it is
-     * reported as watched. It is paused while the next one is prepared.
+     * Goes on to the next episode (for the whole group if there is one). `finished`: the
+     * current one reached its end, it is reported as watched. It is paused while the next
+     * one is prepared.
      */
     fun playNext(finished: Boolean = false) {
         val p = playback ?: return
         val next = p.next ?: return
         p.upNext = p.upNext.start()
+        val sync = App.sync
+        if (sync != null) {
+            sync.launch(next.id, null, null)
+            return
+        }
         mpv.pause(true)
         play(next.id, null, finished = finished)
+    }
+
+    fun pause(value: Boolean) {
+        val shared = followed()
+        if (shared != null) shared.askPause(value) else mpv.pause(value)
+    }
+
+    fun seekTo(secs: Double) {
+        val shared = followed() ?: return mpv.seekTo(secs)
+        shared.askSeek(secs)
+        // (the bar goes there at once; the group follows in a moment)
+        mpv.pos = secs
     }
 
     /** Reopens the current item at the current position with another quality or track. */
@@ -431,6 +455,7 @@ fun Player(screen: PlayerScreen) {
     fun leave() {
         if (leaving) return
         leaving = true
+        followed()?.stop()
         App.scope.launch {
             mpv.letGo()
             // (another playback may have taken its place meanwhile: it stays)
@@ -446,8 +471,15 @@ fun Player(screen: PlayerScreen) {
         runCatching { root.requestFocus() }
         mpv.applySound(App.sound, formats)
         // (once: the next episodes keep the speed chosen in the menu)
-        mpv.setSpeed(App.prefs.speed)
+        // (a group plays at the normal speed)
+        if (group == null) mpv.setSpeed(App.prefs.speed)
         play(screen.itemId, screen.start, screen.sourceId)
+    }
+
+    if (group != null) {
+        LaunchedEffect(group) { group.run(onStop = { leave() }) }
+        // not playable here: the others go on without this player
+        LaunchedEffect(error) { if (error != null && group.following) App.sync?.lost() }
     }
 
     // the screen stays on during playback; the final position is sent when leaving
@@ -531,7 +563,13 @@ fun Player(screen: PlayerScreen) {
     LaunchedEffect(mpv.ended) {
         if (!mpv.ended) return@LaunchedEffect
         val p = playback
+        val shared = followed()
         when {
+            // (one player goes on with the next episode for all; the others wait for it)
+            shared != null && App.sync?.leader != true -> {
+                App.sync?.unfollow()
+                leave()
+            }
             // (the next episode is already being prepared)
             p?.upNext?.started == true -> {}
             p?.next != null && p.upNext.followsEnd && App.prefs.autoNext -> playNext(finished = true)
@@ -550,7 +588,8 @@ fun Player(screen: PlayerScreen) {
             val p = playback ?: continue
             // until the file is open, the position is still the previous one's
             if (!mpv.loaded || mpv.url != p.stream?.url || mpv.duration <= 0) continue
-            val trigger = if (p.next != null && App.prefs.autoNext) triggerStart(mpv.duration, p.segments) else null
+            val canAutoNext = App.prefs.autoNext && (followed() == null || App.sync?.leader == true)
+            val trigger = if (p.next != null && canAutoNext) triggerStart(mpv.duration, p.segments) else null
             val running = !mpv.paused && !mpv.buffering && menu == null && seekTarget == null && error == null && !leaving
             p.upNext = p.upNext.tick(mpv.pos, trigger, dt, running)
             if (p.upNext.due) playNext(finished = true)
@@ -592,7 +631,7 @@ fun Player(screen: PlayerScreen) {
     LaunchedEffect(seekTarget) {
         val target = seekTarget ?: return@LaunchedEffect
         delay(450)
-        mpv.seekTo(target)
+        seekTo(target)
         seekTarget = null
     }
 
@@ -640,7 +679,7 @@ fun Player(screen: PlayerScreen) {
         val chapter = chapters.getOrNull(index) ?: return
         if (!mpv.loaded) return
         seekTarget = null
-        mpv.seekTo(chapter.startSecs)
+        seekTo(chapter.startSecs)
         notice = chapters.label(index)
     }
 
@@ -651,18 +690,20 @@ fun Player(screen: PlayerScreen) {
             // credits up to the end: straight to the next episode, which the button names
             segmentEndsFile && current?.next != null -> playNext(finished = true)
             // (the end of the file is handled above: back to the catalogue)
-            segmentEndsFile -> mpv.ended = true
-            else -> mpv.seekTo(s.end)
+            segmentEndsFile -> if (followed() != null) leave() else mpv.ended = true
+            else -> seekTo(s.end)
         }
     }
 
     LaunchedEffect(segment) {
         val s = segment ?: return@LaunchedEffect
         val id = (current?.item?.id ?: "") to s.start
-        if (App.prefs.autoSkip && s.kind in setOf("Intro", "Recap") && id !in autoSkipped) {
+        // (in a group, one player skips them for all)
+        val mine = followed() == null || App.sync?.leader == true
+        if (App.prefs.autoSkip && mine && s.kind in setOf("Intro", "Recap") && id !in autoSkipped) {
             autoSkipped += id
             notice = if (s.kind == "Intro") "Intro passée" else "Résumé passé"
-            mpv.seekTo(s.end)
+            seekTo(s.end)
         }
     }
     // shown alone for 8 s when the segment starts, and again each time the controls hide
@@ -682,18 +723,18 @@ fun Player(screen: PlayerScreen) {
         App.remoteCommands.collect { command ->
             if (leaving) return@collect
             when (command) {
-                RemoteCommand.PlayPause -> mpv.pause(!mpv.paused)
-                RemoteCommand.Pause -> mpv.pause(true)
-                RemoteCommand.Unpause -> mpv.pause(false)
+                RemoteCommand.PlayPause -> pause(!mpv.paused)
+                RemoteCommand.Pause -> pause(true)
+                RemoteCommand.Unpause -> pause(false)
                 RemoteCommand.Stop -> leave()
                 RemoteCommand.NextTrack -> playNext()
                 is RemoteCommand.Seek -> if (mpv.loaded) {
                     // (takes the place of a position being chosen with left/right)
                     seekTarget = null
-                    mpv.seekTo(if (mpv.duration > 0) command.secs.coerceAtMost((mpv.duration - 1).coerceAtLeast(0.0)) else command.secs)
+                    seekTo(if (mpv.duration > 0) command.secs.coerceAtMost((mpv.duration - 1).coerceAtLeast(0.0)) else command.secs)
                     seekPulse++
                 }
-                is RemoteCommand.Play -> {} // (see `App.onRemote`)
+                else -> {} // (see `App.onRemote`)
             }
             activity++
             controls = true
@@ -712,7 +753,7 @@ fun Player(screen: PlayerScreen) {
                 if (segment != null && skipFresh && !controls && !upNextShown) {
                     skipSegment()
                 } else {
-                    mpv.pause(!mpv.paused)
+                    pause(!mpv.paused)
                     controls = true
                 }
             }
@@ -736,9 +777,9 @@ fun Player(screen: PlayerScreen) {
     fun mediaKey(event: KeyEvent): Boolean {
         val code = event.nativeKeyEvent.keyCode
         val handled = when (code) {
-            AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (event.type == KeyEventType.KeyDown) mpv.pause(!mpv.paused); true }
-            AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> { if (event.type == KeyEventType.KeyDown) mpv.pause(false); true }
-            AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> { if (event.type == KeyEventType.KeyDown) mpv.pause(true); true }
+            AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (event.type == KeyEventType.KeyDown) pause(!mpv.paused); true }
+            AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> { if (event.type == KeyEventType.KeyDown) pause(false); true }
+            AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> { if (event.type == KeyEventType.KeyDown) pause(true); true }
             AndroidKeyEvent.KEYCODE_MEDIA_STOP -> { if (event.type == KeyEventType.KeyDown) leave(); true }
             AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { if (event.type == KeyEventType.KeyDown) seekBy(30.0); true }
             AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> { if (event.type == KeyEventType.KeyDown) seekBy(-30.0); true }
@@ -845,7 +886,7 @@ fun Player(screen: PlayerScreen) {
                 buttons = buttons,
                 onMenu = { menu = it },
                 onNext = { playNext() },
-                onPlayPause = { mpv.pause(!mpv.paused) },
+                onPlayPause = { pause(!mpv.paused) },
                 onSeek = { seekBy(it) },
                 onUp = { runCatching { root.requestFocus() } },
             ) }
@@ -990,6 +1031,9 @@ fun Player(screen: PlayerScreen) {
                     )
                 }
                 Menu.Settings -> "Réglages" to listOfNotNull(
+                    App.sync?.group?.let { g ->
+                        Choice("SyncPlay", false, groupBadge(g), opens = true) { menu = Menu.Group }
+                    },
                     Choice("Qualité", false, quality?.label ?: "Originale · ${current.source.resolutionLabel.orEmpty()}", opens = true) {
                         menu = Menu.Quality
                     },
@@ -1001,10 +1045,11 @@ fun Player(screen: PlayerScreen) {
                     Choice("Son", false, App.sound.label.replaceFirstChar { it.uppercase() }, opens = true) {
                         menu = Menu.Sound
                     },
-                    Choice("Vitesse", false, fmtSpeed(mpv.speed), opens = true) {
+                    // (a group plays at the normal speed)
+                    if (followed() != null) null else Choice("Vitesse", false, fmtSpeed(mpv.speed), opens = true) {
                         menu = Menu.Speed
                     },
-                    Choice("Recommencer depuis le début", false) { mpv.seekTo(0.0) },
+                    Choice("Recommencer depuis le début", false) { seekTo(0.0) },
                     Choice("Statistiques de lecture", showStats, if (showStats) "Affichées" else "Masquées") { showStats = !showStats },
                 )
                 Menu.Chapters -> {
@@ -1014,6 +1059,10 @@ fun Player(screen: PlayerScreen) {
                         Choice(chapters.label(i), i == now, fmtTime(c.startSecs)) { seekToChapter(i) }
                     }
                 }
+                Menu.Group -> (App.sync?.group?.groupName ?: "SyncPlay") to listOf(
+                    Choice("Rester dans le groupe", true, App.sync?.group?.participants?.joinToString(", ")) {},
+                    Choice("Quitter le groupe", false) { App.leaveGroup() },
+                )
                 Menu.Speed -> "Vitesse" to SPEEDS.map { s ->
                     Choice(fmtSpeed(s), s == mpv.speed) { mpv.setSpeed(s) }
                 }
@@ -1097,6 +1146,13 @@ private fun Controls(
                 if (mpv.duration > 0) {
                     val end = now.plusSeconds(((mpv.duration - shown) / mpv.speed).coerceAtLeast(0.0).toLong())
                     Txt("Fin à ${end.format(clock)}", size = 12.sp, color = T2, weight = FontWeight.Medium)
+                }
+                App.sync?.group?.let { g ->
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconView(Icon.Users, 14.dp, ACCENT)
+                        Txt(groupBadge(g), size = 12.sp, color = T2, weight = FontWeight.SemiBold, maxLines = 1)
+                    }
                 }
             }
         }

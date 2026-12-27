@@ -127,5 +127,30 @@ impl Player {
                     .font_weight(FontWeight::BOLD)
                     .child(self.st.title.clone()),
             )
+            // SyncPlay group: its name and number of participants
+            .children(self.group().map(|g| {
+                let waiting = if g.state == "Waiting" { " · en attente" } else { "" };
+                div()
+                    .id("group-badge")
+                    .ml_auto()
+                    .mt(px(8.))
+                    .h(px(28.))
+                    .max_w(px(300.))
+                    .px(px(10.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(14.))
+                    .bg(black().opacity(0.45))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(white().opacity(0.16)))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_menu(Menu::Group, cx)))
+                    .child(icon(Icon::Users, 16.).text_color(accent()))
+                    .child(div().min_w_0().truncate().child(g.group_name.clone()))
+                    .child(div().flex_none().child(format!("{}{waiting}", g.participants.len())))
+            }))
     }
 }

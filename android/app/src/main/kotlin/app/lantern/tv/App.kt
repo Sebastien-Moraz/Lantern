@@ -18,7 +18,12 @@ import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Session
+import app.lantern.tv.jellyfin.SyncPlayGroup
+import app.lantern.tv.jellyfin.SyncPlayGroupUpdate
+import app.lantern.tv.jellyfin.SyncPlayRequest
+import app.lantern.tv.jellyfin.SyncPlayUpdateType
 import app.lantern.tv.jellyfin.randomId
+import app.lantern.tv.jellyfin.sameId
 import app.lantern.tv.jellyfin.sameAccount
 import app.lantern.tv.jellyfin.withAccount
 import app.lantern.tv.jellyfin.withoutAccount
@@ -148,6 +153,15 @@ class SettingsScreen : Screen() {
     }
 }
 
+/** Watching together: the group joined, or those open on the server. */
+class SyncPlayScreen : Screen() {
+    /** Groups open on the server; `null` until the first answer. */
+    var groups by mutableStateOf<List<SyncPlayGroup>?>(null)
+    var error by mutableStateOf<String?>(null)
+    /** Joining or creating a group, until the server tells it is done. */
+    var entering by mutableStateOf<SyncPlayRequest?>(null)
+}
+
 /** Subtitles chosen at the start of a playback. */
 enum class SubPref { Auto, Full, Off }
 
@@ -185,8 +199,9 @@ data class Prefs(
 /**
  * `start`: position in seconds; `null` resumes where the user stopped (if the settings say so).
  * `sourceId`: version to play (see `Item.source`).
+ * `entry`: opened by the SyncPlay group, for this entry of its queue.
  */
-class PlayerScreen(val itemId: String, val start: Double?, val sourceId: String? = null) : Screen()
+class PlayerScreen(val itemId: String, val start: Double?, val sourceId: String? = null, val entry: String? = null) : Screen()
 
 /** Rows of the home page. */
 class HomeRow(val key: String, val title: String, val items: List<Item>, val landscape: Boolean)
@@ -316,6 +331,7 @@ object App {
 
     /** Remembers the session (even signed out: keeps the server and the device id). */
     fun useClient(c: Client) {
+        leaveGroup()
         val changed = client.session.loggedIn && !client.session.sameAccount(c.session)
         client = c
         views = emptyList()
@@ -368,7 +384,79 @@ object App {
 
     /** A command of another Jellyfin client; without a playback, only `Play` does something. */
     fun onRemote(command: RemoteCommand) {
-        if (command is RemoteCommand.Play) playFromTv(command.itemId, command.startSecs) else remote.tryEmit(command)
+        when (command) {
+            is RemoteCommand.Play -> playFromTv(command.itemId, command.startSecs)
+            is RemoteCommand.SyncPlay -> sync?.let {
+                if (sameId(it.group.groupId, command.command.groupId)) it.events.tryEmit(GroupEvent.Command(command.command))
+            }
+            is RemoteCommand.SyncPlayUpdate -> onGroupUpdate(command.update)
+            // (joining again gives back the state of the group)
+            RemoteCommand.Connected -> sync?.let { it.ask(SyncPlayRequest.Join(it.group.groupId)) }
+            else -> remote.tryEmit(command)
+        }
+    }
+
+    // ------------------------------------------------------------ SyncPlay
+
+    /** The SyncPlay group joined, if any. */
+    var sync by mutableStateOf<SyncPlay?>(null)
+        private set
+
+    /** Short message shown over any screen for a moment (see `Root`). */
+    var message by mutableStateOf<String?>(null)
+        private set
+
+    fun say(text: String?) {
+        message = text
+    }
+
+    private fun onGroupUpdate(u: SyncPlayGroupUpdate) {
+        val current = sync
+        // (a refusal names no group)
+        val ours = current != null && sameId(current.group.groupId, u.groupId)
+        when (u.type) {
+            SyncPlayUpdateType.GroupJoined -> {
+                val group = u.data?.let { runCatching { JSON.decodeFromJsonElement(SyncPlayGroup.serializer(), it) }.getOrNull() } ?: return
+                if (current != null && sameId(current.group.groupId, group.groupId)) {
+                    current.refresh(group)
+                } else {
+                    current?.close(tell = false)
+                    sync = SyncPlay(client, group, scope)
+                    say("Groupe « ${group.groupName} » rejoint")
+                }
+            }
+            SyncPlayUpdateType.NotInGroup, SyncPlayUpdateType.GroupDoesNotExist -> {
+                sync = null
+                current?.close(tell = false)
+                refused(if (u.type == SyncPlayUpdateType.GroupDoesNotExist) "Ce groupe n'existe plus" else "Tu n'es plus dans le groupe")
+            }
+            SyncPlayUpdateType.LibraryAccessDenied -> refused("Ton compte n'a pas accès à ce que regarde ce groupe")
+            SyncPlayUpdateType.GroupLeft -> if (ours) {
+                sync = null
+                current.close(tell = false)
+                say("Tu as quitté le groupe")
+            }
+            else -> if (ours) current.update(u)
+        }
+    }
+
+    /** The server did not let this device in the group asked for. */
+    private fun refused(why: String) {
+        (stack.lastOrNull() as? SyncPlayScreen)?.entering = null
+        say(why)
+    }
+
+    fun leaveGroup() {
+        val current = sync ?: return
+        sync = null
+        current.close(tell = true)
+        say("Tu as quitté le groupe")
+    }
+
+    /** The group plays a title: in place of what was playing. */
+    fun openForGroup(screen: PlayerScreen) {
+        while (stack.lastOrNull() is PlayerScreen) stack.removeAt(stack.lastIndex)
+        stack += screen
     }
 
     /**
@@ -377,11 +465,15 @@ object App {
      */
     fun playFromTv(itemId: String, startSecs: Double? = null) {
         if (!client.session.loggedIn) return
+        sync?.let { return it.launch(itemId, startSecs, null) }
         while (stack.lastOrNull() is PlayerScreen) stack.removeAt(stack.lastIndex)
         open(PlayerScreen(itemId, startSecs))
     }
 
+    /** Shows a screen; in a SyncPlay group, a title is launched for everyone instead. */
     fun open(screen: Screen) {
+        val group = sync
+        if (group != null && screen is PlayerScreen) return group.launch(screen.itemId, screen.start, screen.sourceId)
         stack += screen
     }
 

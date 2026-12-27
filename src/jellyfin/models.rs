@@ -645,6 +645,109 @@ pub struct PlaybackReport {
     pub subtitle_stream_index: Option<i32>,
 }
 
+// ------------------------------------------------------------ SyncPlay
+
+/// A group of clients watching together (`/SyncPlay/List`, `GroupJoined`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SyncPlayGroup {
+    pub group_id: String,
+    pub group_name: String,
+    /// Names of the users in the group.
+    pub participants: Vec<String>,
+    /// "Idle", "Waiting" (somebody is loading), "Paused", "Playing".
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum SyncPlayAction {
+    Unpause,
+    Pause,
+    Stop,
+    Seek,
+}
+
+/// What the server asks every player of the group to do, at the same moment.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SyncPlayCommand {
+    pub group_id: String,
+    /// Entry of the group's queue the command is about.
+    #[serde(default)]
+    pub playlist_item_id: String,
+    /// Moment to do it (UTC, clock of the server).
+    pub when: String,
+    /// Position of the group at that moment.
+    pub position_ticks: Option<i64>,
+    pub command: SyncPlayAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum SyncPlayUpdateType {
+    UserJoined,
+    UserLeft,
+    GroupJoined,
+    GroupLeft,
+    StateUpdate,
+    PlayQueue,
+    NotInGroup,
+    GroupDoesNotExist,
+    LibraryAccessDenied,
+    #[serde(other)]
+    Unknown,
+}
+
+/// News of the group. What `data` holds depends on `update_type`: a user name, a
+/// `SyncPlayGroup`, a `SyncPlayQueue`…
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SyncPlayGroupUpdate {
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(rename = "Type")]
+    pub update_type: SyncPlayUpdateType,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+/// The queue of the group (`PlayQueue` update).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SyncPlayQueue {
+    pub reason: String,
+    pub playlist: Vec<SyncPlayQueueItem>,
+    /// -1 without a current item.
+    pub playing_item_index: i32,
+    pub start_position_ticks: i64,
+}
+
+impl SyncPlayQueue {
+    pub fn current(&self) -> Option<&SyncPlayQueueItem> {
+        self.playlist.get(usize::try_from(self.playing_item_index).ok()?)
+    }
+
+    /// The group is (re)starting its current item, and waits for everyone to be ready;
+    /// the other updates only rearrange what comes next.
+    pub fn restarts(&self) -> bool {
+        matches!(self.reason.as_str(), "NewPlaylist" | "SetCurrentItem" | "NextItem" | "PreviousItem")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SyncPlayQueueItem {
+    pub item_id: String,
+    pub playlist_item_id: String,
+}
+
+/// Answer of `/GetUtcTime`: when the request arrived, when the answer left.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UtcTime {
+    pub request_reception_time: String,
+    pub response_transmission_time: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

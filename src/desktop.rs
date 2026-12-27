@@ -84,11 +84,11 @@ impl Player {
     fn previous(&self) {}
     /// `offset` in microseconds.
     fn seek(&self, offset: i64) {
-        self.mpv.seek_relative(offset as f64 / 1e6);
+        self.mpv.seek_from_desktop(self.mpv.state().pos + offset as f64 / 1e6);
     }
     fn set_position(&self, track: ObjectPath<'_>, position: i64) {
         if track == track_id(&self.mpv.state()) {
-            let _ = self.mpv.command(&["seek", &format!("{:.3}", position as f64 / 1e6), "absolute"]);
+            self.mpv.seek_from_desktop(position as f64 / 1e6);
         }
     }
     fn open_uri(&self, uri: &str) {
@@ -121,7 +121,7 @@ impl Player {
     #[zbus(property)]
     fn set_rate(&mut self, rate: f64) {
         if rate > 0. {
-            self.mpv.set_f64("speed", rate.clamp(0.25, 4.));
+            self.mpv.speed_from_desktop(rate.clamp(0.25, 4.));
         }
     }
     #[zbus(property)]

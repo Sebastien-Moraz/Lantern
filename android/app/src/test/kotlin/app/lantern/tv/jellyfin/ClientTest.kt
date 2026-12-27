@@ -358,4 +358,44 @@ class ClientTest {
         // a session saved before avatars
         assertNull(JSON.decodeFromString<Session>("""{"Server":"s","UserId":"u"}""").primaryImageTag)
     }
+
+    @Test
+    fun `SyncPlay groups are listed`() = runBlocking {
+        answer("""[{"GroupId":"g","GroupName":"Salon","State":"Playing","Participants":["Ann","Bob"],"LastUpdatedAt":"x"}]""")
+        assertEquals(listOf(SyncPlayGroup("g", "Salon", listOf("Ann", "Bob"), "Playing")), client.syncPlayGroups())
+        assertEquals("/SyncPlay/List", server.takeRequest().target)
+        answer("""{"RequestReceptionTime":"2026-01-02T03:04:05Z","ResponseTransmissionTime":"2026-01-02T03:04:06Z"}""")
+        assertEquals(UtcTime("2026-01-02T03:04:05Z", "2026-01-02T03:04:06Z"), client.utcTime())
+        assertEquals("/GetUtcTime", server.takeRequest().target)
+    }
+
+    @Test
+    fun `SyncPlay requests have their path and body`() = runBlocking {
+        val report = SyncPlayReport("2026-01-02T03:04:05.678Z", 42, true, "p")
+        val reported = """{"When":"2026-01-02T03:04:05.678Z","PositionTicks":42,"IsPlaying":true,"PlaylistItemId":"p"}"""
+        for ((request, path, body) in listOf(
+            Triple(SyncPlayRequest.New("Soirée"), "New", """{"GroupName":"Soirée"}"""),
+            Triple(SyncPlayRequest.Join("g"), "Join", """{"GroupId":"g"}"""),
+            Triple(SyncPlayRequest.Leave, "Leave", ""),
+            Triple(
+                SyncPlayRequest.SetNewQueue("i", 600_000_000),
+                "SetNewQueue",
+                """{"PlayingQueue":["i"],"PlayingItemPosition":0,"StartPositionTicks":600000000}""",
+            ),
+            Triple(SyncPlayRequest.Pause, "Pause", ""),
+            Triple(SyncPlayRequest.Unpause, "Unpause", ""),
+            Triple(SyncPlayRequest.Seek(7), "Seek", """{"PositionTicks":7}"""),
+            Triple(SyncPlayRequest.Stop, "Stop", ""),
+            Triple(SyncPlayRequest.Ready(report), "Ready", reported),
+            Triple(SyncPlayRequest.Buffering(report), "Buffering", reported),
+            Triple(SyncPlayRequest.SetIgnoreWait(true), "SetIgnoreWait", """{"IgnoreWait":true}"""),
+            Triple(SyncPlayRequest.Ping(12), "Ping", """{"Ping":12}"""),
+        )) {
+            answer("", 204)
+            client.syncPlay(request)
+            val sent = server.takeRequest()
+            assertEquals("POST /SyncPlay/$path", "${sent.method} ${sent.target}")
+            assertEquals(body, sent.body?.utf8().orEmpty())
+        }
+    }
 }

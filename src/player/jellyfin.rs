@@ -379,6 +379,16 @@ impl JellyfinPlayback {
         self.map().current_sub(tracks)
     }
 
+    /// mpv has opened the stream asked for last.
+    pub(super) fn opened(&self) -> bool {
+        self.post_load.done
+    }
+
+    /// The next episode did not start: the position moves on again.
+    pub(super) fn unfreeze_position(&mut self) {
+        self.position_frozen = false;
+    }
+
     /// The current subtitle is part of the picture.
     pub(super) fn is_burned(&self) -> bool {
         self.burned.is_some()
@@ -458,7 +468,22 @@ impl Player {
     /// Plays `item` from `start` seconds, at the preferred quality. The full record is
     /// re-read first (file, tracks), then the stream is prepared (transcoding if needed).
     /// `source_id`: version to play (see `Item::source`).
+    /// In a SyncPlay group, asks the server to play it for everyone instead.
     pub(super) fn play_jellyfin(
+        &mut self,
+        item: Item,
+        source_id: Option<String>,
+        start: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.launch_for_group(&item, source_id.clone(), start, cx) {
+            self.open_jellyfin(item, source_id, start, window, cx);
+        }
+    }
+
+    /// `play_jellyfin`, on this player only.
+    pub(super) fn open_jellyfin(
         &mut self,
         item: Item,
         source_id: Option<String>,
@@ -541,6 +566,7 @@ impl Player {
                     this.stop_jellyfin(cx);
                     this.error = Some(e.into());
                     this.retry = Some(retry);
+                    this.lost_group();
                     cx.notify();
                 }
             });
@@ -567,17 +593,23 @@ impl Player {
         self.clear_frame(window, cx);
         let category = if stream.anime { crate::shaders::Category::Anime } else { crate::shaders::Category::Other };
         self.apply_playback_prefs(&m, category, window);
-        let loaded_gen = m.state().file_gen;
+        let (loaded_gen, restart_gen) = (m.state().file_gen, m.state().restart_gen);
         self.ended_naturally = false;
-        if let Err(e) = load_into(&m, &item, &stream, start, false) {
+        // (for a group: paused until everyone is ready)
+        let grouped = self.opens_for_group();
+        if let Err(e) = load_into(&m, &item, &stream, start, grouped) {
             self.error = Some(format!("mpv : {e}").into());
             self.retry = Some(Retry::Jellyfin(Box::new(item), Some(source.id), start));
+            self.lost_group();
             cx.notify();
             return;
         }
         self.error = None;
         self.retry = None;
         self.mark_loading();
+        if grouped {
+            self.opened_for_group(restart_gen);
+        }
         let report = self.new_report(&item, &source, &stream, start);
         self.send_start(&client, &report, cx);
         let (trickplay, trickplay_task) = self.start_trickplay(&client, &item, &source, window, cx);
@@ -941,7 +973,6 @@ impl Player {
         let (Some(j), Some(m)) = (&mut self.jellyfin, self.mpv.clone()) else { return };
         j.pending = Some(wanted);
         let pos = if self.st.pos > 0. { self.st.pos } else { j.last_pos };
-        let paused = self.st.paused;
         j.reload_seq += 1;
         let seq = j.reload_seq;
         let play_seq = self.play_seq;
@@ -961,6 +992,7 @@ impl Player {
                 if this.play_seq != play_seq {
                     return; // closed, or another title asked for meanwhile
                 }
+                let paused = this.st.paused || this.held_by_group();
                 let (Some(j), Some(m)) = (&mut this.jellyfin, this.mpv.clone()) else { return };
                 if j.reload_seq != seq {
                     return; // another change was requested in the meantime
@@ -994,7 +1026,7 @@ impl Player {
                         oc.stop_transcoding(&old.play_session_id);
                     }
                 });
-                let loaded_gen = m.state().file_gen;
+                let (loaded_gen, restart_gen) = (m.state().file_gen, m.state().restart_gen);
                 if let Err(e) = load_into(&m, &item, &stream, pos, paused) {
                     m.set_freeze(false);
                     j.frozen = false;
@@ -1024,6 +1056,7 @@ impl Player {
                     this.mark_loading();
                 }
                 this.send_start(&c, &r, cx);
+                this.reopened_in_group(restart_gen, pos);
                 if let Some(done) = done {
                     this.osd(done, cx);
                 }
@@ -1071,9 +1104,9 @@ impl Player {
             if let Some(seg) = self.current_segment().cloned()
                 && matches!(seg.kind.as_str(), "Intro" | "Recap")
                 && crate::prefs::get().auto_skip_intro
-                && let Some(m) = &self.mpv
+                && (!self.follows_group() || self.leads_group())
             {
-                let _ = m.command(&["seek", &format!("{:.3}", seg.end()), "absolute"]);
+                self.seek_to(seg.end());
                 self.osd(if seg.kind == "Intro" { "Intro passée" } else { "Résumé passé" }, cx);
             }
         }
@@ -1144,14 +1177,16 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let duration = self.st.duration;
+        let grouped = self.follows_group();
         if let Some(j) = &mut self.jellyfin {
             if finished && duration > 0. {
                 j.last_pos = duration;
             }
-            j.position_frozen = true;
+            j.position_frozen = finished || !grouped;
             j.up_next.start();
         }
-        if let Some(m) = &self.mpv {
+        // (the group plays on until the next one is launched for everyone)
+        if !grouped && let Some(m) = &self.mpv {
             m.set_flag("pause", true);
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
@@ -1205,9 +1240,7 @@ impl Player {
             self.close_media(&CloseMedia, window, cx);
             return;
         }
-        if let Some(m) = &self.mpv {
-            let _ = m.command(&["seek", &format!("{:.3}", seg.end()), "absolute"]);
-        }
+        self.seek_to(seg.end());
         let done = match seg.kind.as_str() {
             "Intro" => "Intro passée",
             "Recap" => "Résumé passé",

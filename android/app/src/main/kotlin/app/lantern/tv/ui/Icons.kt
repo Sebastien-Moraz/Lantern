@@ -64,6 +64,11 @@ enum class Icon(private vararg val strokes: IconStroke) {
     Sort(IconStroke("M7 5v14M3.5 15.5L7 19l3.5-3.5M17 19V5M13.5 8.5L17 5l3.5 3.5")),
     Filter(IconStroke("M4 5.5h16l-6.2 7.3v5.4l-3.6 1.8v-7.2z")),
     Warning(IconStroke("M12 4l9 15.5H3z"), IconStroke("M12 10v4.5M12 17.2v.3")),
+    Users(
+        circle(9f, 8.5f, 3.5f),
+        IconStroke("M2.5 19.5a6.5 6.5 0 0 1 13 0"),
+        IconStroke("M15.5 5.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.3"),
+    ),
     ChevronRight(IconStroke("M9.5 6l6 6-6 6")),
 
     /** Signing out (not in the desktop set, drawn the same way). */

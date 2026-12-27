@@ -1,4 +1,5 @@
-// Side navigation, as in the desktop app: home, search, the libraries, the account.
+// Side navigation, as in the desktop app: home, search, SyncPlay, the
+// libraries, the account.
 // Icons only along the left edge; it opens with the labels over the page as soon as the
 // focus enters it (left key from the first card), and closes when the focus leaves it.
 package app.lantern.tv.ui
@@ -44,6 +45,7 @@ import app.lantern.tv.HomeScreen
 import app.lantern.tv.LibraryScreen
 import app.lantern.tv.SearchScreen
 import app.lantern.tv.SettingsScreen
+import app.lantern.tv.SyncPlayScreen
 import app.lantern.tv.jellyfin.Item
 
 /** Width of the closed navigation: the pages start after it. */
@@ -65,6 +67,7 @@ fun libraryIcon(lib: Item): Icon = when {
 sealed class NavPlace {
     data object Home : NavPlace()
     data object Search : NavPlace()
+    data object SyncPlay : NavPlace()
     data object Settings : NavPlace()
     data class Library(val id: String) : NavPlace()
 }
@@ -106,7 +109,8 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 // it comes from: a card low on the page would otherwise land on a library)
                 .focusProperties { onEnter = { current.requestFocus() } }
                 .focusGroup(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            // (compact: four libraries fit in the 540 dp of a TV)
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             // logo
             Row(Modifier.height(44.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -114,11 +118,16 @@ fun SideNav(place: NavPlace, focus: FocusRequester = remember { FocusRequester()
                 Spacer(Modifier.width(12.dp))
                 Txt("Lantern", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 17.sp, weight = FontWeight.ExtraBold, maxLines = 1)
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(10.dp))
             NavEntry(Icon.Home, "Accueil", place == NavPlace.Home, labels, current, entry = unlisted) { App.navigate(HomeScreen()) }
             NavEntry(Icon.Search, "Rechercher", place == NavPlace.Search, labels, current) { App.navigate(SearchScreen()) }
+            // (in a group: its number of participants)
+            val group = App.sync?.group
+            NavEntry(Icon.Users, if (group != null) "SyncPlay · ${group.participants.size}" else "SyncPlay", place == NavPlace.SyncPlay, labels, current) {
+                if (place != NavPlace.SyncPlay) App.navigate(SyncPlayScreen())
+            }
             if (App.views.isNotEmpty()) {
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(8.dp))
                 Box(Modifier.height(18.dp).padding(start = 12.dp), Alignment.CenterStart) {
                     if (labels > 0f) {
                         Txt("BIBLIOTHÈQUES", Modifier.graphicsLayer { alpha = labels; compositingStrategy = CompositingStrategy.ModulateAlpha }, size = 11.sp, color = T3, weight = FontWeight.Bold, maxLines = 1)
@@ -167,7 +176,7 @@ private fun NavEntry(
         Row(
             Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(40.dp)
                 .background(
                     when {
                         focused -> T1

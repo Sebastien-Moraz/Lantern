@@ -1,6 +1,7 @@
 package app.lantern.tv.jellyfin
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -43,5 +44,42 @@ class LiveTest {
         assertNull(command("""{"MessageType":"Playstate"}"""))
         assertNull(command("""{"MessageType":"ForceKeepAlive","Data":60}"""))
         assertNull(command("""{"MessageType":"UserDataChanged","Data":{}}"""))
+    }
+
+    @Test
+    fun `commands of the SyncPlay group`() {
+        assertEquals(
+            RemoteCommand.SyncPlay(SyncPlayCommand("g", "2026-01-02T03:04:05.678Z", SyncPlayAction.Seek, 905_000_000, "p")),
+            command(
+                """{"MessageType":"SyncPlayCommand","MessageId":"m","Data":{"GroupId":"g","PlaylistItemId":"p",
+                   "When":"2026-01-02T03:04:05.678Z","PositionTicks":905000000,"Command":"Seek",
+                   "EmittedAt":"2026-01-02T03:04:05.1Z"}}""",
+            ),
+        )
+        for (action in SyncPlayAction.entries) {
+            val c = command("""{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g","When":"w","PositionTicks":null,"Command":"$action"}}""")
+            assertEquals(RemoteCommand.SyncPlay(SyncPlayCommand("g", "w", action)), c)
+        }
+        assertNull(command("""{"MessageType":"SyncPlayCommand","Data":{"GroupId":"g","When":"w","Command":"Dance"}}"""))
+    }
+
+    private fun update(type: String, data: String): SyncPlayGroupUpdate {
+        val c = command("""{"MessageType":"SyncPlayGroupUpdate","Data":{"GroupId":"g","Type":"$type","Data":$data}}""")
+        return (c as RemoteCommand.SyncPlayUpdate).update
+    }
+
+    @Test
+    fun `news of the SyncPlay group`() {
+        val joined = update("GroupJoined", """{"GroupId":"g","GroupName":"Salon","State":"Idle","Participants":["Ann","Bob"],"LastUpdatedAt":"x"}""")
+        assertEquals(SyncPlayUpdateType.GroupJoined, joined.type)
+        assertEquals(
+            SyncPlayGroup("g", "Salon", listOf("Ann", "Bob"), "Idle"),
+            JSON.decodeFromJsonElement(SyncPlayGroup.serializer(), joined.data!!),
+        )
+        val left = update("UserLeft", "\"Bob\"")
+        assertEquals(SyncPlayUpdateType.UserLeft to JsonPrimitive("Bob"), left.type to left.data)
+        for (type in SyncPlayUpdateType.entries) assertEquals(type, update("$type", "null").type)
+        // from a newer server
+        assertEquals(SyncPlayUpdateType.Unknown, update("Confetti", "{}").type)
     }
 }

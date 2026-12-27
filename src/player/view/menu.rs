@@ -117,10 +117,15 @@ impl Player {
                     let name = current_chapter(chapters, self.st.pos).map(|i| chapter_label(chapters, i));
                     row("m-chapters", Icon::Chapters, "Chapitres", name.unwrap_or("—".into()), Menu::Chapters, cx)
                 });
-                // order from the mockup: quality, audio, subtitles, speed, shaders, statistics,
-                // shortcuts, then starting over (the chapters, if any, come after the quality)
-                quality_row
+                let group_row = self.group().map(|g| {
+                    let value = format!("{} · {}", g.group_name, g.participants.len());
+                    row("m-group", Icon::Users, "SyncPlay", value, Menu::Group, cx)
+                });
+                // order from the mockup: group (if any), quality, chapters, audio, subtitles, speed,
+                // shaders, statistics, shortcuts, then starting over
+                group_row
                     .into_iter()
+                    .chain(quality_row)
                     .chain(chapters_row)
                     .chain([
                         row(
@@ -279,6 +284,27 @@ impl Player {
                 }
                 v
             }
+            Menu::Group => {
+                let mut v = vec![header("SyncPlay", cx).into_any_element()];
+                if let Some(g) = self.group() {
+                    let line = |t: String| div().px(px(10.)).py(px(6.)).truncate().child(t);
+                    v.push(line(g.group_name.clone()).font_weight(FontWeight::BOLD).into_any_element());
+                    v.push(section("PARTICIPANTS"));
+                    v.extend(g.participants.iter().map(|p| line(p.clone()).into_any_element()));
+                    v.push(
+                        item("m-leave-group".into())
+                            .mt(px(6.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu = Menu::Closed;
+                                this.leave_group(cx);
+                            }))
+                            .child(icon(Icon::Close, 20.))
+                            .child("Quitter le groupe")
+                            .into_any_element(),
+                    );
+                }
+                v
+            }
             Menu::Speed => {
                 let mut v = vec![header("Vitesse de lecture", cx).into_any_element()];
                 for (i, s) in SPEEDS.into_iter().enumerate() {
@@ -286,10 +312,7 @@ impl Player {
                     v.push(
                         item(format!("speed-{i}").into())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(m) = &this.mpv {
-                                    m.set_f64("speed", s);
-                                    this.st.speed = s;
-                                }
+                                this.set_speed(s, cx);
                                 this.menu = Menu::Closed;
                                 cx.notify();
                             }))

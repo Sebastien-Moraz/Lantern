@@ -12,6 +12,7 @@ pub mod images;
 pub mod live;
 pub mod models;
 pub mod pending;
+pub mod syncplay;
 pub mod tracks;
 
 use std::sync::{Arc, atomic::AtomicBool};
@@ -905,6 +906,23 @@ impl Client {
         self.post("/Sessions/Capabilities/Full", Some(&capabilities_body()))
     }
 
+    // ------------------------------------------------------------ SyncPlay
+
+    /// Groups open on the server.
+    pub fn sync_play_groups(&self) -> Result<Vec<SyncPlayGroup>> {
+        self.get_json("/SyncPlay/List", &[])
+    }
+
+    /// Sends a request about the group this session is in (or is to join, create).
+    pub fn sync_play(&self, request: &syncplay::Request) -> Result<()> {
+        self.post(request.path(), request.body().as_ref())
+    }
+
+    /// The server's clock (see `syncplay::clock_sample`).
+    pub fn utc_time(&self) -> Result<UtcTime> {
+        self.get_json("/GetUtcTime", &[])
+    }
+
     pub fn new_play_session_id() -> String {
         random_id()
     }
@@ -1095,6 +1113,23 @@ mod tests {
         assert_eq!(body["SupportedCommands"], json!(["PlayState", "Play", "PlayNext"]));
         assert_eq!(body["SupportsMediaControl"], true);
         assert_eq!(body["SupportsPersistentIdentifier"], true);
+    }
+
+    #[test]
+    fn sync_play_groups_are_listed() {
+        let body = r#"[{"GroupId":"g1","GroupName":"Soirée","State":"Playing","Participants":["Ana","Bob"],
+            "LastUpdatedAt":"2026-01-01T00:00:00.0000000Z"}]"#;
+        let (line, groups) = request_line(body, |c| c.sync_play_groups());
+        assert_eq!(line, "GET /SyncPlay/List HTTP/1.1");
+        assert_eq!((groups[0].group_id.as_str(), groups[0].participants.len()), ("g1", 2));
+    }
+
+    #[test]
+    fn sync_play_requests_are_posted() {
+        let (line, _) = request_line("", |c| c.sync_play(&syncplay::Request::Pause));
+        assert_eq!(line, "POST /SyncPlay/Pause HTTP/1.1");
+        let (line, _) = request_line("{}", |c| c.sync_play(&syncplay::Request::Join { group_id: "g".into() }));
+        assert_eq!(line, "POST /SyncPlay/Join HTTP/1.1");
     }
 
     /// Pretend server answering `answer(target)`; returns a client and the targets asked.

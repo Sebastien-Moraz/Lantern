@@ -467,6 +467,21 @@ fun Notice(text: String, modifier: Modifier = Modifier, error: Boolean = false) 
     }
 }
 
+/** Short message at the top of the screen, over whatever is shown. */
+@Composable
+fun BoxScope.Toast(text: String) {
+    Box(
+        Modifier
+            .align(Alignment.TopCenter)
+            .padding(top = 24.dp)
+            .background(Color(0xF212151A), RoundedCornerShape(8.dp))
+            .border(1.dp, LINE, RoundedCornerShape(8.dp))
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Txt(text, size = 14.sp, weight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
 /** Progress bar at the bottom of a card image, 8 from the edges (as on the desktop). */
 @Composable
 private fun BoxScope.CardProgress(progress: Float?) {

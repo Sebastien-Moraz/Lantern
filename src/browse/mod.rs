@@ -10,7 +10,9 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Subscription, Window};
 
-use crate::jellyfin::{Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, Sort, normalize_server};
+use crate::jellyfin::{
+    Client, ImageCache, Item, LibraryQuery, Person, QueryFilters, Session, SyncPlayGroup, normalize_server, syncplay,
+};
 use crate::keys::{self, Capture, Shortcut};
 use crate::offline::{Download, Key, Offline};
 use crate::ui::text_field::{TextField, TextFieldEvent};
@@ -47,6 +49,8 @@ pub enum BrowseEvent {
     Play { item: Box<Item>, source: Option<String>, start: f64 },
     /// Command of another Jellyfin client (remote control).
     Remote(crate::jellyfin::live::RemoteCommand),
+    /// Leaves the SyncPlay group.
+    LeaveGroup,
     /// Play a local file or a URL ("Local files" page).
     PlayLocal(String),
     /// Preferences: default quality (`None`: original).
@@ -63,6 +67,7 @@ pub enum Nav {
     /// Library (its id).
     Library(String),
     Downloads,
+    SyncPlay,
     Local,
     Prefs,
 }
@@ -132,6 +137,19 @@ struct SearchPage {
     loading_people: bool,
 }
 
+/// SyncPlay page.
+#[derive(Default)]
+struct GroupsPage {
+    /// The group joined (told by the player, which follows it).
+    joined: Option<SyncPlayGroup>,
+    /// Groups open on the server; `None` until the first answer.
+    open: Option<Vec<SyncPlayGroup>>,
+    /// A group is being joined or created, since.
+    joining: Option<std::time::Instant>,
+    error: Option<String>,
+    asked_at: Option<std::time::Instant>,
+}
+
 #[allow(clippy::large_enum_variant)] // a few pages in the navigation stack
 enum Page {
     Library {
@@ -171,6 +189,7 @@ enum Page {
     },
     Search(SearchPage),
     Downloads,
+    SyncPlay,
     Local,
     Prefs,
 }
@@ -230,6 +249,7 @@ pub struct Browser {
     refreshed_at: std::time::Instant,
     /// The server's news (see `follow_server`), while logged in.
     live: Option<crate::jellyfin::live::Live>,
+    groups: GroupsPage,
     /// News arrived during a playback: the catalogue catches up after it.
     live_pending: bool,
     /// A file is being dragged over the "Local files" page.
@@ -362,6 +382,7 @@ impl Browser {
             refreshed_at: std::time::Instant::now(),
             live: None,
             live_pending: false,
+            groups: GroupsPage::default(),
             drag_over: false,
             warmed: Default::default(),
             favoriting: Default::default(),
@@ -632,6 +653,7 @@ impl Browser {
         self.nav_gen += 1;
         self.retry_at = None;
         self.live_pending = false;
+        self.groups.open = None;
         self.favoriting.clear();
         self.images.cancel_pending();
         self.images.set_client(Some(client.clone()));
@@ -803,6 +825,7 @@ impl Browser {
         for command in live.take_commands() {
             cx.emit(BrowseEvent::Remote(command));
         }
+        self.follow_groups(idle, cx);
         // (`refresh` takes one every 5 s at most: a burst of news gives one or two)
         if self.live_pending && idle && self.refreshed_at.elapsed() >= std::time::Duration::from_secs(5) {
             self.live_pending = false;
@@ -843,7 +866,8 @@ impl Browser {
                 );
             }
             // (search results: left as they are, rerunning would scroll back to the top)
-            Some(Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::Local | Page::Prefs) | None => {}
+            Some(Page::Search(_) | Page::Person { .. } | Page::Downloads | Page::SyncPlay | Page::Local | Page::Prefs)
+            | None => {}
         }
     }
 
@@ -1532,6 +1556,7 @@ impl Browser {
             Some(Page::Search(_)) => Nav::Search,
             Some(Page::Library { lib, .. }) => Nav::Library(lib.id.clone()),
             Some(Page::Downloads) => Nav::Downloads,
+            Some(Page::SyncPlay) => Nav::SyncPlay,
             Some(Page::Local) => Nav::Local,
             Some(Page::Prefs) => Nav::Prefs,
             // detail page opened from the home
@@ -1557,6 +1582,12 @@ impl Browser {
                 }
             }
             Nav::Downloads => self.show_downloads(cx),
+            Nav::SyncPlay => {
+                self.groups.error = None;
+                self.groups.joining = None;
+                self.stack.push(Page::SyncPlay);
+                self.load_groups(cx);
+            }
             Nav::Local => {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
@@ -1676,8 +1707,8 @@ impl Browser {
     }
 
     /// `PLAYER_START_PAGE` (diagnostics, screenshots): page opened at launch,
-    /// `search:<text>`, `library:<name>`, `detail:<id>`, `series:<id>`, `downloads`, `local`,
-    /// `prefs`.
+    /// `search:<text>`, `library:<name>`, `detail:<id>`, `series:<id>`, `downloads`, `syncplay`,
+    /// `local`, `prefs`.
     fn open_start_page(&mut self, cx: &mut Context<Self>) {
         // "Open Lantern on" preference, only once at launch
         if !self.started {
@@ -1718,6 +1749,10 @@ impl Browser {
                 self.run_search(cx);
             }
             "downloads" => self.show_downloads(cx),
+            "syncplay" => {
+                self.stack.push(Page::SyncPlay);
+                self.load_groups(cx);
+            }
             "local" => {
                 self.recents = crate::recent::load();
                 self.stack.push(Page::Local);
@@ -1793,6 +1828,100 @@ impl Browser {
         cx.notify();
     }
 
+    // ------------------------------------------------------------ SyncPlay
+
+    /// Groups open on the server.
+    fn load_groups(&mut self, cx: &mut Context<Self>) {
+        self.groups.asked_at = Some(std::time::Instant::now());
+        self.fetch(
+            false,
+            cx,
+            |c| c.sync_play_groups(),
+            |this, r, _| match r {
+                Ok(open) => {
+                    this.groups.open = Some(open);
+                }
+                Err(e) => this.groups.error = Some(Self::group_error(e)),
+            },
+        );
+    }
+
+    fn group_error(e: String) -> String {
+        // (a right of the account, given in the server's dashboard)
+        if e.contains("erreur HTTP 403") { "Ton compte n'a pas le droit d'utiliser SyncPlay.".into() } else { e }
+    }
+
+    /// Joins or creates a group; the server's news then tell the player which one it is in.
+    fn enter_group(&mut self, request: syncplay::Request, cx: &mut Context<Self>) {
+        if self.groups.joining.is_some() {
+            return;
+        }
+        if !self.live.as_ref().is_some_and(|l| l.connected()) {
+            self.groups.error = Some("La connexion en direct avec le serveur n'est pas établie. Réessaie.".into());
+            cx.notify();
+            return;
+        }
+        self.groups.error = None;
+        self.groups.joining = Some(std::time::Instant::now());
+        cx.notify();
+        self.fetch(
+            false,
+            cx,
+            move |c| c.sync_play(&request),
+            |this, r, _| {
+                if let Err(e) = r {
+                    this.groups.joining = None;
+                    this.groups.error = Some(Self::group_error(e));
+                }
+            },
+        );
+    }
+
+    fn join_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.enter_group(syncplay::Request::Join { group_id }, cx);
+    }
+
+    fn create_group(&mut self, cx: &mut Context<Self>) {
+        let name = format!("Groupe de {}", self.session.user_name);
+        self.enter_group(syncplay::Request::New { name }, cx);
+    }
+
+    /// The player joined a group, left it, or its participants changed.
+    pub fn set_group(&mut self, group: Option<SyncPlayGroup>, cx: &mut Context<Self>) {
+        self.groups.joining = None;
+        if group.is_some() {
+            self.groups.error = None;
+        } else {
+            self.groups.asked_at = None; // (the list is asked again)
+        }
+        self.groups.joined = group;
+        cx.notify();
+    }
+
+    /// The server did not let this account in.
+    pub fn group_refused(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.groups.joining = None;
+        self.groups.error = Some(message.into());
+        self.groups.asked_at = None;
+        cx.notify();
+    }
+
+    /// While the SyncPlay page is shown outside a group: its list stays up to date.
+    fn follow_groups(&mut self, idle: bool, cx: &mut Context<Self>) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+        if !idle || self.groups.joined.is_some() || !matches!(self.stack.last(), Some(Page::SyncPlay)) {
+            return;
+        }
+        if self.groups.joining.is_some_and(|t| t.elapsed() > EVERY * 2) {
+            self.groups.joining = None;
+            self.groups.error = Some("Le serveur n'a pas répondu.".into());
+            cx.notify();
+        }
+        if self.groups.asked_at.is_none_or(|t| t.elapsed() >= EVERY) {
+            self.load_groups(cx);
+        }
+    }
+
     // ------------------------------------------------------------ server unreachable
 
     /// Retries the home in 15 s (countdown displayed).
@@ -1860,6 +1989,7 @@ impl Browser {
             Some(Page::Person { person, .. }) => person.name.clone(),
             Some(Page::Search(_)) => "Rechercher".into(),
             Some(Page::Downloads) => "Téléchargements".into(),
+            Some(Page::SyncPlay) => "SyncPlay".into(),
             Some(Page::Local) => "Fichiers locaux".into(),
             Some(Page::Prefs) => "Préférences".into(),
         }

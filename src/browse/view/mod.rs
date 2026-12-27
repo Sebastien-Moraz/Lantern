@@ -14,6 +14,7 @@ mod scrollbar;
 mod search;
 mod shell;
 mod states;
+mod syncplay;
 
 use std::sync::Arc;
 
@@ -398,6 +399,7 @@ impl Render for Browser {
             Some(Page::Person { .. }) => self.person_page(window, cx),
             Some(Page::Search(_)) => self.search_page(window, cx),
             Some(Page::Downloads) => self.downloads_page(cx),
+            Some(Page::SyncPlay) => self.syncplay_page(cx),
             Some(Page::Local) => self.local_page(cx),
             Some(Page::Prefs) => self.prefs_page(cx),
         };

@@ -1,0 +1,557 @@
+//! SyncPlay in the player: follows the group joined from the catalogue.
+//!
+//! What the user asks (pause, seek, stop, another title) is sent to the server, and done
+//! here when its command comes back, at the same moment as on the other players. The
+//! player tells the server when it is ready (file opened, seek finished) or has to wait
+//! for the network: the group waits for it.
+
+use super::*;
+use crate::jellyfin::syncplay::{
+    Correction, EchoGuard, Link, Report, Request, Timeline, correction, format_utc, plan, same_id, to_ticks,
+};
+use crate::jellyfin::{
+    Client, Item, SyncPlayAction, SyncPlayCommand, SyncPlayGroup, SyncPlayGroupUpdate, SyncPlayQueue,
+    SyncPlayUpdateType, TICKS_PER_SEC,
+};
+
+/// A network wait shorter than this does not stop the group: the player catches up.
+const STALL: Duration = Duration::from_secs(1);
+/// Seeks made to catch up with the group are at least this far apart.
+const SEEK_EVERY: Duration = Duration::from_secs(8);
+/// A seek not seen to finish (end of the file…) no longer holds the group.
+const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time given to the server to launch a title asked for the group.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Does this player play what the group plays?
+#[derive(Clone, Copy, PartialEq)]
+enum Follow {
+    No,
+    /// The group's title is being prepared.
+    Loading,
+    Yes,
+}
+
+/// The group waits for this player: `Ready` is sent once it is there.
+struct Waiting {
+    /// mpv's `restart_gen` when the file or the seek was asked.
+    restart_gen: u64,
+    since: Instant,
+    /// A file is being opened (not only a seek).
+    opening: bool,
+}
+
+pub(super) struct SyncPlay {
+    client: Client,
+    link: Link,
+    group: SyncPlayGroup,
+    /// Entry of the group's queue being played.
+    playlist_item_id: String,
+    follow: Follow,
+    /// Title asked for the group from here, its version, and when.
+    launched: Option<(String, Option<String>, Instant)>,
+    /// The title playing was launched from here: this player goes on with the next episode
+    /// and skips the intros, otherwise every player of the group would ask for it.
+    leader: bool,
+    /// The server was told not to wait for this player.
+    ignored: bool,
+    guard: EchoGuard,
+    waiting: Option<Waiting>,
+    /// Where the group is, while it plays.
+    timeline: Option<Timeline>,
+    /// Waiting for the network since; `true` once the group was told.
+    stalled: Option<(Instant, bool)>,
+    /// Last position asked for: pressing the key again before the group is there goes further.
+    asked_seek: Option<(f64, Instant)>,
+    caught_up: Instant,
+    /// Number of the last command: one that waits for its moment is dropped by the next.
+    command: u64,
+}
+
+impl SyncPlay {
+    fn new(client: Client, group: SyncPlayGroup) -> Self {
+        Self {
+            link: Link::new(client.clone()),
+            client,
+            group,
+            playlist_item_id: String::new(),
+            follow: Follow::No,
+            launched: None,
+            leader: false,
+            ignored: false,
+            guard: EchoGuard::default(),
+            waiting: None,
+            timeline: None,
+            stalled: None,
+            asked_seek: None,
+            caught_up: Instant::now(),
+            command: 0,
+        }
+    }
+
+    fn report(&self, pos: f64, is_playing: bool) -> Report {
+        Report {
+            when: format_utc(self.link.now()),
+            position_ticks: to_ticks(pos),
+            is_playing,
+            playlist_item_id: self.playlist_item_id.clone(),
+        }
+    }
+
+    /// No longer plays the group's title.
+    fn unfollow(&mut self) {
+        self.follow = Follow::No;
+        self.waiting = None;
+        self.timeline = None;
+        self.stalled = None;
+        self.asked_seek = None;
+        self.command += 1;
+    }
+}
+
+impl Player {
+    /// The group joined, if any.
+    pub(super) fn group(&self) -> Option<&SyncPlayGroup> {
+        self.sync.as_ref().map(|s| &s.group)
+    }
+
+    pub(super) fn follows_group(&self) -> bool {
+        self.sync.as_ref().is_some_and(|s| s.follow == Follow::Yes)
+    }
+
+    /// The stream about to be opened is the group's: it opens paused, until everyone is ready.
+    pub(super) fn opens_for_group(&self) -> bool {
+        self.sync.as_ref().is_some_and(|s| s.follow == Follow::Loading)
+    }
+
+    /// A stream reopened now (another quality or track) must stay paused.
+    pub(super) fn held_by_group(&self) -> bool {
+        self.sync.as_ref().is_some_and(|s| s.follow == Follow::Yes && s.waiting.is_some())
+    }
+
+    pub(super) fn leads_group(&self) -> bool {
+        self.sync.as_ref().is_some_and(|s| s.leader)
+    }
+
+    // ------------------------------------------------------------ asked by the user
+
+    /// Pause or resume. `false`: no group to ask, to be done here.
+    pub(super) fn ask_pause(&mut self, paused: bool) -> bool {
+        let Some(s) = self.sync.as_ref().filter(|s| s.follow != Follow::No) else { return false };
+        s.link.send(if paused { Request::Pause } else { Request::Unpause });
+        true
+    }
+
+    /// Seek, in seconds. `false`: no group to ask, to be done here.
+    pub(super) fn ask_seek(&mut self, secs: f64) -> bool {
+        let duration = self.st.duration;
+        let Some(s) = self.sync.as_mut().filter(|s| s.follow != Follow::No) else { return false };
+        let secs = if duration > 1. { secs.clamp(0., duration - 1.) } else { secs.max(0.) };
+        s.asked_seek = Some((secs, Instant::now()));
+        s.link.send(Request::Seek { ticks: to_ticks(secs) });
+        true
+    }
+
+    /// Position a relative seek starts from.
+    pub(super) fn seek_base(&self) -> f64 {
+        let asked = self.sync.as_ref().and_then(|s| s.asked_seek);
+        asked.filter(|(_, at)| at.elapsed() < Duration::from_millis(1500)).map_or(self.st.pos, |(secs, _)| secs)
+    }
+
+    /// Plays a title for the whole group. `false`: not in a group.
+    pub(super) fn launch_for_group(
+        &mut self,
+        item: &Item,
+        source: Option<String>,
+        start: f64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(s) = &mut self.sync else { return false };
+        s.launched = Some((item.id.clone(), source, Instant::now()));
+        s.link.send(Request::SetNewQueue { item_id: item.id.clone(), start_ticks: to_ticks(start) });
+        self.osd("Lancement pour le groupe…", cx);
+        true
+    }
+
+    /// The user closes the video: it stops for the group.
+    pub(super) fn stop_for_group(&mut self) {
+        let Some(s) = self.sync.as_mut().filter(|s| s.follow != Follow::No) else { return };
+        s.link.send(Request::Stop);
+        s.unfollow();
+        self.release_from_group();
+    }
+
+    pub(super) fn leave_group(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.sync.take() else { return };
+        s.link.send(Request::Leave);
+        self.release_from_group();
+        self.show_group(cx);
+        self.osd("Tu as quitté le groupe", cx);
+    }
+
+    /// On app shutdown: the others must not wait for a player that is gone.
+    pub(super) fn leave_group_blocking(&mut self) {
+        if let Some(s) = self.sync.take() {
+            let _ = s.client.sync_play(&Request::Leave);
+        }
+    }
+
+    // ------------------------------------------------------------ playback
+
+    /// The group's title was given to mpv (`restart_gen`: from before).
+    pub(super) fn opened_for_group(&mut self, restart_gen: u64) {
+        let Some(m) = self.mpv.clone() else { return };
+        let Some(s) = &mut self.sync else { return };
+        s.follow = Follow::Yes;
+        s.timeline = None;
+        s.stalled = None;
+        s.guard.expect(true, Instant::now());
+        s.waiting = Some(Waiting { restart_gen, since: Instant::now(), opening: true });
+        self.st.paused = true;
+        // (everyone at the same speed, changed only to catch up)
+        m.set_f64("speed", 1.);
+        m.follow_group(true);
+    }
+
+    /// The stream is being reopened (another quality or track): the group waits.
+    pub(super) fn reopened_in_group(&mut self, restart_gen: u64, pos: f64) {
+        let paused = self.st.paused;
+        let Some(s) = self.sync.as_mut().filter(|s| s.follow == Follow::Yes) else { return };
+        s.link.send(Request::Buffering(s.report(pos, !paused)));
+        s.timeline = None;
+        s.stalled = None;
+        s.waiting = Some(Waiting { restart_gen, since: Instant::now(), opening: true });
+    }
+
+    /// The title could not be played here: the others go on without this player.
+    pub(super) fn lost_group(&mut self) {
+        let Some(s) = self.sync.as_mut().filter(|s| s.follow != Follow::No) else { return };
+        s.link.send(Request::SetIgnoreWait(true));
+        s.ignored = true;
+        s.unfollow();
+        self.release_from_group();
+    }
+
+    /// The video is over (`finished`: played to its end).
+    pub(super) fn ended_in_group(&mut self, finished: bool) {
+        let Some(s) = self.sync.as_mut().filter(|s| s.follow == Follow::Yes) else { return };
+        // (unless the next episode was just asked for)
+        if finished && s.leader && s.launched.is_none() {
+            s.link.send(Request::Stop);
+        }
+        s.unfollow();
+        self.release_from_group();
+    }
+
+    /// mpv is on its own again.
+    fn release_from_group(&mut self) {
+        if let Some(m) = &self.mpv {
+            m.follow_group(false);
+            m.set_f64("speed", 1.);
+        }
+    }
+
+    fn show_group(&self, cx: &mut Context<Self>) {
+        let group = self.group().cloned();
+        self.browser.update(cx, |b, cx| b.set_group(group, cx));
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ news of the group
+
+    /// The connection was cut: joining again gives back the state of the group.
+    pub(super) fn rejoin_group(&mut self) {
+        if let Some(s) = &self.sync {
+            s.link.send(Request::Join { group_id: s.group.group_id.clone() });
+        }
+    }
+
+    pub(super) fn sync_update(&mut self, u: &SyncPlayGroupUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        use SyncPlayUpdateType as T;
+        if u.update_type == T::GroupJoined {
+            let Ok(group) = serde_json::from_value::<SyncPlayGroup>(u.data.clone()) else { return };
+            match &mut self.sync {
+                Some(s) if same_id(&s.group.group_id, &group.group_id) => s.group = group,
+                _ => {
+                    let Some(client) = self.browser.read(cx).client_for_playback() else { return };
+                    self.osd(format!("Groupe « {} » rejoint", group.group_name), cx);
+                    self.sync = Some(SyncPlay::new(client, group));
+                }
+            }
+            return self.show_group(cx);
+        }
+        let refused = match u.update_type {
+            T::GroupDoesNotExist => Some("Ce groupe n'existe plus"),
+            T::LibraryAccessDenied => Some("Ton compte n'a pas accès à ce que regarde ce groupe"),
+            _ => None,
+        };
+        if let Some(message) = refused {
+            self.browser.update(cx, |b, cx| b.group_refused(message, cx));
+            self.osd(message, cx);
+        }
+        let Some(s) = &mut self.sync else { return };
+        // (a refusal names no group)
+        let ours = same_id(&s.group.group_id, &u.group_id);
+        let user = u.data.as_str().unwrap_or_default().to_string();
+        match u.update_type {
+            T::NotInGroup | T::GroupDoesNotExist => {
+                self.sync = None;
+                self.release_from_group();
+            }
+            _ if !ours => return,
+            T::GroupLeft => {
+                self.sync = None;
+                self.release_from_group();
+                self.osd("Tu as quitté le groupe", cx);
+            }
+            T::UserJoined => {
+                if !s.group.participants.contains(&user) {
+                    s.group.participants.push(user.clone());
+                }
+                self.osd(format!("{user} a rejoint le groupe"), cx);
+            }
+            T::UserLeft => {
+                s.group.participants.retain(|p| *p != user);
+                self.osd(format!("{user} a quitté le groupe"), cx);
+            }
+            T::StateUpdate => {
+                if let Some(state) = u.data["State"].as_str() {
+                    s.group.state = state.into();
+                }
+            }
+            T::PlayQueue => {
+                if let Ok(queue) = serde_json::from_value::<SyncPlayQueue>(u.data.clone()) {
+                    self.sync_queue(&queue, window, cx);
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.show_group(cx);
+    }
+
+    /// The group plays another title, or waits for this player on the current one.
+    fn sync_queue(&mut self, queue: &SyncPlayQueue, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = queue.current().cloned() else { return };
+        let Some(s) = &mut self.sync else { return };
+        if !queue.restarts() {
+            return;
+        }
+        if s.follow != Follow::No && same_id(&s.playlist_item_id, &current.playlist_item_id) {
+            // already on it (group joined again): ready at once, the server corrects the position
+            if s.follow == Follow::Yes && s.waiting.is_none() {
+                self.pause_for_group(true, cx);
+                let pos = self.st.pos;
+                if let Some(s) = &mut self.sync {
+                    s.timeline = None;
+                    s.link.send(Request::Ready(s.report(pos, false)));
+                }
+            }
+            return;
+        }
+        s.unfollow();
+        s.follow = Follow::Loading;
+        s.playlist_item_id = current.playlist_item_id;
+        let launched = s.launched.take().filter(|(id, ..)| same_id(id, &current.item_id));
+        s.leader = launched.is_some();
+        if std::mem::take(&mut s.ignored) {
+            s.link.send(Request::SetIgnoreWait(false));
+        }
+        let source = launched.and_then(|(_, source, _)| source);
+        let item = Item { id: current.item_id, ..Default::default() };
+        self.error = None;
+        self.retry = None;
+        self.open_jellyfin(item, source, queue.start_position_ticks as f64 / TICKS_PER_SEC, window, cx);
+    }
+
+    /// Command for every player of the group, to be done at the moment it names.
+    pub(super) fn sync_command(&mut self, c: &SyncPlayCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sync.as_mut().filter(|s| same_id(&s.group.group_id, &c.group_id)) else { return };
+        // (a video watched alone is left in peace)
+        if s.follow == Follow::No {
+            return;
+        }
+        if c.command == SyncPlayAction::Stop {
+            s.unfollow();
+            self.release_from_group();
+            self.stop_playback(window, cx);
+            self.osd("Lecture arrêtée pour le groupe", cx);
+            return;
+        }
+        // file not opened yet: the server gives the state of the group again after `Ready`
+        let opening = s.follow == Follow::Loading || s.waiting.as_ref().is_some_and(|w| w.opening);
+        if opening || !same_id(&s.playlist_item_id, &c.playlist_item_id) {
+            return;
+        }
+        s.command += 1;
+        let (command, seq) = (c.command, s.command);
+        let now = s.link.now();
+        let p = plan(c, now);
+        let position = p.position.unwrap_or(self.st.pos);
+        s.timeline =
+            (command == SyncPlayAction::Unpause).then_some(Timeline { position, at: now + p.delay.as_millis() as i64 });
+        if p.delay.is_zero() {
+            return self.apply_command(command, position, cx);
+        }
+        // the time left serves to get to the right place
+        if command == SyncPlayAction::Unpause && self.st.paused && (self.st.pos - position).abs() > 0.3 {
+            self.seek_for_group(position, cx);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(p.delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sync.as_ref().is_some_and(|s| s.command == seq && s.follow == Follow::Yes) {
+                    this.apply_command(command, position, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_command(&mut self, command: SyncPlayAction, position: f64, cx: &mut Context<Self>) {
+        let Some(m) = self.mpv.clone() else { return };
+        let state = m.state();
+        match command {
+            SyncPlayAction::Unpause => {
+                self.pause_for_group(false, cx);
+                // (smaller differences are made up for by the speed: see `sync_tick`)
+                if (state.pos - position).abs() > 0.5 {
+                    self.seek_for_group(position, cx);
+                }
+            }
+            SyncPlayAction::Pause => {
+                self.pause_for_group(true, cx);
+                if (state.pos - position).abs() > 0.3 {
+                    self.seek_for_group(position, cx);
+                }
+            }
+            SyncPlayAction::Seek => {
+                self.pause_for_group(true, cx);
+                if let Some(s) = &mut self.sync {
+                    s.asked_seek = None;
+                    s.stalled = None;
+                    s.waiting = Some(Waiting { restart_gen: state.restart_gen, since: Instant::now(), opening: false });
+                }
+                self.seek_for_group(position, cx);
+            }
+            SyncPlayAction::Stop => {}
+        }
+    }
+
+    fn pause_for_group(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.sync {
+            s.guard.expect(paused, Instant::now());
+        }
+        if paused && let Some(m) = &self.mpv {
+            m.set_f64("speed", 1.);
+        }
+        self.set_paused(paused, cx);
+    }
+
+    fn seek_for_group(&mut self, secs: f64, cx: &mut Context<Self>) {
+        let Some(m) = &self.mpv else { return };
+        // exact: the server sends back a player that is half a second away
+        let _ = m.command(&["seek", &format!("{secs:.3}"), "absolute+exact"]);
+        if let Some(s) = &mut self.sync {
+            s.caught_up = Instant::now();
+        }
+        self.st.pos = secs;
+        self.poke(cx);
+    }
+
+    // ------------------------------------------------------------ every tick
+
+    pub(super) fn sync_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = &mut self.sync else { return };
+        // signed out, or another account: the group belonged to the previous one
+        if !self.browser.read(cx).client_for_playback().is_some_and(|c| c.is(&s.client)) {
+            return self.leave_group(cx);
+        }
+        let mut message = None;
+        for (request, e) in s.link.take_errors() {
+            if matches!(request, Request::SetNewQueue { .. }) {
+                s.launched = None;
+                if let Some(j) = &mut self.jellyfin {
+                    j.unfreeze_position();
+                }
+            }
+            message = Some(format!("SyncPlay : {e}"));
+        }
+        if s.launched.as_ref().is_some_and(|(.., at)| at.elapsed() > LAUNCH_TIMEOUT) {
+            s.launched = None;
+            if let Some(j) = &mut self.jellyfin {
+                j.unfreeze_position();
+            }
+            message = Some("Le groupe n'a pas pu lancer cette vidéo".into());
+        }
+        self.follow_tick(cx);
+        if let Some(message) = message {
+            self.osd(message, cx);
+        }
+    }
+
+    fn follow_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.mpv.clone() else { return };
+        let asked = m.take_asked_seek();
+        if self.st.idle || !self.follows_group() {
+            return;
+        }
+        if let Some(secs) = asked {
+            self.ask_seek(secs);
+        }
+        let state = m.state();
+        let opened = self.jellyfin.as_ref().is_some_and(|j| j.opened());
+        let Some(s) = &mut self.sync else { return };
+        let now = Instant::now();
+
+        if let Some(w) = &s.waiting {
+            let there = state.restart_gen > w.restart_gen && !state.seeking && !state.paused_for_cache;
+            let ready = if w.opening { there && opened } else { there || w.since.elapsed() > SEEK_TIMEOUT };
+            if ready {
+                s.waiting = None;
+                s.link.send(Request::Ready(s.report(state.pos, !state.paused)));
+            }
+            return;
+        }
+
+        // paused or resumed by the media keys or the desktop's menu, which talk to mpv
+        if let Some(paused) = s.guard.observe(state.paused, now) {
+            s.link.send(if paused { Request::Pause } else { Request::Unpause });
+            if !paused {
+                // (the group resumes together, a moment later)
+                self.pause_for_group(true, cx);
+            }
+            return;
+        }
+
+        if state.paused_for_cache && !state.paused {
+            let (since, told) = *s.stalled.get_or_insert((now, false));
+            if !told && since.elapsed() >= STALL {
+                s.stalled = Some((since, true));
+                // (the group stops where it is: the server tells when it goes on)
+                s.timeline = None;
+                s.link.send(Request::Buffering(s.report(state.pos, true)));
+            }
+            return;
+        }
+        if let Some((_, true)) = s.stalled.take() {
+            s.link.send(Request::Ready(s.report(state.pos, !state.paused)));
+        }
+
+        // playing: stays with the group
+        let Some(t) = s.timeline.filter(|_| !state.paused && !state.seeking) else { return };
+        let (clock, target) = (s.link.now(), t.position_at(s.link.now()));
+        if clock < t.at + 500 || (state.duration > 0. && target > state.duration - 2.) {
+            return;
+        }
+        match correction(target - state.pos, state.speed) {
+            Correction::Speed(speed) => {
+                if (speed - state.speed).abs() > 1e-3 {
+                    m.set_f64("speed", speed);
+                }
+            }
+            Correction::Seek if s.caught_up.elapsed() > SEEK_EVERY => self.seek_for_group(target, cx),
+            Correction::Seek => {}
+        }
+    }
+}

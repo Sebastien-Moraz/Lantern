@@ -1,4 +1,4 @@
-//! Side navigation: Home, Search, libraries (with their number of
+//! Side navigation: Home, Search, SyncPlay, libraries (with their number of
 //! titles), local files, preferences, account. Icons only below 900 px wide.
 
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, svg};
@@ -156,6 +156,13 @@ impl Browser {
                 let i =
                     nav_item("nav-search", Icon::Search, "Rechercher", None, current == Nav::Search, online, compact);
                 if online { i.on_click(go(Nav::Search)) } else { i }
+            })
+            .child({
+                // (in a group: its number of participants)
+                let members = self.groups.joined.as_ref().map(|g| g.participants.len() as u32);
+                let on = current == Nav::SyncPlay;
+                let i = nav_item("nav-syncplay", Icon::Users, "SyncPlay", members, on, online, compact);
+                if online { i.on_click(go(Nav::SyncPlay)) } else { i }
             })
             .when(!libs.is_empty(), |d| d.child(section("Bibliothèques", compact)).children(libs))
             .child(section("Cet ordinateur", compact))

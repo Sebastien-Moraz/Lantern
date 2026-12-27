@@ -34,6 +34,8 @@ import app.lantern.tv.ui.PersonPage
 import app.lantern.tv.ui.Player
 import app.lantern.tv.ui.Search
 import app.lantern.tv.ui.Settings
+import app.lantern.tv.ui.SyncPlayPage
+import app.lantern.tv.ui.Toast
 import kotlinx.coroutines.delay
 import app.lantern.tv.jellyfin.Live
 
@@ -119,7 +121,11 @@ private fun Root() {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_START -> live.start()
-                androidx.lifecycle.Lifecycle.Event.ON_STOP -> live.stop()
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    // (without the server's news the group cannot be followed, and it would wait)
+                    App.leaveGroup()
+                    live.stop()
+                }
                 else -> {}
             }
         }
@@ -164,6 +170,13 @@ private fun Root() {
                     .focusGroup(),
             ) { ScreenContent(shown, hidden) }
         }
+        App.message?.let { text ->
+            LaunchedEffect(text) {
+                delay(4000)
+                App.say(null)
+            }
+            Toast(text)
+        }
     }
 }
 
@@ -198,6 +211,7 @@ private fun ScreenContent(screen: Screen?, hidden: Boolean) {
         is DetailScreen -> Detail(screen)
         is SearchScreen -> Search(screen)
         is SettingsScreen -> Settings(screen)
+        is SyncPlayScreen -> SyncPlayPage(screen)
         is PersonScreen -> PersonPage(screen)
         is AccountsScreen -> Accounts(screen)
         is AddAccountScreen -> Login(adding = true)
