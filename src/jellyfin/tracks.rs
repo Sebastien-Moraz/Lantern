@@ -99,7 +99,8 @@ fn is_sdh(s: &MediaStream) -> bool {
         || title_words(s).iter().any(|w| w.starts_with("malentendant"))
 }
 
-/// Image subtitle (PGS, VobSub…): cannot be delivered as a separate file when transcoding.
+/// Image subtitle (PGS, VobSub…): cannot be delivered as a separate file when transcoding,
+/// the server has to draw it into the picture.
 pub fn is_image(s: &MediaStream) -> bool {
     let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
     matches!(codec.as_str(), "pgssub" | "pgs" | "dvdsub" | "dvbsub" | "vobsub" | "hdmv_pgs_subtitle")
@@ -137,7 +138,7 @@ pub struct Pick {
 }
 
 /// Chooses the tracks of `source`. `avoid_image`: the stream is transcoded, image
-/// subtitles cannot be shown (a text subtitle of the same kind is preferred).
+/// subtitles have to be burned in (a text subtitle of the same kind is preferred).
 pub fn pick(source: &MediaSource, audio: AudioLang, subs: SubPref, carry: Option<&Carry>, avoid_image: bool) -> Pick {
     let audio_tracks: Vec<&MediaStream> = source.media_streams.iter().filter(|s| s.kind == "Audio").collect();
     let sub_tracks: Vec<&MediaStream> = source.media_streams.iter().filter(|s| s.kind == "Subtitle").collect();

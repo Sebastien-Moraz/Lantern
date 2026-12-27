@@ -97,11 +97,17 @@ impl Player {
                     .child(div().flex_none().child("Statistiques"))
                     .child(value(if self.show_stats { "Affichées".into() } else { "Masquées".into() }))
                     .into_any_element();
+                let restart_row = item("m-restart".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                    .child(icon(Icon::Retry, 20.))
+                    .child(div().flex_none().child("Recommencer depuis le début"))
+                    .into_any_element();
                 let quality_row = self
                     .jellyfin
                     .as_ref()
                     .map(|_| row("m-quality", Icon::Hd, "Qualité", self.quality_label(), Menu::Quality, cx));
-                // order from the mockup: quality, audio, subtitles, speed, shaders, statistics
+                // order from the mockup: quality, audio, subtitles, speed, shaders, statistics,
+                // then starting over
                 quality_row
                     .into_iter()
                     .chain([
@@ -125,6 +131,7 @@ impl Player {
                         row("m-speed", Icon::Speed, "Vitesse", fmt_speed(self.st.speed), Menu::Speed, cx),
                         row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
                         stats_row,
+                        restart_row,
                     ])
                     .collect()
             }
@@ -145,7 +152,7 @@ impl Player {
                     for (i, q) in crate::jellyfin::QUALITIES
                         .iter()
                         .copied()
-                        .filter(|q| jellyfin::needs_transcode(*q, &j.source))
+                        .filter(|q| j.transcoded == Some(*q) || jellyfin::needs_transcode(*q, &j.source))
                         .enumerate()
                     {
                         v.push(
@@ -381,10 +388,14 @@ impl Player {
                             .on_click(
                                 cx.listener(move |this, _, w, cx| this.select_jellyfin_track(kind, Some(index), w, cx)),
                             )
-                            .when(t.note.is_some(), |d| d.text_color(theme::c(theme::T3)))
+                            .when(t.unavailable, |d| d.text_color(theme::c(theme::T3)))
                             .child(check(t.selected))
                             .child(div().flex_1().min_w_0().truncate().child(t.label))
-                            .children(t.note.map(|n| div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(n)))
+                            .children(
+                                t.note.map(|n| {
+                                    div().flex_none().text_size(px(12.)).text_color(theme::c(theme::T3)).child(n)
+                                }),
+                            )
                             .into_any_element(),
                     );
                 }

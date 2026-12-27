@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use super::trickplay::Trickplay;
 use super::*;
 use crate::jellyfin::tracks::{self, Carry};
-use crate::jellyfin::{Client, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC};
+use crate::jellyfin::{
+    Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
+};
 use crate::mpv::Track;
 
 /// Interval at which progress is sent to the server.
@@ -30,6 +32,25 @@ pub(super) enum SubChoice {
     Track(i32),
 }
 
+/// Quality and tracks of a stream asked of the server.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Wanted {
+    /// `None`: original file.
+    quality: Option<Quality>,
+    audio: Option<i32>,
+    sub: SubChoice,
+}
+
+impl Wanted {
+    /// Subtitle the server has to draw into the picture: an image one, on a transcoded
+    /// stream (mpv draws it itself over the original file).
+    fn burn(&self, source: &MediaSource) -> Option<i32> {
+        let SubChoice::Track(i) = self.sub else { return None };
+        self.quality?;
+        source.media_streams.iter().any(|s| s.kind == "Subtitle" && s.index == i && is_image_subtitle(s)).then_some(i)
+    }
+}
+
 /// What mpv must be given to play the item.
 struct Stream {
     url: String,
@@ -39,6 +60,8 @@ struct Stream {
     transcoded: Option<Quality>,
     /// Transcoded audio track (a single track in the stream), Jellyfin index.
     audio: Option<i32>,
+    /// Image subtitle drawn into the picture by the server (Jellyfin index).
+    burned: Option<i32>,
     /// Intro, credits, recap (filled in on the first open only).
     segments: Vec<MediaSegment>,
     /// Next episode ("Épisode suivant" button).
@@ -49,7 +72,7 @@ struct Stream {
     pick: tracks::Pick,
 }
 
-/// Settings to apply once mpv has opened the file.
+/// Settings to apply once mpv has opened the file, then the last tracks chosen by hand.
 struct PostLoad {
     /// The player's `file_gen` at the time of the `loadfile`: applied once it increases.
     loaded_gen: u64,
@@ -68,6 +91,8 @@ pub(super) struct JellyfinPlayback {
     pub(super) transcoded: Option<Quality>,
     /// Audio track of the transcoded stream (Jellyfin index).
     transcoded_audio: Option<i32>,
+    /// Image subtitle drawn into the transcoded picture by the server (Jellyfin index).
+    burned: Option<i32>,
     /// Subtitles delivered separately: Jellyfin index → URL.
     sub_urls: HashMap<i32, String>,
     /// Those already requested from mpv (so they are not added twice).
@@ -77,6 +102,12 @@ pub(super) struct JellyfinPlayback {
     frozen: bool,
     /// Number of the last requested reload (an older response is ignored).
     reload_seq: u64,
+    /// What the reload being prepared asks for: a further change starts from it.
+    pending: Option<Wanted>,
+    /// The server's conversion was already tried after mpv failed on the original file.
+    fallback_tried: bool,
+    /// mpv has stopped on an error and waits for that conversion.
+    stopped: bool,
     pub(super) report: PlaybackReport,
     last_report: Instant,
     /// Last known position (mpv's position falls back to 0 on stop).
@@ -141,17 +172,13 @@ fn stream_label(s: &MediaStream) -> String {
 
 use tracks::is_image as is_image_subtitle;
 
-/// Prepares the stream (blocking: call it in the background).
-fn prepare(
-    client: &Client,
-    item: &Item,
-    quality: Option<Quality>,
-    start: f64,
-    audio: Option<i32>,
-) -> Result<Stream, String> {
+/// Prepares the stream: the original file without `quality`, transcoded otherwise
+/// (blocking: call it in the background).
+fn prepare(client: &Client, item: &Item, wanted: Wanted, start: f64) -> Result<Stream, String> {
     let source = item.media_sources.first().ok_or("aucun fichier lisible pour cet élément")?;
-    if let Some(q) = quality.filter(|q| needs_transcode(*q, source)) {
-        let (t, session) = client.transcode_info(&item.id, &source.id, q, start, audio)?;
+    if let Some(q) = wanted.quality {
+        let (audio, burned) = (wanted.audio, wanted.burn(source));
+        let (t, session) = client.transcode_info(&item.id, &source.id, q, start, audio, burned)?;
         let subtitles = t
             .media_streams
             .iter()
@@ -166,6 +193,7 @@ fn prepare(
             play_session_id: session,
             transcoded: Some(q),
             audio,
+            burned,
             segments: Vec::new(),
             next_episode: None,
             anime: false,
@@ -194,6 +222,7 @@ fn prepare(
         play_session_id: session,
         transcoded: None,
         audio: None,
+        burned: None,
         segments: Vec::new(),
         next_episode: None,
         anime: false,
@@ -220,6 +249,7 @@ struct TrackMap<'a> {
     source: &'a MediaSource,
     transcoded: Option<Quality>,
     transcoded_audio: Option<i32>,
+    burned: Option<i32>,
     sub_urls: &'a HashMap<i32, String>,
     /// Separate subtitles already requested from mpv (loading in progress or finished).
     requested: &'a std::cell::RefCell<std::collections::HashSet<i32>>,
@@ -260,6 +290,9 @@ impl TrackMap<'_> {
 
     /// Current subtitle (Jellyfin index), `None` if off.
     fn current_sub(&self, tracks: &[Track]) -> Option<i32> {
+        if self.burned.is_some() {
+            return self.burned; // part of the picture: mpv knows no track for it
+        }
         let sel = tracks.iter().find(|t| t.kind == TrackKind::Sub && t.selected)?;
         streams(self.source, "Subtitle").iter().map(|s| s.index).find(|&jf| self.mpv_sub_id(jf, tracks) == Some(sel.id))
     }
@@ -281,6 +314,7 @@ impl JellyfinPlayback {
             source: &self.source,
             transcoded: self.transcoded,
             transcoded_audio: self.transcoded_audio,
+            burned: self.burned,
             sub_urls: &self.sub_urls,
             requested: &self.requested_subs,
         }
@@ -290,6 +324,40 @@ impl JellyfinPlayback {
     }
     pub(super) fn current_sub(&self, tracks: &[Track]) -> Option<i32> {
         self.map().current_sub(tracks)
+    }
+
+    /// The current subtitle is part of the picture.
+    pub(super) fn is_burned(&self) -> bool {
+        self.burned.is_some()
+    }
+
+    /// Quality and tracks being played, or about to be: the start of any change.
+    fn wanted(&self, tracks: &[Track]) -> Wanted {
+        if let Some(w) = self.pending {
+            return w;
+        }
+        let post = &self.post_load;
+        if !post.done {
+            // not opened yet (or never): `tracks` says nothing about this stream
+            return Wanted { quality: self.transcoded, audio: post.audio, sub: post.sub };
+        }
+        let sub = match self.current_sub(tracks) {
+            Some(i) => SubChoice::Track(i),
+            None if tracks.iter().any(|t| t.kind == TrackKind::Sub) => SubChoice::Off,
+            None => post.sub,
+        };
+        Wanted { quality: self.transcoded, audio: self.current_audio(tracks).or(post.audio), sub }
+    }
+
+    /// Conversion by the server to try after mpv failed on the original file: once per
+    /// playback, and never for a stream that is already transcoded.
+    fn take_fallback(&mut self, tracks: &[Track]) -> Option<Wanted> {
+        if self.transcoded.is_some() || std::mem::replace(&mut self.fallback_tried, true) {
+            return None;
+        }
+        let w = self.wanted(tracks);
+        self.stopped = true;
+        Some(Wanted { quality: w.quality.or(Some(FALLBACK_QUALITY)), ..w })
     }
 }
 
@@ -313,7 +381,8 @@ pub(super) struct JfTrack {
     pub(super) index: i32,
     pub(super) label: String,
     pub(super) selected: bool,
-    /// Unavailable in the current mode (image subtitle during a transcode).
+    /// Cannot be shown in the current mode.
+    pub(super) unavailable: bool,
     pub(super) note: Option<&'static str>,
 }
 
@@ -342,11 +411,12 @@ impl Player {
                 .spawn(async move {
                     let full = c.item(&item.id)?;
                     let source = full.media_sources.first().ok_or("aucun fichier lisible pour cet élément")?;
-                    let transcoded = quality.is_some_and(|q| needs_transcode(q, source));
+                    let quality = quality.filter(|q| needs_transcode(*q, source));
                     let p = crate::prefs::get();
                     let carry = carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
-                    let pick = tracks::pick(source, p.audio_lang, p.subtitles, carry.as_ref(), transcoded);
-                    let mut stream = prepare(&c, &full, quality, start, pick.audio)?;
+                    let pick = tracks::pick(source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
+                    let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
+                    let mut stream = prepare(&c, &full, Wanted { quality, audio: pick.audio, sub }, start)?;
                     stream.pick = pick;
                     // optional: without a detection plugin, no segments
                     stream.segments = c.media_segments(&full.id).unwrap_or_default();
@@ -411,6 +481,7 @@ impl Player {
             source,
             transcoded: stream.transcoded,
             transcoded_audio: stream.audio,
+            burned: stream.burned,
             sub_urls: stream.subtitles.iter().cloned().collect(),
             requested_subs: Default::default(),
             sub_by_hand: false,
@@ -423,6 +494,9 @@ impl Player {
             },
             frozen: false,
             reload_seq: 0,
+            pending: None,
+            fallback_tried: false,
+            stopped: false,
             report,
             last_report: Instant::now(),
             last_pos: start,
@@ -483,6 +557,7 @@ impl Player {
             play_method: if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into(),
             volume_level: self.st.volume as i32,
             audio_stream_index: stream.audio,
+            subtitle_stream_index: stream.burned,
             ..Default::default()
         }
     }
@@ -510,12 +585,21 @@ impl Player {
         };
         streams(&j.source, name)
             .into_iter()
-            .map(|s| JfTrack {
-                index: s.index,
-                label: stream_label(s),
-                selected: current == Some(s.index),
-                note: (kind == TrackKind::Sub && j.transcoded.is_some() && !j.sub_urls.contains_key(&s.index))
-                    .then_some(if is_image_subtitle(s) { "qualité originale" } else { "indisponible" }),
+            .map(|s| {
+                let embedded = kind == TrackKind::Sub && j.transcoded.is_some() && !j.sub_urls.contains_key(&s.index);
+                let burned = embedded && is_image_subtitle(s);
+                let unavailable = embedded && !burned;
+                JfTrack {
+                    index: s.index,
+                    label: stream_label(s),
+                    selected: current == Some(s.index),
+                    unavailable,
+                    note: if burned {
+                        Some("(incrusté par le serveur)")
+                    } else {
+                        unavailable.then_some("indisponible")
+                    },
+                }
             })
             .collect()
     }
@@ -526,7 +610,8 @@ impl Player {
     }
 
     /// Track chosen in the menu. Another audio track on a transcoded stream asks the
-    /// server for a new stream: a seamless change, as for quality.
+    /// server for a new stream: a seamless change, as for quality. The same goes for an
+    /// image subtitle to burn in, or to remove from the picture.
     pub(super) fn select_jellyfin_track(
         &mut self,
         kind: TrackKind,
@@ -549,16 +634,43 @@ impl Player {
             (TrackKind::Audio, Some(i)) if !j.sub_by_hand => Some(j.subtitle_for_audio(i)),
             _ => None,
         };
-        let Some(j) = &self.jellyfin else { return };
+        let Some(j) = &mut self.jellyfin else { return };
+        let now = j.wanted(&self.tracks);
+        // applied when the file opens if it is not open yet, and known if mpv loses its tracks
+        match kind {
+            TrackKind::Audio => j.post_load.audio = index.or(j.post_load.audio),
+            TrackKind::Sub => j.post_load.sub = index.map_or(SubChoice::Off, SubChoice::Track),
+        }
+        if let Some(sub) = follow {
+            j.post_load.sub = sub;
+        }
+        let sub_wanted = Wanted { sub: j.post_load.sub, ..now };
+        let sub_burned = sub_wanted.burn(&j.source);
+        let reloading = j.pending.is_some();
         match (kind, index) {
+            (TrackKind::Sub, _) if reloading || sub_burned != j.burned => {
+                if sub_wanted != now {
+                    let notice = match (sub_burned, index) {
+                        (Some(_), _) => "Sous-titres incrustés par le serveur…",
+                        (None, None) => "Sous-titres désactivés…",
+                        (None, Some(_)) => "Changement de sous-titres…",
+                    };
+                    self.reload_jellyfin(sub_wanted, notice.into(), None, window, cx);
+                }
+            }
+            (TrackKind::Sub, Some(_)) if sub_burned.is_some() => {} // already in the picture
             (TrackKind::Sub, None) => m.set_string("sid", "no"),
             (TrackKind::Sub, Some(i)) => self.show_subtitle(&m, i, cx),
-            (TrackKind::Audio, Some(i)) if j.transcoded.is_some() => {
-                if j.transcoded_audio != Some(i) {
-                    let q = j.transcoded;
-                    let label =
-                        self.jellyfin_tracks(TrackKind::Audio).into_iter().find(|t| t.index == i).map(|t| t.label);
-                    self.reload_jellyfin_with(q, Some(i), follow, label.unwrap_or_default(), window, cx);
+            (TrackKind::Audio, Some(i)) if reloading || j.transcoded.is_some() => {
+                if now.audio != Some(i) {
+                    let label = self
+                        .jellyfin_tracks(TrackKind::Audio)
+                        .into_iter()
+                        .find(|t| t.index == i)
+                        .map(|t| t.label)
+                        .unwrap_or_default();
+                    let wanted = Wanted { audio: Some(i), sub: follow.unwrap_or(now.sub), ..now };
+                    self.reload_jellyfin(wanted, format!("Passage en {label}…"), Some(label), window, cx);
                 }
             }
             (TrackKind::Audio, Some(i)) => {
@@ -640,70 +752,87 @@ impl Player {
         crate::jellyfin::save_quality(q);
         self.menu = Menu::Closed;
         let Some(j) = &self.jellyfin else { return };
-        let want = q.filter(|q| needs_transcode(*q, &j.source));
-        if want == j.transcoded {
+        let now = j.wanted(&self.tracks);
+        // (the quality of the fallback stays valid even if the original asks for less)
+        let want = q.filter(|q| now.quality == Some(*q) || needs_transcode(*q, &j.source));
+        if want == now.quality {
             return; // already at this quality
         }
         let label = match want {
             Some(q) => q.label(),
             None => format!("Originale · {}", j.source.resolution_label().unwrap_or_default()),
         };
-        let audio = j.current_audio(&self.tracks);
-        self.reload_jellyfin(want, audio, label, window, cx);
+        // (an image subtitle is burned in when leaving the original, given back to mpv on return)
+        let wanted = Wanted { quality: want, ..now };
+        self.reload_jellyfin(wanted, format!("Passage en {label}…"), Some(label), window, cx);
     }
 
-    /// Reopens the current item (quality `q`, audio track `audio`) at the current position,
-    /// keeping pause, subtitles and audio track. The last frame stays on screen.
+    /// mpv could not play the original file: asks the server to convert it. Returns `false`
+    /// if that was already tried, or if the stream was already converted.
+    pub(super) fn fall_back_to_transcode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.preparing {
+            return false; // already leaving for another episode
+        }
+        let Some(wanted) = self.jellyfin.as_mut().and_then(|j| j.take_fallback(&self.tracks)) else { return false };
+        // mpv goes idle meanwhile: the player stays on screen
+        self.preparing = true;
+        // start again from `last_pos`: mpv's position may still be the one of the previous file
+        self.st.pos = 0.;
+        let notice = "Format non lisible directement : conversion par le serveur";
+        self.reload_jellyfin(wanted, notice.into(), Some(notice.into()), window, cx);
+        true
+    }
+
+    /// Reopens the current item with the quality and tracks `wanted` at the current position,
+    /// keeping pause. The last frame stays on screen. `notice` is shown right away, `done`
+    /// once the new stream is ready.
     fn reload_jellyfin(
         &mut self,
-        q: Option<Quality>,
-        audio: Option<i32>,
-        label: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reload_jellyfin_with(q, audio, None, label, window, cx);
-    }
-
-    /// Same, with the subtitle `sub` rather than the current one.
-    fn reload_jellyfin_with(
-        &mut self,
-        q: Option<Quality>,
-        audio: Option<i32>,
-        sub: Option<SubChoice>,
-        label: String,
+        wanted: Wanted,
+        notice: String,
+        done: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (Some(j), Some(m)) = (&mut self.jellyfin, self.mpv.clone()) else { return };
-        let sub = sub.unwrap_or(match j.current_sub(&self.tracks) {
-            Some(i) => SubChoice::Track(i),
-            None if self.tracks.iter().any(|t| t.kind == TrackKind::Sub) => SubChoice::Off,
-            None => SubChoice::Auto,
-        });
+        j.pending = Some(wanted);
         let pos = if self.st.pos > 0. { self.st.pos } else { j.last_pos };
         let paused = self.st.paused;
         j.reload_seq += 1;
         let seq = j.reload_seq;
+        let play_seq = self.play_seq;
         let (client, item) = (j.client.clone(), j.item.clone());
         m.set_freeze(true);
         j.frozen = true;
-        self.osd(format!("Passage en {label}…"), cx);
+        self.osd(notice, cx);
         cx.spawn_in(window, async move |this, cx| {
             let c = client.clone();
             let it = item.clone();
-            let r = cx.background_executor().spawn(async move { prepare(&c, &it, q, pos, audio) }).await;
+            let r = cx.background_executor().spawn(async move { prepare(&c, &it, wanted, pos) }).await;
             let _ = this.update_in(cx, |this, _, cx| {
+                if this.play_seq != play_seq {
+                    return; // closed, or another title asked for meanwhile
+                }
                 let (Some(j), Some(m)) = (&mut this.jellyfin, this.mpv.clone()) else { return };
                 if j.reload_seq != seq {
                     return; // another change was requested in the meantime
+                }
+                j.pending = None;
+                // after a failure of the original file, nothing is playing any more
+                let nothing_playing = std::mem::take(&mut j.stopped);
+                if nothing_playing {
+                    this.preparing = false;
                 }
                 let stream = match r {
                     Ok(s) => s,
                     Err(e) => {
                         m.set_freeze(false);
                         j.frozen = false;
-                        this.osd(format!("Changement impossible : {e}"), cx);
+                        if nothing_playing {
+                            this.playback_failed(e, cx);
+                        } else {
+                            this.osd(format!("Changement impossible : {e}"), cx);
+                        }
                         return;
                     }
                 };
@@ -721,23 +850,35 @@ impl Player {
                 if let Err(e) = load_into(&m, &item, &stream, pos, paused) {
                     m.set_freeze(false);
                     j.frozen = false;
-                    this.osd(format!("mpv : {e}"), cx);
+                    if nothing_playing {
+                        this.playback_failed(format!("mpv : {e}"), cx);
+                    } else {
+                        this.osd(format!("mpv : {e}"), cx);
+                    }
                     return;
                 }
                 j.transcoded = stream.transcoded;
                 j.transcoded_audio = stream.audio;
+                j.burned = stream.burned;
                 j.sub_urls = stream.subtitles.iter().cloned().collect();
                 j.requested_subs = Default::default();
-                j.post_load = PostLoad { loaded_gen, done: false, audio: stream.audio.or(audio), sub };
+                j.post_load =
+                    PostLoad { loaded_gen, done: false, audio: stream.audio.or(wanted.audio), sub: wanted.sub };
                 j.report.play_session_id = stream.play_session_id.clone();
                 j.report.play_method = if stream.transcoded.is_some() { "Transcode" } else { "DirectStream" }.into();
                 j.report.audio_stream_index = stream.audio;
+                j.report.subtitle_stream_index = stream.burned;
                 j.report.position_ticks = (pos * TICKS_PER_SEC) as i64;
                 j.last_pos = pos;
                 j.last_report = Instant::now();
                 let (c, r) = (j.client.clone(), j.report.clone());
+                if nothing_playing {
+                    this.mark_loading();
+                }
                 this.send_start(&c, &r, cx);
-                this.osd(label, cx);
+                if let Some(done) = done {
+                    this.osd(done, cx);
+                }
             });
         })
         .detach();
@@ -949,5 +1090,111 @@ impl Player {
             },
             None => "—".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const Q: Quality = Quality { width: 1280, height: 720, bitrate: 4_000_000 };
+
+    /// Audio 1, PGS subtitle 2, text subtitle 3.
+    fn source() -> MediaSource {
+        let stream = |kind: &str, index, codec: &str| MediaStream {
+            kind: kind.into(),
+            index,
+            codec: Some(codec.into()),
+            ..Default::default()
+        };
+        MediaSource {
+            media_streams: vec![
+                stream("Audio", 1, "aac"),
+                stream("Subtitle", 2, "PGSSUB"),
+                stream("Subtitle", 3, "subrip"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn playback(transcoded: Option<Quality>, burned: Option<i32>, sub: SubChoice) -> JellyfinPlayback {
+        JellyfinPlayback {
+            client: Client::new(Default::default()),
+            item: Item::default(),
+            source: source(),
+            transcoded,
+            transcoded_audio: transcoded.map(|_| 1),
+            burned,
+            sub_urls: HashMap::new(),
+            requested_subs: Default::default(),
+            post_load: PostLoad { loaded_gen: 0, done: true, audio: Some(1), sub },
+            frozen: false,
+            reload_seq: 0,
+            pending: None,
+            fallback_tried: false,
+            stopped: false,
+            report: PlaybackReport::default(),
+            last_report: Instant::now(),
+            last_pos: 0.,
+            shown_segment: None,
+            trickplay: None,
+            segments: Vec::new(),
+            next_episode: None,
+            _trickplay_task: None,
+            sub_by_hand: false,
+            position_frozen: false,
+        }
+    }
+
+    fn sub_track(id: i64, selected: bool) -> Track {
+        Track { kind: TrackKind::Sub, id, label: String::new(), selected, external: None }
+    }
+
+    #[test]
+    fn only_an_image_subtitle_of_a_transcoded_stream_is_burned_in() {
+        let burn = |quality, sub| Wanted { quality, audio: None, sub }.burn(&source());
+        assert_eq!(burn(Some(Q), SubChoice::Track(2)), Some(2));
+        assert_eq!(burn(Some(Q), SubChoice::Track(3)), None); // text: separate file
+        assert_eq!(burn(Some(Q), SubChoice::Off), None);
+        assert_eq!(burn(Some(Q), SubChoice::Track(1)), None); // not a subtitle
+        assert_eq!(burn(None, SubChoice::Track(2)), None); // original: drawn by mpv
+    }
+
+    #[test]
+    fn burned_subtitle_is_the_current_one_and_survives_a_quality_change() {
+        let j = playback(Some(Q), Some(2), SubChoice::Track(2));
+        assert_eq!(j.current_sub(&[]), Some(2));
+        let now = j.wanted(&[]);
+        assert_eq!(now, Wanted { quality: Some(Q), audio: Some(1), sub: SubChoice::Track(2) });
+        // back to the original: same subtitle, but no longer burned in
+        assert_eq!(Wanted { quality: None, ..now }.burn(&j.source), None);
+    }
+
+    #[test]
+    fn image_subtitle_of_the_original_is_burned_in_when_transcoding() {
+        let j = playback(None, None, SubChoice::Off);
+        let now = j.wanted(&[sub_track(1, true), sub_track(2, false)]);
+        assert_eq!(now.sub, SubChoice::Track(2));
+        assert_eq!(Wanted { quality: Some(Q), ..now }.burn(&j.source), Some(2));
+    }
+
+    #[test]
+    fn a_change_starts_from_the_reload_being_prepared() {
+        let mut j = playback(Some(Q), None, SubChoice::Off);
+        let pending = Wanted { quality: Some(Q), audio: Some(1), sub: SubChoice::Track(2) };
+        j.pending = Some(pending);
+        assert_eq!(j.wanted(&[]), pending);
+    }
+
+    #[test]
+    fn fallback_is_tried_once_and_only_from_the_original() {
+        // never opened: the tracks picked at the start are kept
+        let mut j = playback(None, None, SubChoice::Track(2));
+        j.post_load.done = false;
+        let w = j.take_fallback(&[]).unwrap();
+        assert_eq!(w, Wanted { quality: Some(FALLBACK_QUALITY), audio: Some(1), sub: SubChoice::Track(2) });
+        assert_eq!(j.take_fallback(&[]), None);
+
+        assert_eq!(playback(Some(Q), None, SubChoice::Off).take_fallback(&[]), None);
     }
 }

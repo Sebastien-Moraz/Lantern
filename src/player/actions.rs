@@ -84,6 +84,16 @@ impl Player {
         }
     }
 
+    /// "Recommencer depuis le début" (menu).
+    pub(super) fn restart(&mut self, cx: &mut Context<Self>) {
+        self.menu = Menu::Closed;
+        if let Some(m) = &self.mpv {
+            let _ = m.command(&["seek", "0", "absolute"]);
+            self.osd("Depuis le début", cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn seek_back5(&mut self, _: &SeekBack5, _: &mut Window, cx: &mut Context<Self>) {
         self.seek_by(-5., cx)
     }
@@ -134,7 +144,12 @@ impl Player {
         }
     }
 
-    pub(super) fn cycle_subs(&mut self, _: &CycleSubs, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cycle_subs(&mut self, _: &CycleSubs, window: &mut Window, cx: &mut Context<Self>) {
+        if self.jellyfin.as_ref().is_some_and(|j| j.is_burned()) {
+            // drawn into the picture: mpv has nothing to cycle, the next state is "off"
+            self.select_jellyfin_track(TrackKind::Sub, None, window, cx);
+            return;
+        }
         let Some(m) = &self.mpv else { return };
         let _ = m.command(&["cycle", "sub"]);
         self.tracks = m.tracks();

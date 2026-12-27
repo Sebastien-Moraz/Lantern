@@ -155,6 +155,9 @@ pub const QUALITIES: &[Quality] = &[
     Quality { width: 640, height: 360, bitrate: 420_000 },
 ];
 
+/// Quality asked of the server when mpv cannot play the original file.
+pub const FALLBACK_QUALITY: Quality = Quality { width: 1920, height: 1080, bitrate: 20_000_000 };
+
 /// Someone who took part in a film or a series.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]

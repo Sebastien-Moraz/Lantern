@@ -553,7 +553,8 @@ impl Client {
     }
 
     /// Asks the server for a transcoded stream (HLS, H.264, SDR) limited to `quality`, starting
-    /// at `start` seconds. Text subtitles are delivered as separate files. An HDR film
+    /// at `start` seconds. Text subtitles are delivered as separate files; the subtitle `burn`
+    /// (an image subtitle) is drawn into the picture by the server. An HDR film
     /// is converted to SDR by the server ("tone mapping", to be enabled in Jellyfin); the
     /// original quality, however, keeps HDR (converted by mpv at display time).
     pub fn transcode_info(
@@ -563,46 +564,9 @@ impl Client {
         quality: Quality,
         start: f64,
         audio: Option<i32>,
+        burn: Option<i32>,
     ) -> Result<(MediaSource, String)> {
-        let subtitle_profiles: Vec<_> = ["srt", "subrip", "ass", "ssa", "vtt"]
-            .iter()
-            .map(|f| json!({ "Format": f, "Method": "External" }))
-            .collect();
-        let height = quality.height.to_string();
-        let width = quality.width.to_string();
-        let mut body = json!({
-            "UserId": self.user(),
-            "MediaSourceId": media_source_id,
-            "MaxStreamingBitrate": quality.bitrate,
-            "StartTimeTicks": (start * TICKS_PER_SEC) as i64,
-            "EnableDirectPlay": false,
-            "EnableDirectStream": false,
-            "EnableTranscoding": true,
-            "AllowVideoStreamCopy": false,
-            "AllowAudioStreamCopy": true,
-            "DeviceProfile": {
-                "MaxStreamingBitrate": quality.bitrate,
-                "DirectPlayProfiles": [],
-                "TranscodingProfiles": [{
-                    "Container": "ts", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,ac3,eac3",
-                    "Protocol": "hls", "Context": "Streaming", "MaxAudioChannels": "6",
-                    "BreakOnNonKeyFrames": true, "MinSegments": 1
-                }],
-                "CodecProfiles": [{
-                    "Type": "Video", "Codec": "h264",
-                    "Conditions": [
-                        { "Condition": "LessThanEqual", "Property": "Height", "Value": height, "IsRequired": false },
-                        { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false },
-                        // transcoded stream always in SDR: the server converts HDR (tone mapping)
-                        { "Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": false }
-                    ]
-                }],
-                "SubtitleProfiles": subtitle_profiles,
-            },
-        });
-        if let Some(a) = audio {
-            body["AudioStreamIndex"] = json!(a);
-        }
+        let body = transcode_body(self.user(), media_source_id, quality, start, audio, burn);
         let path = format!("/Items/{item_id}/PlaybackInfo?userId={}", self.user());
         let info: PlaybackInfo = self.post_json(&path, &body)?;
         let source = info.media_sources.into_iter().next().ok_or("aucune source")?;
@@ -632,6 +596,59 @@ impl Client {
     pub fn new_play_session_id() -> String {
         random_id()
     }
+}
+
+/// Body of the `PlaybackInfo` request for a transcoded stream (see `Client::transcode_info`).
+fn transcode_body(
+    user: &str,
+    media_source_id: &str,
+    quality: Quality,
+    start: f64,
+    audio: Option<i32>,
+    burn: Option<i32>,
+) -> serde_json::Value {
+    let subtitle_profiles: Vec<_> =
+        ["srt", "subrip", "ass", "ssa", "vtt"].iter().map(|f| json!({ "Format": f, "Method": "External" })).collect();
+    let height = quality.height.to_string();
+    let width = quality.width.to_string();
+    let mut body = json!({
+        "UserId": user,
+        "MediaSourceId": media_source_id,
+        "MaxStreamingBitrate": quality.bitrate,
+        "StartTimeTicks": (start * TICKS_PER_SEC) as i64,
+        "EnableDirectPlay": false,
+        "EnableDirectStream": false,
+        "EnableTranscoding": true,
+        "AllowVideoStreamCopy": false,
+        "AllowAudioStreamCopy": true,
+        "DeviceProfile": {
+            "MaxStreamingBitrate": quality.bitrate,
+            "DirectPlayProfiles": [],
+            "TranscodingProfiles": [{
+                "Container": "ts", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,ac3,eac3",
+                "Protocol": "hls", "Context": "Streaming", "MaxAudioChannels": "6",
+                "BreakOnNonKeyFrames": true, "MinSegments": 1
+            }],
+            "CodecProfiles": [{
+                "Type": "Video", "Codec": "h264",
+                "Conditions": [
+                    { "Condition": "LessThanEqual", "Property": "Height", "Value": height, "IsRequired": false },
+                    { "Condition": "LessThanEqual", "Property": "Width", "Value": width, "IsRequired": false },
+                    // transcoded stream always in SDR: the server converts HDR (tone mapping)
+                    { "Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": false }
+                ]
+            }],
+            "SubtitleProfiles": subtitle_profiles,
+        },
+    });
+    if let Some(a) = audio {
+        body["AudioStreamIndex"] = json!(a);
+    }
+    // no profile accepts image subtitles: the server has to burn this one in
+    if let Some(b) = burn {
+        body["SubtitleStreamIndex"] = json!(b);
+    }
+    body
 }
 
 // ------------------------------------------------------------ quality preference
@@ -666,4 +683,23 @@ pub(crate) fn authorization(s: &Session) -> String {
         h.push_str(&format!(r#", Token="{}""#, s.token));
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcode_body_names_the_burned_subtitle_only_when_there_is_one() {
+        let q = QUALITIES[2];
+        let body = transcode_body("user", "source", q, 1.5, Some(1), Some(4));
+        assert_eq!(body["AudioStreamIndex"], 1);
+        assert_eq!(body["SubtitleStreamIndex"], 4);
+        assert_eq!(body["StartTimeTicks"], 15_000_000);
+        assert_eq!(body["MaxStreamingBitrate"], q.bitrate);
+
+        let body = transcode_body("user", "source", q, 0., None, None);
+        assert!(body.get("AudioStreamIndex").is_none());
+        assert!(body.get("SubtitleStreamIndex").is_none());
+    }
 }

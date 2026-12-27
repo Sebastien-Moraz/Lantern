@@ -156,7 +156,8 @@ pub struct Player {
     /// Current Jellyfin playback (reporting sent to the server).
     jellyfin: Option<jellyfin::JellyfinPlayback>,
     /// The next episode is being prepared (server requests) while the previous one has
-    /// ended: the player stays on screen rather than flashing the catalogue.
+    /// ended, or the server's conversion of a file mpv could not play: the player stays on
+    /// screen rather than flashing the catalogue.
     preparing: bool,
     /// Incremented on every playback request and on closing: a preparation still on
     /// its way when another one starts (or the player is closed) is dropped.
@@ -550,7 +551,11 @@ impl Player {
         }
         if ps.error_gen != self.error_gen {
             self.error_gen = ps.error_gen;
-            self.playback_failed(ps.error, cx);
+            if self.fall_back_to_transcode(window, cx) {
+                st.idle = false;
+            } else {
+                self.playback_failed(ps.error, cx);
+            }
         }
         if st.idle && !self.st.idle {
             self.clear_frame(window, cx);
@@ -613,6 +618,7 @@ impl Player {
     fn load(&mut self, source: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.mpv.clone() else { return };
         self.stop_jellyfin(cx);
+        self.preparing = false;
         self.clear_frame(window, cx);
         // local file: the library is unknown, the folder or file name may tell
         let anime = source.to_lowercase().contains("anime");
