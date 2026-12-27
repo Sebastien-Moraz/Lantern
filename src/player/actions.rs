@@ -81,7 +81,7 @@ impl Player {
         match command {
             RemoteCommand::Play { item_id, start_secs } => {
                 let item = crate::jellyfin::Item { id: item_id.clone(), ..Default::default() };
-                self.play_jellyfin(item, *start_secs, window, cx);
+                self.play_jellyfin(item, None, *start_secs, window, cx);
             }
             // (even idle: gives up a playback being prepared)
             RemoteCommand::Stop => self.close_media(&CloseMedia, window, cx),

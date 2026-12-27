@@ -69,6 +69,8 @@ data class MediaStream(
 @Serializable
 data class MediaSource(
     val id: String = "",
+    /** Name of the version ("4K", "Director's Cut"…, or the file name). */
+    val name: String? = null,
     val container: String? = null,
     /** Path of the file on the server. */
     val path: String? = null,
@@ -101,12 +103,36 @@ data class MediaSource(
                 else -> "${v.height ?: 0}p"
             }
         }
+
+    /** "4K HEVC · 55,3 Go": what is known among resolution, codec and size. */
+    internal val summary: String
+        get() {
+            val known = (video?.width ?: video?.height ?: 0) > 0
+            val picture = listOfNotNull(resolutionLabel?.takeIf { known }, video?.codec?.uppercase()).joinToString(" ")
+            return listOfNotNull(picture, size?.takeIf { it > 0 }?.let(::gigabytes)).filter { it.isNotEmpty() }.joinToString(" · ")
+        }
+}
+
+/**
+ * Label of each version of an item: its name, otherwise what is known of the file. Versions
+ * that would read the same are told apart by their file, then by a number.
+ */
+fun versionLabels(sources: List<MediaSource>): List<String> {
+    fun List<String>.repeats(label: String) = count { it == label } > 1
+    val short = sources.map { s -> s.name?.trim()?.ifEmpty { null } ?: s.summary.ifEmpty { "Version" } }
+    val detailed = sources.zip(short) { s, label ->
+        if (short.repeats(label) && s.summary.isNotEmpty() && s.summary != label) "$label · ${s.summary}" else label
+    }
+    return detailed.mapIndexed { i, label -> if (detailed.repeats(label)) "$label (${i + 1})" else label }
 }
 
 /** A row of the technical information: its name, then one or several lines. */
 data class TechRow(val label: String, val lines: List<String>)
 
 private fun decimal(value: String) = value.replace('.', ',')
+
+/** "12,4 Go". */
+private fun gigabytes(size: Long) = decimal(String.format(Locale.ROOT, "%.1f Go", size / 1e9))
 
 /** "23,976 i/s". */
 private fun frameRate(rate: Float): String =
@@ -148,7 +174,7 @@ fun techRows(source: MediaSource): List<TechRow> = buildList {
     if (subtitles.isNotEmpty()) add(TechRow("Sous-titres", listOf(subtitles.joinToString(" · "))))
     val file = listOfNotNull(
         (source.path ?: source.container)?.takeIf { it.isNotEmpty() },
-        source.size?.let { decimal(String.format(Locale.ROOT, "%.1f Go", it / 1e9)) },
+        source.size?.let(::gigabytes),
     ).joinToString(" · ")
     if (file.isNotEmpty()) add(TechRow("Fichier", listOf(file)))
 }
@@ -243,6 +269,9 @@ data class Item(
     /** Chapters, in file order. */
     val chapters: List<Chapter> = emptyList(),
 ) {
+    /** Version (file) `id` of the item; the first one without `id`, or if it is gone. */
+    fun source(id: String?): MediaSource? = mediaSources.firstOrNull { it.id == id } ?: mediaSources.firstOrNull()
+
     /** Who the page of the item shows: the actors, then the directors, each only once. */
     val cast: List<Person>
         get() = (people.filter { it.kind == "Actor" || it.kind == "GuestStar" }.take(20) + people.filter { it.kind == "Director" })

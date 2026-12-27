@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
@@ -54,6 +55,7 @@ import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.TechRow
 import app.lantern.tv.jellyfin.techRows
+import app.lantern.tv.jellyfin.versionLabels
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 
@@ -109,7 +111,7 @@ fun Detail(screen: DetailScreen) {
 
         MinimalScroll(top = 140.dp) { LazyColumn(state = screen.page, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 48.dp)) {
             item(key = "header") { Header(screen, item) }
-            val tech = if (item.isPlayable) item.mediaSources.firstOrNull()?.let(::techRows).orEmpty() else emptyList()
+            val tech = if (item.isPlayable) item.source(screen.sourceId)?.let(::techRows).orEmpty() else emptyList()
             if (tech.isNotEmpty()) item(key = "tech") { TechInfo(screen, tech) }
             if (item.kind == "Series") {
                 if (screen.seasons.size > 1) item(key = "seasons") { SeasonTabs(screen, item) }
@@ -143,12 +145,12 @@ private fun WarmUp(screen: DetailScreen) {
     val item = screen.item ?: return
     val onTop = App.stack.lastOrNull() === screen
     val target = if (item.kind == "Series") nextEpisodeOf(screen)?.id else item.id.takeIf { item.isPlayable }
-    LaunchedEffect(target, onTop) {
+    LaunchedEffect(target, screen.sourceId, onTop) {
         if (target == null || !onTop) return@LaunchedEffect
         attempt {
             // (an episode of the series page comes without its files)
             val full = if (item.id == target) item else App.client.item(target)
-            App.client.warmUp(full, if (App.prefs.resume) full.resumeSecs else 0.0)
+            App.client.warmUp(full, if (App.prefs.resume) full.resumeSecs else 0.0, screen.sourceId)
         }
     }
 }
@@ -241,6 +243,7 @@ private fun Header(screen: DetailScreen, item: Item) {
             Spacer(Modifier.height(2.dp))
             Actions(screen, item)
             if (item.kind != "Series" && leftText(item) != null) ProgressLine(item, 260.dp)
+            if (item.isPlayable && item.mediaSources.size > 1) Versions(screen, item)
         }
     }
 }
@@ -257,7 +260,7 @@ private fun facts(screen: DetailScreen, item: Item): List<String> = buildList {
     } else {
         item.runtimeSecs?.takeIf { it >= 60 }?.let { add(fmtRuntime(it)) }
     }
-    item.mediaSources.firstOrNull()?.let { source ->
+    item.source(screen.sourceId)?.let { source ->
         source.resolutionLabel?.let { add(it) }
         source.video?.videoRangeType?.takeIf { it != "SDR" }?.let { add(if (it.startsWith("DOVI")) "Dolby Vision" else "HDR") }
     }
@@ -307,13 +310,18 @@ private fun Actions(screen: DetailScreen, item: Item) {
             val resume = item.resumeSecs
             PillButton(
                 if (resume > 1) "Reprendre à ${fmtTime(resume)}" else "Lire",
-                { App.open(PlayerScreen(item.id, null)) },
+                { App.open(PlayerScreen(item.id, null, item.source(screen.sourceId)?.id)) },
                 Modifier.screenFocus(screen, "play", default = true),
                 primary = true,
                 icon = Icon.Play,
             )
             if (resume > 1) {
-                PillButton("Depuis le début", { App.open(PlayerScreen(item.id, 0.0)) }, Modifier.screenFocus(screen, "restart"), icon = Icon.Restart)
+                PillButton(
+                    "Depuis le début",
+                    { App.open(PlayerScreen(item.id, 0.0, item.source(screen.sourceId)?.id)) },
+                    Modifier.screenFocus(screen, "restart"),
+                    icon = Icon.Restart,
+                )
             }
             PillButton(
                 if (item.played) "Marquer non vu" else "Marquer vu",
@@ -324,6 +332,28 @@ private fun Actions(screen: DetailScreen, item: Item) {
         }
         item.trailerUrl(french = App.prefs.audio == Lang.French)?.let { url ->
             PillButton("Bande-annonce", { openTrailer(context, url) }, Modifier.screenFocus(screen, "trailer"), icon = Icon.Film)
+        }
+    }
+}
+
+/** Files of an item that has several: the one described on the page, and played, in the accent. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Versions(screen: DetailScreen, item: Item) {
+    val current = item.source(screen.sourceId)
+    val labels = remember(item.mediaSources) { versionLabels(item.mediaSources) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Txt("Version", size = 13.sp, color = T3, weight = FontWeight.SemiBold)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item.mediaSources.forEachIndexed { i, source ->
+                Chip(
+                    labels[i],
+                    source.id == current?.id,
+                    { if (source.id != current?.id) screen.sourceId = source.id },
+                    // (the name may be a whole file name)
+                    Modifier.widthIn(max = 420.dp).screenFocus(screen, "version|${source.id}"),
+                )
+            }
         }
     }
 }

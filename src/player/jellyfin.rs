@@ -172,10 +172,9 @@ fn stream_label(s: &MediaStream) -> String {
 
 use tracks::is_image as is_image_subtitle;
 
-/// Prepares the stream: the original file without `quality`, transcoded otherwise
-/// (blocking: call it in the background).
-fn prepare(client: &Client, item: &Item, wanted: Wanted, start: f64) -> Result<Stream, String> {
-    let source = item.media_sources.first().ok_or("aucun fichier lisible pour cet élément")?;
+/// Prepares the stream of the version `source`: the original file without `quality`,
+/// transcoded otherwise (blocking: call it in the background).
+fn prepare(client: &Client, item: &Item, source: &MediaSource, wanted: Wanted, start: f64) -> Result<Stream, String> {
     if let Some(q) = wanted.quality {
         let (audio, burned) = (wanted.audio, wanted.burn(source));
         let (t, session) = client.transcode_info(&item.id, &source.id, q, start, audio, burned)?;
@@ -389,7 +388,15 @@ pub(super) struct JfTrack {
 impl Player {
     /// Plays `item` from `start` seconds, at the preferred quality. The full record is
     /// re-read first (file, tracks), then the stream is prepared (transcoding if needed).
-    pub(super) fn play_jellyfin(&mut self, item: Item, start: f64, window: &mut Window, cx: &mut Context<Self>) {
+    /// `source_id`: version to play (see `Item::source`).
+    pub(super) fn play_jellyfin(
+        &mut self,
+        item: Item,
+        source_id: Option<String>,
+        start: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.browser.read(cx).client_for_playback() else { return };
         // (asked for by its id alone: the name is not known yet)
         let loading =
@@ -406,40 +413,43 @@ impl Player {
         }
         let quality = self.jellyfin_quality;
         let carry = self.carry.clone();
-        let retry_item = item.clone();
+        let retry = Retry::Jellyfin(Box::new(item.clone()), source_id.clone(), start);
         let c = client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let r = cx
                 .background_executor()
                 .spawn(async move {
                     let full = c.item(&item.id)?;
-                    let source = full.media_sources.first().ok_or("aucun fichier lisible pour cet élément")?;
-                    let quality = quality.filter(|q| needs_transcode(*q, source));
+                    let source =
+                        full.source(source_id.as_deref()).ok_or("aucun fichier lisible pour cet élément")?.clone();
+                    let quality = quality.filter(|q| needs_transcode(*q, &source));
                     let p = crate::prefs::get();
                     let carry = carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
-                    let pick = tracks::pick(source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
+                    let pick = tracks::pick(&source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
                     let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
-                    let mut stream = prepare(&c, &full, Wanted { quality, audio: pick.audio, sub }, start)?;
+                    let mut stream = prepare(&c, &full, &source, Wanted { quality, audio: pick.audio, sub }, start)?;
                     stream.pick = pick;
                     // optional: without a detection plugin, no segments
-                    stream.segments = c.media_segments(&full.id).unwrap_or_default();
+                    // (a version is an item of its own for the server: its cut has its own timings)
+                    let timed = if full.media_sources.len() > 1 { &source.id } else { &full.id };
+                    stream.segments = c.media_segments(timed).unwrap_or_default();
                     stream.next_episode = c.next_episode(&full).ok().flatten();
                     stream.anime = c.in_anime_library(&full.id);
-                    Ok::<_, String>((full, stream))
+                    Ok::<_, String>((full, source, stream))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match r {
                 _ if this.play_seq != seq => {} // closed, or another title asked for meanwhile
-                Ok((full, stream)) => {
+                Ok((full, source, stream)) => {
                     this.chained = std::mem::take(&mut this.preparing);
-                    this.start_stream(client, full, stream, start, window, cx)
+                    this.start_stream(client, full, source, stream, start, window, cx)
                 }
                 Err(e) => {
                     this.preparing = false;
                     // the previous episode is closed on the server (watched mark)
                     this.stop_jellyfin(cx);
                     this.error = Some(e.into());
-                    this.retry = Some(Retry::Jellyfin(Box::new(retry_item), start));
+                    this.retry = Some(retry);
                     cx.notify();
                 }
             });
@@ -447,17 +457,18 @@ impl Player {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_stream(
         &mut self,
         client: Client,
         item: Item,
+        source: MediaSource,
         mut stream: Stream,
         start: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(m) = self.mpv.clone() else { return };
-        let Some(source) = item.media_sources.first().cloned() else { return };
         self.stop_jellyfin(cx);
         // (a new playback: its own end may chain on again, even for an episode already seen)
         self.autoplayed_for = None;
@@ -468,7 +479,7 @@ impl Player {
         self.ended_naturally = false;
         if let Err(e) = load_into(&m, &item, &stream, start, false) {
             self.error = Some(format!("mpv : {e}").into());
-            self.retry = Some(Retry::Jellyfin(Box::new(item), start));
+            self.retry = Some(Retry::Jellyfin(Box::new(item), Some(source.id), start));
             cx.notify();
             return;
         }
@@ -804,14 +815,14 @@ impl Player {
         j.reload_seq += 1;
         let seq = j.reload_seq;
         let play_seq = self.play_seq;
-        let (client, item) = (j.client.clone(), j.item.clone());
+        let (client, item, source) = (j.client.clone(), j.item.clone(), j.source.clone());
         m.set_freeze(true);
         j.frozen = true;
         self.osd(notice, cx);
         cx.spawn_in(window, async move |this, cx| {
             let c = client.clone();
             let it = item.clone();
-            let r = cx.background_executor().spawn(async move { prepare(&c, &it, wanted, pos) }).await;
+            let r = cx.background_executor().spawn(async move { prepare(&c, &it, &source, wanted, pos) }).await;
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.play_seq != play_seq {
                     return; // closed, or another title asked for meanwhile
@@ -1008,7 +1019,7 @@ impl Player {
             m.set_flag("pause", true);
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
-        self.play_jellyfin(next, start, window, cx);
+        self.play_jellyfin(next, None, start, window, cx);
     }
 
     /// Jumps to the end of the current segment ("Passer…" button or S key).

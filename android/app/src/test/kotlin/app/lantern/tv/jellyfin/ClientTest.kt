@@ -156,6 +156,18 @@ class ClientTest {
     }
 
     @Test
+    fun `warm-up reads the version picked`() = runBlocking {
+        repeat(3) { answer("gone", 404) }
+        val item = Item(id = "f", mediaSources = listOf(MediaSource(id = "a", size = 1000), MediaSource(id = "b", size = 500)))
+        client.warmUp(item, 0.0, "b")
+        repeat(3) {
+            val request = server.takeRequest()
+            assertEquals("/Videos/f/stream?static=true&mediaSourceId=b", request.target)
+            assertEquals("bytes=0-499", request.headers["Range"])
+        }
+    }
+
+    @Test
     fun `cancelling the warm-up stops the reads at once`() = runBlocking {
         // answers that never come
         repeat(3) { server.enqueue(MockResponse.Builder().onResponseStart(SocketEffect.Stall).build()) }

@@ -75,7 +75,8 @@ struct Status {
 /// Playback to restart after an error.
 #[derive(Clone)]
 enum Retry {
-    Jellyfin(Box<crate::jellyfin::Item>, f64),
+    /// Item, version (`None`: the first one), position.
+    Jellyfin(Box<crate::jellyfin::Item>, Option<String>, f64),
     Local(String),
 }
 
@@ -279,8 +280,8 @@ impl Player {
         })
         .detach();
         cx.subscribe_in(&browser, window, |this, _, e: &crate::browse::BrowseEvent, window, cx| match e {
-            crate::browse::BrowseEvent::Play { item, start } => {
-                this.play_jellyfin((**item).clone(), *start, window, cx)
+            crate::browse::BrowseEvent::Play { item, source, start } => {
+                this.play_jellyfin((**item).clone(), source.clone(), *start, window, cx)
             }
             crate::browse::BrowseEvent::Remote(command) => this.remote_command(command, window, cx),
             crate::browse::BrowseEvent::PlayLocal(source) => {
@@ -387,7 +388,7 @@ impl Player {
         {
             let start = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(0.);
             let item = crate::jellyfin::Item { id: id.clone(), ..Default::default() };
-            this.play_jellyfin(item, start, window, cx);
+            this.play_jellyfin(item, None, start, window, cx);
             return this;
         }
         if let Some(arg) = args.into_iter().find(|a| !a.starts_with('-')) {
@@ -705,7 +706,7 @@ impl Player {
     /// error dialog, with what is needed to retry at the last position.
     fn playback_failed(&mut self, detail: String, cx: &mut Context<Self>) {
         self.retry = match &self.jellyfin {
-            Some(j) => Some(Retry::Jellyfin(Box::new(j.item.clone()), j.last_pos)),
+            Some(j) => Some(Retry::Jellyfin(Box::new(j.item.clone()), Some(j.source.id.clone()), j.last_pos)),
             None => self.last_local.clone().map(Retry::Local),
         };
         self.error = Some(detail.into());
@@ -735,7 +736,7 @@ impl Player {
             }
         }
         let start = if crate::prefs::get().resume { next.resume_secs() } else { 0. };
-        self.play_jellyfin(next, start, window, cx);
+        self.play_jellyfin(next, None, start, window, cx);
         true
     }
 }

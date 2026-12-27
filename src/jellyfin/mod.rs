@@ -531,9 +531,9 @@ impl Client {
     /// The first read of a file on the server's disk takes 5 to 6 s (measured);
     /// once these areas have been read, mpv starts in 0.1 to 0.4 s. The three areas are
     /// requested at the same time. Blocking: call in the background.
-    /// `stop`: gives up as soon as it is set.
-    pub fn warm_up(&self, item: &Item, at: f64, stop: &AtomicBool) {
-        let Some(src) = item.media_sources.first() else { return };
+    /// `source`: version to read (see `Item::source`); `stop`: gives up as soon as it is set.
+    pub fn warm_up(&self, item: &Item, source: Option<&str>, at: f64, stop: &AtomicBool) {
+        let Some(src) = item.source(source) else { return };
         let Some(size) = src.size.filter(|s| *s > 0) else { return };
         let dur = item.runtime_secs().unwrap_or(0.);
         let pos = if dur > 0. { (size as f64 * (at / dur).clamp(0., 1.)) as u64 } else { 0 };

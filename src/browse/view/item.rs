@@ -6,10 +6,10 @@ use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, Window,
 use super::{PAD_BOTTOM, PAD_X, Shape, cover, discreet, fmt_runtime, left_text, secondary, section_title};
 use crate::browse::{Browser, Page};
 use crate::icons::Icon;
-use crate::jellyfin::{Item, MediaStream};
+use crate::jellyfin::{Item, MediaSource, MediaStream, version_labels};
 use crate::ui::format::fmt_time;
 use crate::ui::theme::{LINE, S1, S2, WARN, accent, c};
-use crate::ui::widgets::{Btn, button, icon, progress, seen_badge, tag};
+use crate::ui::widgets::{Btn, button, chip, icon, progress, seen_badge, tag};
 
 /// Top of the poster and of the information (below the back button).
 const HEADER_TOP: f32 = 76.;
@@ -185,7 +185,12 @@ impl Browser {
     // ------------------------------------------------------------ film / episode
 
     pub(super) fn detail_page(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Page::Detail { item, similar }) = self.stack.last() else { return div().into_any_element() };
+        let Some(Page::Detail { item, version, similar }) = self.stack.last() else {
+            return div().into_any_element();
+        };
+        let source = item.source(version.as_deref());
+        let id = source.map(|s| s.id.clone());
+        let (va, vb, vb2) = (id.clone(), id.clone(), id);
         let resume = item.resume_secs();
         let (a, b, b2, cl) = (item.clone(), item.clone(), item.clone(), item.clone());
         let played = item.played();
@@ -216,17 +221,20 @@ impl Browser {
             .when(resume > 5., |d| {
                 d.child(
                     button("resume", Btn::Primary, Some(Icon::Play), format!("Reprendre à {}", fmt_time(resume)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.play(a.clone(), resume, cx))),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.play_version(a.clone(), va.clone(), resume, cx)),
+                        ),
                 )
                 .child(
                     button("restart", Btn::Secondary, None, "Depuis le début")
-                        .on_click(cx.listener(move |this, _, _, cx| this.play(b.clone(), 0., cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.play_version(b.clone(), vb.clone(), 0., cx))),
                 )
             })
             .when(resume <= 5., |d| {
                 d.child(
-                    button("play", Btn::Primary, Some(Icon::Play), "Lire")
-                        .on_click(cx.listener(move |this, _, _, cx| this.play(b2.clone(), 0., cx))),
+                    button("play", Btn::Primary, Some(Icon::Play), "Lire").on_click(
+                        cx.listener(move |this, _, _, cx| this.play_version(b2.clone(), vb2.clone(), 0., cx)),
+                    ),
                 )
             })
             .child(
@@ -246,8 +254,9 @@ impl Browser {
                     .child(div().w(px(290.)).child(progress(item.progress().unwrap_or(0.), white().opacity(0.25))))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(secondary()).child(t))
             }))
+            .children(self.version_choice(item, source, cx))
             .child(div().mt_4().h(px(1.)).bg(c(LINE)))
-            .child(div().mt_4().child(self.tech_info(item)));
+            .children(source.map(|s| div().mt_4().child(self.tech_info(s))));
 
         let page = div()
             .id("detail")
@@ -259,9 +268,35 @@ impl Browser {
         self.scrolling(page, cx)
     }
 
-    /// "Informations techniques": video, audio and subtitle tracks, file.
-    fn tech_info(&self, item: &Item) -> Div {
-        let Some(src) = item.media_sources.first() else { return div() };
+    /// "Version": the files of an item that has several, the one shown and played highlighted.
+    fn version_choice(&self, item: &Item, current: Option<&MediaSource>, cx: &mut Context<Self>) -> Option<Div> {
+        if !item.is_playable() || item.media_sources.len() < 2 {
+            return None;
+        }
+        let labels = version_labels(&item.media_sources);
+        let chips = item.media_sources.iter().zip(labels).enumerate().map(|(i, (s, label))| {
+            let id = s.id.clone();
+            chip(SharedString::from(format!("version-{i}")), None, label, current.is_some_and(|c| c.id == s.id))
+                // (the name may be a whole file name)
+                .max_w(px(420.))
+                .truncate()
+                .on_click(cx.listener(move |this, _, _, cx| this.select_version(id.clone(), cx)))
+        });
+        Some(
+            div()
+                .mt_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(discreet()).child("Version"),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(chips)),
+        )
+    }
+
+    /// "Informations techniques" of a file: video, audio and subtitle tracks, file.
+    fn tech_info(&self, src: &MediaSource) -> Div {
         let mut rows: Vec<(String, Vec<String>)> = Vec::new();
         if let Some(v) = src.media_streams.iter().find(|s| s.kind == "Video") {
             rows.push(("Vidéo".into(), vec![video_line(v)]));

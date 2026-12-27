@@ -293,7 +293,7 @@ impl Player {
     pub(super) fn retry_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         match self.retry.take() {
-            Some(Retry::Jellyfin(item, start)) => self.play_jellyfin(*item, start, window, cx),
+            Some(Retry::Jellyfin(item, source, start)) => self.play_jellyfin(*item, source, start, window, cx),
             Some(Retry::Local(source)) => self.load(&source, window, cx),
             None => {}
         }

@@ -367,8 +367,8 @@ fun Player(screen: PlayerScreen) {
         runCatching { p.client.reportStart(p.report(mpv)) }
     }
 
-    /** Opens an item: its record, the stream, then the extras (segments, next episode). */
-    fun play(itemId: String, start: Double?) {
+    /** Opens an item (its version `sourceId`): its record, the stream, then the extras (segments, next episode). */
+    fun play(itemId: String, start: Double?, sourceId: String? = null) {
         val previous = playback
         val ending = previous?.stream?.let { previous.report(mpv, finished = mpv.ended) }
         App.scope.launch {
@@ -379,7 +379,7 @@ fun Player(screen: PlayerScreen) {
             val client = App.client
             attempt({ error = it }) {
                 val item = client.item(itemId)
-                val source = item.mediaSources.firstOrNull()
+                val source = item.source(sourceId)
                 if (source == null) {
                     error = "aucun fichier lisible pour cet élément"
                     return@attempt
@@ -388,7 +388,9 @@ fun Player(screen: PlayerScreen) {
                 playback = p
                 val wish = p.defaults()
                 open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, wish.audio, null, wish)
-                launch { runCatching { p.segments = client.mediaSegments(item.id) } }
+                // (a version is an item of its own for the server: its cut has its own timings)
+                val timed = if (item.mediaSources.size > 1) source.id else item.id
+                launch { runCatching { p.segments = client.mediaSegments(timed) } }
                 if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
             }
         }
@@ -426,7 +428,7 @@ fun Player(screen: PlayerScreen) {
         mpv.applySound(App.sound, formats)
         // (once: the next episodes keep the speed chosen in the menu)
         mpv.setSpeed(App.prefs.speed)
-        play(screen.itemId, screen.start)
+        play(screen.itemId, screen.start, screen.sourceId)
     }
 
     // the screen stays on during playback; the final position is sent when leaving

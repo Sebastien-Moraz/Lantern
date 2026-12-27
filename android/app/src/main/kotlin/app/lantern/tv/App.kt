@@ -82,6 +82,8 @@ class LibraryScreen(val library: Item) : Screen() {
 
 class DetailScreen(val itemId: String) : Screen() {
     var item by mutableStateOf<Item?>(null)
+    /** Version picked by hand (id of its `MediaSource`); `null`: the first one. */
+    var sourceId by mutableStateOf<String?>(null)
     var error by mutableStateOf<String?>(null)
     var seasons by mutableStateOf<List<Item>>(emptyList())
     var season by mutableStateOf<String?>(null)
@@ -153,8 +155,11 @@ data class Prefs(
     val lastLibraryId: String? = null,
 )
 
-/** `start`: position in seconds; `null` resumes where the user stopped (if the settings say so). */
-class PlayerScreen(val itemId: String, val start: Double?) : Screen()
+/**
+ * `start`: position in seconds; `null` resumes where the user stopped (if the settings say so).
+ * `sourceId`: version to play (see `Item.source`).
+ */
+class PlayerScreen(val itemId: String, val start: Double?, val sourceId: String? = null) : Screen()
 
 /** Rows of the home page. */
 class HomeRow(val key: String, val title: String, val items: List<Item>, val landscape: Boolean)

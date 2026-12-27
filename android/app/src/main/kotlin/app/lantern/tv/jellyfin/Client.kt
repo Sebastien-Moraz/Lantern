@@ -406,10 +406,10 @@ class Client(val session: Session) {
      * Makes the server read, ahead of time, the parts of the file mpv needs to start: the
      * first read of a file on the server's disk takes seconds. The three ranges are read at
      * the same time and thrown away. Cancelling the coroutine stops the reads at once;
-     * errors are ignored.
+     * errors are ignored. `sourceId`: version to read (see `Item.source`).
      */
-    suspend fun warmUp(item: Item, at: Double) {
-        val source = item.mediaSources.firstOrNull() ?: return
+    suspend fun warmUp(item: Item, at: Double, sourceId: String? = null) {
+        val source = item.source(sourceId) ?: return
         val size = source.size?.takeIf { it > 0 } ?: return
         val target = url("/Videos/${item.id}/stream?static=true&mediaSourceId=${source.id}").toHttpUrlOrNull() ?: return
         coroutineScope {

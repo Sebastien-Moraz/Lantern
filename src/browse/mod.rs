@@ -31,8 +31,9 @@ fn replace_block(items: &mut [Item], start: usize, fresh: Vec<Item>) -> bool {
 }
 
 pub enum BrowseEvent {
-    /// Play `item` starting at `start` seconds.
-    Play { item: Box<Item>, start: f64 },
+    /// Play `item` starting at `start` seconds. `source`: id of the version to play (its
+    /// first one when `None`).
+    Play { item: Box<Item>, source: Option<String>, start: f64 },
     /// Command of another Jellyfin client (remote control).
     Remote(crate::jellyfin::live::RemoteCommand),
     /// Play a local file or a URL ("Local files" page).
@@ -123,6 +124,8 @@ enum Page {
     },
     Detail {
         item: Item,
+        /// Version picked by hand (id of its `MediaSource`); `None`: the first one.
+        version: Option<String>,
         similar: Vec<Item>,
     },
     /// An actor or a director; `items`: `None` while loading.
@@ -153,7 +156,7 @@ pub struct Browser {
     nav_gen: u64,
     search: Entity<TextField>,
     images: ImageCache,
-    /// Items whose file has already been "warmed up" on the server (`warm`).
+    /// Items (or picked versions) whose file has already been "warmed up" on the server (`warm`).
     warmed: std::collections::HashSet<String>,
     /// The warm-up under way and what stops it.
     warming: Option<(String, Arc<AtomicBool>)>,
@@ -1034,7 +1037,7 @@ impl Browser {
 
     fn open_detail(&mut self, item: Item, cx: &mut Context<Self>) {
         let id = item.id.clone();
-        self.push(Page::Detail { item, similar: Vec::new() }, cx);
+        self.push(Page::Detail { item, version: None, similar: Vec::new() }, cx);
         self.load_similar(id.clone(), cx);
         self.fetch(
             true,
@@ -1042,12 +1045,31 @@ impl Browser {
             move |c| c.item(&id),
             |this, r, cx| {
                 if let (Ok(full), Some(Page::Detail { item, .. })) = (r, this.stack.last_mut()) {
-                    let (resume, warm) = (full.resume_secs(), full.clone());
                     *item = full;
-                    this.warm(warm.id.clone(), resume, Some(warm), cx);
+                    this.warm_detail(cx);
                 }
             },
         );
+    }
+
+    /// Another version was picked on the page of a film or an episode.
+    fn select_version(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(Page::Detail { item, version, .. }) = self.stack.last_mut() else { return };
+        if item.source(version.as_deref()).is_some_and(|s| s.id == id) {
+            return;
+        }
+        *version = Some(id);
+        // (the file of the version left is no longer needed)
+        self.stop_warming();
+        self.warm_detail(cx);
+        cx.notify();
+    }
+
+    /// Warms up the version shown on the page of a film or an episode.
+    fn warm_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(Page::Detail { item, version, .. }) = self.stack.last() else { return };
+        let (item, version) = (item.clone(), version.clone());
+        self.warm(item.id.clone(), version, item.resume_secs(), Some(item), cx);
     }
 
     /// Similar titles of the page just opened (apart: the page does not wait for them).
@@ -1083,16 +1105,17 @@ impl Browser {
     }
 
     /// Prepares playback: makes the server read the parts of the file needed at startup
-    /// (see `Client::warm_up`), only once per item.
-    fn warm(&mut self, id: String, at: f64, full: Option<Item>, cx: &mut Context<Self>) {
+    /// (see `Client::warm_up`), only once per item and `version` picked.
+    fn warm(&mut self, id: String, version: Option<String>, at: f64, full: Option<Item>, cx: &mut Context<Self>) {
         let Some(client) = self.client() else { return };
-        if !self.warmed.insert(id.clone()) {
+        let key = version.clone().unwrap_or_else(|| id.clone());
+        if !self.warmed.insert(key.clone()) {
             return;
         }
         // one at a time: each reads tens of megabytes
         self.stop_warming();
         let stop = Arc::new(AtomicBool::new(false));
-        self.warming = Some((id.clone(), stop.clone()));
+        self.warming = Some((key, stop.clone()));
         cx.background_executor()
             .spawn(async move {
                 let item = match full {
@@ -1102,7 +1125,7 @@ impl Browser {
                         Err(_) => return,
                     },
                 };
-                client.warm_up(&item, at, &stop);
+                client.warm_up(&item, version.as_deref(), at, &stop);
             })
             .detach();
     }
@@ -1137,7 +1160,7 @@ impl Browser {
             cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.hovered.as_deref() == Some(id.as_str()) {
-                    this.warm(id, at, None, cx);
+                    this.warm(id, None, at, None, cx);
                 }
             });
         })
@@ -1197,9 +1220,14 @@ impl Browser {
     }
 
     fn play(&mut self, item: Item, start: f64, cx: &mut Context<Self>) {
+        self.play_version(item, None, start, cx);
+    }
+
+    /// Plays the version `source` of `item` (its first one when `None`).
+    fn play_version(&mut self, item: Item, source: Option<String>, start: f64, cx: &mut Context<Self>) {
         // (what it reads is needed now: leaving the card must not stop it)
         self.warming = None;
-        cx.emit(BrowseEvent::Play { item: Box::new(item), start });
+        cx.emit(BrowseEvent::Play { item: Box::new(item), source, start });
     }
 
     fn set_played(&mut self, item: &Item, played: bool, cx: &mut Context<Self>) {

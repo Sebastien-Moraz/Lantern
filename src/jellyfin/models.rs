@@ -84,6 +84,8 @@ pub struct MediaStream {
 #[serde(rename_all = "PascalCase", default)]
 pub struct MediaSource {
     pub id: String,
+    /// Name of the version ("4K", "Director's Cut"…, or the file name).
+    pub name: Option<String>,
     pub container: Option<String>,
     pub size: Option<u64>,
     pub bitrate: Option<u64>,
@@ -103,6 +105,44 @@ impl MediaSource {
         let v = self.video()?;
         Some(resolution_label(v.width.unwrap_or(0), v.height.unwrap_or(0)))
     }
+
+    /// "4K HEVC · 55,3 Go": what is known among resolution, codec and size.
+    fn summary(&self) -> String {
+        let known = self.video().is_some_and(|v| v.width.or(v.height).is_some_and(|n| n > 0));
+        let resolution = self.resolution_label().filter(|_| known);
+        let codec = self.video().and_then(|v| v.codec.as_ref()).map(|c| c.to_uppercase());
+        let video = [resolution, codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let size = self.size.filter(|s| *s > 0).map(|s| format!("{:.1} Go", s as f64 / 1e9).replace('.', ","));
+        [Some(video), size].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Label of each version of an item: its name, otherwise what is known of the file. Versions
+/// that would read the same are told apart by their file, then by a number.
+pub fn version_labels(sources: &[MediaSource]) -> Vec<String> {
+    let repeated = |labels: &[String], l: &String| labels.iter().filter(|o| *o == l).count() > 1;
+    let name = |s: &MediaSource| s.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let short: Vec<String> = sources
+        .iter()
+        .map(|s| name(s).or(Some(s.summary()).filter(|t| !t.is_empty())).unwrap_or_else(|| "Version".into()))
+        .collect();
+    let detailed: Vec<String> = sources
+        .iter()
+        .zip(&short)
+        .map(|(s, label)| {
+            let summary = s.summary();
+            if repeated(&short, label) && !summary.is_empty() && summary != *label {
+                format!("{label} · {summary}")
+            } else {
+                label.clone()
+            }
+        })
+        .collect();
+    detailed
+        .iter()
+        .enumerate()
+        .map(|(i, l)| if repeated(&detailed, l) { format!("{l} ({})", i + 1) } else { l.clone() })
+        .collect()
 }
 
 /// Common name of a resolution (from the width: wide films have a reduced height).
@@ -292,6 +332,11 @@ pub struct Item {
 }
 
 impl Item {
+    /// Version (file) `id` of the item; the first one without `id`, or if it is gone.
+    pub fn source(&self, id: Option<&str>) -> Option<&MediaSource> {
+        id.and_then(|id| self.media_sources.iter().find(|s| s.id == id)).or_else(|| self.media_sources.first())
+    }
+
     /// Who the page of the item shows: the actors, then the directors, each only once.
     pub fn cast(&self) -> Vec<&Person> {
         let actors = self.people.iter().filter(|p| matches!(p.kind.as_str(), "Actor" | "GuestStar")).take(20);
@@ -476,6 +521,62 @@ mod tests {
         let people = [("d", "Director"), ("a", "Actor"), ("w", "Writer"), ("g", "GuestStar"), ("a", "Director")];
         let item = Item { people: people.iter().map(|(i, k)| person(i, k)).collect(), ..Default::default() };
         assert_eq!(item.cast().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a", "g", "d"]);
+    }
+
+    fn version(id: &str, name: Option<&str>, width: u32, size: u64) -> MediaSource {
+        MediaSource {
+            id: id.into(),
+            name: name.map(Into::into),
+            size: Some(size),
+            media_streams: vec![MediaStream {
+                kind: "Video".into(),
+                codec: Some("hevc".into()),
+                width: Some(width),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn version_name_is_read_from_the_server() {
+        let s: MediaSource = serde_json::from_str(r#"{"Id":"a","Name":"Director's Cut"}"#).unwrap();
+        assert_eq!(s.name.as_deref(), Some("Director's Cut"));
+        assert_eq!(serde_json::from_str::<MediaSource>(r#"{"Id":"a","Name":null}"#).unwrap().name, None);
+    }
+
+    #[test]
+    fn versions_are_labelled_by_name_or_by_file() {
+        let sources = [
+            version("a", Some("Director's Cut"), 3840, 55_300_000_000),
+            version("b", None, 1920, 8_000_000_000),
+            version("c", Some("  "), 1280, 0),
+            MediaSource::default(),
+        ];
+        assert_eq!(version_labels(&sources), ["Director's Cut", "1080p HEVC · 8,0 Go", "720p HEVC", "Version"]);
+    }
+
+    #[test]
+    fn versions_with_the_same_name_are_told_apart() {
+        let film = Some("Film");
+        let sources = [version("a", film, 3840, 50_000_000_000), version("b", film, 1920, 8_000_000_000)];
+        assert_eq!(version_labels(&sources), ["Film · 4K HEVC · 50,0 Go", "Film · 1080p HEVC · 8,0 Go"]);
+        let same = [version("a", film, 1920, 0), version("b", film, 1920, 0), version("c", Some("VO"), 1920, 0)];
+        assert_eq!(version_labels(&same), ["Film · 1080p HEVC (1)", "Film · 1080p HEVC (2)", "VO"]);
+        assert_eq!(version_labels(&[MediaSource::default(), MediaSource::default()]), ["Version (1)", "Version (2)"]);
+    }
+
+    #[test]
+    fn source_is_found_by_id_otherwise_the_first_one() {
+        let item = Item {
+            media_sources: vec![version("a", None, 3840, 1), version("b", None, 1920, 1)],
+            ..Default::default()
+        };
+        let id = |wanted| item.source(wanted).map(|s| s.id.as_str());
+        assert_eq!(id(Some("b")), Some("b"));
+        assert_eq!(id(None), Some("a"));
+        assert_eq!(id(Some("gone")), Some("a"));
+        assert!(Item::default().source(Some("a")).is_none());
     }
 
     #[test]

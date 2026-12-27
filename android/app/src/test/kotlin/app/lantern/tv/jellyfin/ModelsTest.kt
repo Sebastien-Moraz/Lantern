@@ -142,6 +142,48 @@ class ModelsTest {
         assertTrue(techRows(MediaSource()).isEmpty())
     }
 
+    private fun version(id: String, name: String?, width: Int, size: Long) =
+        MediaSource(id = id, name = name, size = size, mediaStreams = listOf(MediaStream(kind = "Video", codec = "hevc", width = width)))
+
+    @Test
+    fun `the name of a version is read from the server`() {
+        assertEquals("Director's Cut", JSON.decodeFromString<MediaSource>("""{"Id":"a","Name":"Director's Cut"}""").name)
+        assertNull(JSON.decodeFromString<MediaSource>("""{"Id":"a","Name":null}""").name)
+    }
+
+    @Test
+    fun `versions are labelled by name, or by file`() {
+        val sources = listOf(
+            version("a", "Director's Cut", 3840, 55_300_000_000),
+            version("b", null, 1920, 8_000_000_000),
+            version("c", "  ", 1280, 0),
+            MediaSource(),
+        )
+        assertEquals(listOf("Director's Cut", "1080p HEVC · 8,0 Go", "720p HEVC", "Version"), versionLabels(sources))
+    }
+
+    @Test
+    fun `versions with the same name are told apart`() {
+        assertEquals(
+            listOf("Film · 4K HEVC · 50,0 Go", "Film · 1080p HEVC · 8,0 Go"),
+            versionLabels(listOf(version("a", "Film", 3840, 50_000_000_000), version("b", "Film", 1920, 8_000_000_000))),
+        )
+        assertEquals(
+            listOf("Film · 1080p HEVC (1)", "Film · 1080p HEVC (2)", "VO"),
+            versionLabels(listOf(version("a", "Film", 1920, 0), version("b", "Film", 1920, 0), version("c", "VO", 1920, 0))),
+        )
+        assertEquals(listOf("Version (1)", "Version (2)"), versionLabels(listOf(MediaSource(), MediaSource())))
+    }
+
+    @Test
+    fun `a version is found by id, otherwise the first one`() {
+        val item = Item(mediaSources = listOf(version("a", null, 3840, 1), version("b", null, 1920, 1)))
+        assertEquals("b", item.source("b")?.id)
+        assertEquals("a", item.source(null)?.id)
+        assertEquals("a", item.source("gone")?.id)
+        assertNull(Item().source("a"))
+    }
+
     @Test
     fun `server addresses`() {
         assertEquals("http://192.168.1.10:8096", normalizeServer(" 192.168.1.10:8096/ "))
