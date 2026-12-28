@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "lantern"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "env_logger",
  "flate2",
