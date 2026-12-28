@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.1.2.0",
+        "changelog": "Security hardening: linear-time ASS subtitle parsing, bounded ffmpeg extraction and protocol whitelist, request concurrency/rate limiting, and cooperative SQLite query cancellation.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Sebastien-Moraz/Lantern/releases/download/v0.6.0/Lantern.Server-1.1.2.zip",
+        "checksum": "2c7b573a131a0097b5a98ae6fe4a70e5",
+        "timestamp": "2026-12-28T18:04:39Z"
+      },
+      {
         "version": "1.1.1.0",
         "changelog": "Skip permanently unreadable subtitle tracks on subsequent runs instead of re-extracting them every night; transient disk, network and timeout errors still retry.",
         "targetAbi": "12.4.0.0",
