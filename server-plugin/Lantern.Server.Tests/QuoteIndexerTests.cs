@@ -113,8 +113,8 @@ public sealed class QuoteIndexerTests : IDisposable
     [Fact]
     public async Task FallsBackAndRetriesTheBestTrackLater()
     {
-        Extract(0, 1).ThrowsAsync(new TracksRefusedException("no decoder"));
-        Extract(0).ThrowsAsync(new TracksRefusedException("no decoder"));
+        Extract(0, 1).ThrowsAsync(new InvalidDataException("no decoder"));
+        Extract(0).ThrowsAsync(new InvalidDataException("no decoder"));
         Extract(1).Returns([_english]);
         Assert.Equal(IndexOutcome.Indexed, await Run());
         Assert.Equal("eng", _index.GetState(_movie.Id)!.Value.Language);

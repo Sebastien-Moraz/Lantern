@@ -111,7 +111,7 @@ public sealed class BackgroundProcessTests : IDisposable
 
         await cancelled.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
-        await Until(() => !Directory.Exists("/proc/" + id));
+        Assert.False(Directory.Exists("/proc/" + id)); // already gone, not just killed
     }
 
     [Fact]

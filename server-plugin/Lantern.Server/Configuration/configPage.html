@@ -25,11 +25,14 @@
                            label="Maximum read rate (MB/s)" />
                     <div class="fieldDescription">Keeps the disks available while indexing. 0 for no limit. Linux servers only.</div>
                 </div>
-                <div class="checkboxContainer">
+                <div class="checkboxContainer checkboxContainer-withDescription">
                     <label>
                         <input is="emby-checkbox" type="checkbox" id="LanternPausePlayback" />
                         <span>Pause indexing while someone is playing something</span>
                     </label>
+                    <div class="fieldDescription checkboxFieldDescription">
+                        Linux servers pause at once, even in the middle of a file. Others finish the current file first.
+                    </div>
                 </div>
                 <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
             </form>

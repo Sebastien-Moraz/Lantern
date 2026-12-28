@@ -29,6 +29,7 @@ internal static class BackgroundProcess
         "ionice -c 3 -p $$ >/dev/null 2>&1; command -v nice >/dev/null 2>&1 && exec nice -n 39 \"$0\" \"$@\"; exec \"$0\" \"$@\"";
 
     private static readonly TimeSpan _tick = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan _killWait = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan _playbackCheck = TimeSpan.FromSeconds(1);
 
     public static ProcessStartInfo StartInfo(string command, IEnumerable<string> arguments, bool useShell)
@@ -71,6 +72,9 @@ internal static class BackgroundProcess
             if (!process.HasExited)
             {
                 process.Kill(entireProcessTree: true); // also ends a suspended process
+
+                // It must be gone before the caller deletes its files. Bounded: a stuck disk can delay it
+                await Task.WhenAny(process.WaitForExitAsync(CancellationToken.None), Task.Delay(_killWait, CancellationToken.None)).ConfigureAwait(false);
             }
         }
     }

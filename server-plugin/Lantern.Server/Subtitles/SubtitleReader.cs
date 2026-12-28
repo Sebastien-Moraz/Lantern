@@ -13,16 +13,15 @@ public interface ISubtitleReader
     /// Extracts embedded tracks with ffmpeg, which reads the whole file: once, however many tracks.
     /// The result has one list of lines per requested track, in the same order.
     /// </summary>
-    /// <exception cref="TracksRefusedException">ffmpeg cannot read one of the tracks.</exception>
+    /// <exception cref="InvalidDataException">
+    /// ffmpeg failed. One bad track is enough, and the lines of the others may then be incomplete.
+    /// </exception>
     Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(
         string mediaPath,
         IReadOnlyList<int> streamIndexes,
         ExtractionLimits limits,
         CancellationToken cancellationToken);
 }
-
-/// <summary>ffmpeg gave up without a single line. One bad track is enough: the others may be fine.</summary>
-public sealed class TracksRefusedException(string message) : Exception(message);
 
 public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor playback, ILogger<SubtitleReader> logger) : ISubtitleReader
 {
@@ -55,10 +54,7 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
             if (exitCode != 0)
             {
                 var message = errors.Trim();
-                message = $"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}";
-                throw outputs.Any(output => new FileInfo(output) is { Exists: true, Length: > 0 })
-                    ? new InvalidDataException(message)
-                    : new TracksRefusedException(message);
+                throw new InvalidDataException($"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}");
             }
 
             var tracks = new List<IReadOnlyList<SubtitleCue>>();

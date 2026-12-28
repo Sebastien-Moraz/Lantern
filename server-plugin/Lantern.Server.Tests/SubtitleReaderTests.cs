@@ -1,6 +1,13 @@
 using System.Diagnostics;
+using Lantern.Server.Quotes;
 using Lantern.Server.Subtitles;
+using MediaBrowser.Controller.Configuration;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.IO;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Model.Configuration;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 
@@ -44,7 +51,7 @@ public sealed class SubtitleReaderTests : IDisposable
         var cue = new SubtitleCue(10000000, 25000000, "Je suis ton père");
         var tracks = await Reader("ffmpeg").ExtractAsync(video, [3, 2, 1], _limits, CancellationToken.None);
         Assert.Equal([[cue], [], [cue]], tracks);
-        await Assert.ThrowsAsync<TracksRefusedException>(
+        await Assert.ThrowsAsync<InvalidDataException>(
             () => Reader("ffmpeg").ExtractAsync(video, [1, 7], _limits, CancellationToken.None));
     }
 
@@ -72,12 +79,74 @@ public sealed class SubtitleReaderTests : IDisposable
     }
 
     [Fact]
-    public async Task TellsADamagedVideoFromARefusedTrack()
+    public async Task IndexesTheGoodTrackWhenAnotherMakesFfmpegFail()
     {
-        var damaged = Reader(_folder.Script("for a in \"$@\"; do :; done; echo line > \"${a#file:}\"; echo broken >&2; exit 1"));
-        var error = await Assert.ThrowsAsync<InvalidDataException>(
-            () => damaged.ExtractAsync("/x", [0, 1], _limits, CancellationToken.None));
-        Assert.Contains("broken", error.Message, StringComparison.Ordinal);
+        // Fails after writing the first output when it is given two tracks
+        var log = Path.Combine(_folder.Path, "log");
+        var reader = Reader(_folder.Script($$"""
+            echo run >> '{{log}}'
+            maps=0; first=
+            for a in "$@"; do
+              [ "$a" = -map ] && maps=$((maps + 1))
+              [ "$last" = srt ] && [ -z "$first" ] && first=${a#file:}
+              last=$a
+            done
+            printf '1\n00:00:01,000 --> 00:00:02,000\nBonjour\n' > "$first"
+            [ $maps = 1 ] || { echo 'Decode error rate 1 exceeds maximum' >&2; exit 69; }
+            """));
+        await IndexTwoTracks(reader, Path.Combine(_folder.Path, "film.mkv"));
+        Assert.Equal(2, File.ReadAllLines(log).Length);
+    }
+
+    [FfmpegFact]
+    public async Task IndexesTheGoodTrackNextToOneThatIsNotUtf8()
+    {
+        var french = Path.Combine(_folder.Path, "fr.srt");
+        var russian = Path.Combine(_folder.Path, "ru.srt");
+        var video = Path.Combine(_folder.Path, "film.mkv");
+        await File.WriteAllTextAsync(french, "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n");
+        await File.WriteAllBytesAsync(
+            russian,
+            [.. "1\n00:00:01,000 --> 00:00:02,000\n"u8, 0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, (byte)'\n']); // Windows-1251
+        string[] arguments = ["-v", "error", "-i", french, "-i", russian, "-map", "0", "-map", "1", "-c", "copy", video];
+        using (var process = Process.Start("ffmpeg", arguments))
+        {
+            await process.WaitForExitAsync();
+            Assert.Equal(0, process.ExitCode);
+        }
+
+        var reader = Reader("ffmpeg");
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ExtractAsync(video, [0, 1], _limits, CancellationToken.None));
+        await IndexTwoTracks(reader, video);
+    }
+
+    /// <summary>Indexes a video whose French track is good, and checks that the next run leaves it alone.</summary>
+    private async Task IndexTwoTracks(SubtitleReader reader, string video)
+    {
+        if (!File.Exists(video))
+        {
+            await File.WriteAllTextAsync(video, string.Empty);
+        }
+
+        var movie = new Movie { Id = Guid.NewGuid(), Path = video, DateModified = new DateTime(2024, 1, 1) };
+        var sources = Substitute.For<IMediaSourceManager>();
+        sources.GetMediaStreams(movie.Id).Returns(
+        [
+            new MediaStream { Type = MediaStreamType.Subtitle, Index = 0, Codec = "subrip", Language = "fre" },
+            new MediaStream { Type = MediaStreamType.Subtitle, Index = 1, Codec = "subrip", Language = "rus" },
+        ]);
+        var paths = Substitute.For<IPathManager>();
+        paths.GetSubtitlePath(default!, default, default!).ReturnsForAnyArgs((string?)null);
+        var configuration = Substitute.For<IServerConfigurationManager>();
+        configuration.Configuration.Returns(new ServerConfiguration());
+        var index = new QuoteIndex(Path.Combine(_folder.Path, "quotes.db"));
+        var indexer = new QuoteIndexer(
+            index, reader, new SubtitleCache(paths), new FakePlayback().Monitor, sources, configuration, NullLogger<QuoteIndexer>.Instance);
+
+        Assert.Equal(IndexOutcome.Indexed, await indexer.IndexAsync(movie, CancellationToken.None));
+        Assert.Equal("fre", index.GetState(movie.Id)!.Value.Language);
+        Assert.Single(index.Search("bonjour", 5, _ => true, CancellationToken.None));
+        Assert.Equal(IndexOutcome.Unchanged, await indexer.IndexAsync(movie, CancellationToken.None));
     }
 
     [Fact]

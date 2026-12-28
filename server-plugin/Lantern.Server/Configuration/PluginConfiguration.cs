@@ -22,6 +22,9 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public int MaxReadRateMegabytes { get; set; } = 30;
 
-    /// <summary>Whether indexing waits while someone is playing something on the server.</summary>
+    /// <summary>
+    /// Whether indexing waits while someone is playing something on the server. On Linux this also
+    /// suspends the extraction in progress; elsewhere it only applies between two items.
+    /// </summary>
     public bool PauseDuringPlayback { get; set; } = true;
 }

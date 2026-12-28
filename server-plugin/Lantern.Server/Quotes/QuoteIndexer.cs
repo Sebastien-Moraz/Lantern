@@ -166,16 +166,17 @@ public sealed class QuoteIndexer(
                 return cached;
             }
 
-            // Kept even when it fails: a video that is too slow or damaged is not read again
+            // Kept even when it fails: a video that is too slow is not read again
             _extraction ??= ExtractAsync(candidates, cancellationToken);
             try
             {
                 var tracks = await _extraction.ConfigureAwait(false);
                 return tracks[Array.IndexOf(candidates, track)];
             }
-            catch (TracksRefusedException) when (candidates.Length > 1)
+            catch (InvalidDataException) when (candidates.Length > 1)
             {
-                // ffmpeg stops at once when it does not support one of the tracks: find the good ones
+                // One bad track (no decoder, text that is not UTF-8…) makes the whole run fail, and what
+                // it wrote for the others may be cut short: read them one by one, up to the first good one
                 return (await ExtractAsync([track], cancellationToken).ConfigureAwait(false))[0];
             }
         }
