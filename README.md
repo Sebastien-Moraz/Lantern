@@ -10,7 +10,7 @@ L'interface est disponible en français et en anglais. L'application pour ordina
 ## Ce que Lantern sait faire
 
 **Catalogue**
-- Accueil avec « Reprendre », « À suivre » et « Favoris », bibliothèques, playlists, collections et recherche (titres, acteurs, réalisateurs).
+- Accueil avec « Reprendre », « À suivre » et « Favoris », bibliothèques, playlists, collections et recherche (titres, acteurs, réalisateurs, ainsi que répliques de sous-titres avec lecture directe au bon passage via le plugin serveur `Lantern.Server`).
 - Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, avec panneau « Filtres » unifié (non vus, favoris, 4K, HDR, note minimale, décennie/année et multi-genres).
 - Fiches des films et des séries : choix de version, actions par épisode, favoris, sagas/collections, distribution, titres similaires, bande-annonce, informations techniques.
 - Page d'un acteur, avec tous ses titres présents sur le serveur.
@@ -23,7 +23,7 @@ L'interface est disponible en français et en anglais. L'application pour ordina
 - Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
 - Choix de la langue et des sous-titres (français, anglais, japonais, espagnol, allemand, italien, portugais, coréen, originale ; incrustation serveur des sous-titres image en transcodage), réglages du son (dialogues, mode nuit, normalisation, passthrough HDMI, vitesse, volume).
 - Aperçus et chapitres sur la barre de progression, saut des génériques, écran « Épisode suivant » avec compte à rebours.
-- **SyncPlay** : regarder ensemble dans un groupe synchronisé entre appareils.
+- **SyncPlay** : regarder ensemble dans un groupe synchronisé entre appareils (avec événements de groupe et réactions rapides lorsque le plugin serveur `Lantern.Server` est installé).
 - Pilotage à distance depuis Jellyfin Web ou l'application mobile : lancer un titre, pause, avance, arrêt, épisode suivant.
 - Sur ordinateur : téléchargement et lecture hors-ligne (avec synchronisation de la progression au retour en ligne), agrandissement de l'image par shaders (Anime4K, FSRCNNX) réglable par catégorie, aide et personnalisation des raccourcis clavier.
 
@@ -85,6 +85,62 @@ Sans cette première étape, l'APK fonctionne normalement mais le son reste déc
 Même avec les bibliothèques FFmpeg embarquées, le passthrough HDMI est désactivé par défaut (à activer
 dans *Réglages → Son* si le volume est géré par la TV ou l'ampli).
 
+#### Signature de l'APK (release publique)
+
+Par défaut, `assembleRelease` utilise la clé debug locale pour le sideloading personnel. Pour
+produire un APK distribuable avec une clé stable entre machines et mises à jour, crée un keystore
+(hors du dépôt) puis configure soit `android/keystore.properties` (ignoré par git) :
+
+```properties
+storeFile=/chemin/vers/lantern-release.jks
+storePassword=...
+keyAlias=lantern
+keyPassword=...
+```
+
+soit les variables d'environnement `LANTERN_KEYSTORE_FILE`, `LANTERN_KEYSTORE_PASSWORD`,
+`LANTERN_KEY_ALIAS` et `LANTERN_KEY_PASSWORD`.
+
+### Plugin serveur Jellyfin (`Lantern.Server`)
+
+Optionnel. Il débloque la recherche par répliques (indexation des sous-titres de la bibliothèque) et
+les événements/réactions SyncPlay (« qui a mis en pause ? », réactions rapides).
+
+#### Depuis le tableau de bord Jellyfin
+
+Le plugin demande Jellyfin 12.4 ou plus récent.
+
+1. Dans **Tableau de bord → Plugins → Gérer les dépôts** (*Repositories*), ajoute ce dépôt :
+
+   ```
+   https://raw.githubusercontent.com/Sebastien-Moraz/Lantern/master/manifest.json
+   ```
+
+2. Installe **Lantern** depuis le catalogue, puis redémarre Jellyfin.
+
+Jellyfin installe ensuite les nouvelles versions lui-même ; elles prennent effet au redémarrage suivant.
+
+Le serveur Jellyfin télécharge sans s'identifier : le dépôt GitHub et ses releases doivent être
+publics. Une version apparaît dans le catalogue une fois sa release publiée.
+
+#### À la main
+
+Il faut `curl` et `zip` (le SDK .NET 10 est téléchargé une fois dans `target/`).
+
+```sh
+scripts/build-plugin.sh
+```
+
+Extrais ensuite `target/plugin-dist/Lantern.Server-<version>.zip` dans
+`<dossier de données Jellyfin>/plugins/Lantern_<version>/` puis redémarre Jellyfin.
+
+#### Publier une version
+
+Augmente le numéro dans `server-plugin/Lantern.Server/Lantern.Server.csproj` (`Version`,
+`AssemblyVersion`) et dans `server-plugin/meta.json` (`version`, `changelog`), puis pousse un tag
+`v*`. Le workflow de release joint le zip à la release et ajoute la version, avec son empreinte MD5,
+à `manifest.json` sur `master`.
+
 ### Paquets (AppImage, Flatpak, installateur Windows)
 
 - **AppImage (Linux)** : `scripts/build-appimage.sh` produit `target/appimage-dist/Lantern-<version>-x86_64.AppImage`.
@@ -117,6 +173,7 @@ dans *Réglages → Son* si le volume est géré par la TV ou l'ampli).
 ```sh
 cargo test                                      # ordinateur
 cd android && ./gradlew testDebugUnitTest       # Android, sans TV ni serveur
+scripts/build-plugin.sh                         # plugin serveur (.NET, compile et lance les tests)
 ```
 
 Les tests Android ont besoin du SDK : lance d'abord `scripts/build-android.sh`.
@@ -136,9 +193,10 @@ le cache d'images dans `~/.cache/lantern/` et les téléchargements hors-ligne d
 | `src/jellyfin` | Échanges avec le serveur, images, comptes, SyncPlay |
 | `src/player`, `src/mpv` | Lecteur et liaison avec libmpv |
 | `android/` | Application Android TV |
+| `server-plugin/` | Plugin serveur Jellyfin (`Lantern.Server`, C# / .NET) |
 | `shaders/` | Shaders intégrés au programme |
 | `packaging/`, `scripts/` | Empaquetage (AppImage, Flatpak, Windows) et scripts de compilation |
-| `patches/` | Copies modifiées de GPUI, blade-graphics et xattr |
+| `patches/` | Copies modifiées de GPUI, blade-graphics et xattr (voir [patches/README.md](patches/README.md)) |
 
 ## Crédits
 

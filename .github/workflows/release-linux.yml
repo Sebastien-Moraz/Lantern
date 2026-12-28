@@ -80,3 +80,94 @@ jobs:
               --title "Lantern ${tag}" \
               --generate-notes
           fi
+
+  plugin:
+    name: Jellyfin server plugin
+    runs-on: ubuntu-24.04
+    needs: linux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build and test plugin
+        run: |
+          dotnet build server-plugin/Lantern.Server.Tests -c Release
+          dotnet test server-plugin/Lantern.Server.Tests -c Release --no-build
+
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' server-plugin/Lantern.Server/Lantern.Server.csproj)
+          # Jellyfin reads the version from meta.json and the manifest: they must agree with the DLL
+          meta_version=$(jq -r .version server-plugin/meta.json)
+          if [ "$meta_version" != "${version}.0" ]; then
+            echo "::error::meta.json has version ${meta_version}, expected ${version}.0 (from the .csproj)"
+            exit 1
+          fi
+
+          mkdir -p dist
+          zip -jqX "dist/Lantern.Server-${version}.zip" \
+            target/plugin-build/bin/Lantern.Server/release/Lantern.Server.dll \
+            server-plugin/meta.json
+          (cd dist && sha256sum "Lantern.Server-${version}.zip" > SHA256SUMS-plugin.txt)
+          echo "PLUGIN_ZIP=Lantern.Server-${version}.zip" >> "$GITHUB_ENV"
+          ls -lh dist/
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lantern-server-plugin
+          path: dist/*
+
+      - name: Attach plugin to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+      # The plugin repository URL given to Jellyfin points at manifest.json on the default
+      # branch, which therefore keeps the list of every published version.
+      - name: Check out the default branch
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+
+      - name: Publish the plugin repository manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${PLUGIN_ZIP}"
+
+          # Starts over from the latest branch if something else was pushed in the meantime
+          published=false
+          for attempt in 1 2 3; do
+            git -C default-branch fetch origin "$BRANCH"
+            git -C default-branch reset --hard FETCH_HEAD
+            python3 -I server-plugin/update_manifest.py \
+              --manifest default-branch/manifest.json \
+              --meta server-plugin/meta.json \
+              --zip "dist/${PLUGIN_ZIP}" \
+              --url "$url"
+            git -C default-branch add manifest.json
+            git -C default-branch \
+              -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "Plugin manifest: ${GITHUB_REF_NAME}"
+            if git -C default-branch push origin "HEAD:${BRANCH}"; then
+              published=true
+              break
+            fi
+          done
+
+          # Attached to the release as well, even if the branch refused the push
+          gh release upload "$GITHUB_REF_NAME" default-branch/manifest.json --clobber
+          if [ "$published" != true ]; then
+            echo "::error::manifest.json could not be pushed to ${BRANCH}: commit the copy attached to the release"
+            exit 1
+          fi

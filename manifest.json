@@ -1,0 +1,11 @@
+[
+  {
+    "guid": "a5efbd73-7416-48aa-a1fc-38bd902e5db0",
+    "name": "Lantern",
+    "overview": "Quote search and SyncPlay reactions for Lantern",
+    "description": "Indexes the subtitles of the library so that Lantern can find a film or an episode from one of its lines, and tells SyncPlay group members who paused, resumed, seeked or reacted.",
+    "owner": "Lantern",
+    "category": "General",
+    "versions": []
+  }
+]

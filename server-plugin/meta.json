@@ -9,6 +9,6 @@
   "targetAbi": "12.4.0.0",
   "changelog": "First version.",
   "status": "Active",
-  "autoUpdate": false,
+  "autoUpdate": true,
   "assemblies": ["Lantern.Server.dll"]
 }
