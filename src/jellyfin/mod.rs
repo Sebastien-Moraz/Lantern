@@ -1227,7 +1227,7 @@ impl Client {
 fn capabilities_body() -> serde_json::Value {
     json!({
         "PlayableMediaTypes": ["Video"],
-        "SupportedCommands": ["PlayState", "Play", "PlayNext"],
+        "SupportedCommands": ["PlayState", "Play", "PlayNext", "SendString"],
         "SupportsMediaControl": true,
         "SupportsPersistentIdentifier": true,
     })
@@ -1407,7 +1407,7 @@ mod tests {
     fn capabilities_offer_remote_control_of_videos() {
         let body = capabilities_body();
         assert_eq!(body["PlayableMediaTypes"], json!(["Video"]));
-        assert_eq!(body["SupportedCommands"], json!(["PlayState", "Play", "PlayNext"]));
+        assert_eq!(body["SupportedCommands"], json!(["PlayState", "Play", "PlayNext", "SendString"]));
         assert_eq!(body["SupportsMediaControl"], true);
         assert_eq!(body["SupportsPersistentIdentifier"], true);
     }

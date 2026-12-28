@@ -55,7 +55,7 @@ class ClientTest {
         val request = server.takeRequest()
         assertEquals("POST /Sessions/Capabilities/Full", "${request.method} ${request.target}")
         assertEquals(
-            """{"PlayableMediaTypes":["Video"],"SupportedCommands":["PlayState","Play","PlayNext"],""" +
+            """{"PlayableMediaTypes":["Video"],"SupportedCommands":["PlayState","Play","PlayNext","SendString"],""" +
                 """"SupportsMediaControl":true,"SupportsPersistentIdentifier":true}""",
             request.body!!.utf8(),
         )

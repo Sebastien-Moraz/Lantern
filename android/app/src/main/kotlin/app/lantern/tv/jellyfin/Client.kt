@@ -905,7 +905,7 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
     suspend fun reportCapabilities() {
         val body = buildJsonObject {
             putJsonArray("PlayableMediaTypes") { add("Video") }
-            putJsonArray("SupportedCommands") { listOf("PlayState", "Play", "PlayNext").forEach { add(it) } }
+            putJsonArray("SupportedCommands") { listOf("PlayState", "Play", "PlayNext", "SendString").forEach { add(it) } }
             put("SupportsMediaControl", true)
             put("SupportsPersistentIdentifier", true)
         }

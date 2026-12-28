@@ -25,8 +25,9 @@ if ! "$dotnet" --list-sdks 2>/dev/null | grep -q '^10\.0\.'; then
     bash "$root/target/dotnet-install.sh" --channel 10.0 --install-dir "$DOTNET_ROOT"
 fi
 
-# Also builds the plugin, in the same configuration
-timeout 300 "$dotnet" test "$source/Lantern.Server.Tests" -c Release
+# Also builds the plugin, in the same configuration (`--foreground` avoids SIGTTOU in vstest)
+"$dotnet" build "$source/Lantern.Server.Tests" -c Release --disable-build-servers
+timeout --foreground -k 5 120 "$dotnet" test "$source/Lantern.Server.Tests" -c Release --no-build --disable-build-servers </dev/null
 
 version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$source/Lantern.Server/Lantern.Server.csproj")
 zip="$dist/Lantern.Server-$version.zip"
