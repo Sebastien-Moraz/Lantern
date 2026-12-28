@@ -3,6 +3,9 @@ package app.lantern.tv.player
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.NoSuchAlgorithmException
+import java.security.Provider
+import java.security.Security
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import org.junit.Assert.assertEquals
@@ -22,6 +25,29 @@ class CaBundleTest {
 
     private fun read(file: File): List<X509Certificate> = file.inputStream().use { input ->
         CertificateFactory.getInstance("X.509").generateCertificates(input).map { it as X509Certificate }
+    }
+
+    @Test
+    fun `only the default authorities are trusted, never Android's whole store`() {
+        // that store also lists the authorities the user installed, which OkHttp refuses
+        var asked = false
+        val spy = object : Provider("spy", 1.0, "") {
+            init {
+                putService(object : Service(this, "KeyStore", "AndroidCAStore", "spy", null, null) {
+                    override fun newInstance(constructorParameter: Any?): Any {
+                        asked = true
+                        throw NoSuchAlgorithmException()
+                    }
+                })
+            }
+        }
+        Security.addProvider(spy)
+        try {
+            assertEquals(authorities, trustedAuthorities())
+            assertFalse(asked)
+        } finally {
+            Security.removeProvider(spy.name)
+        }
     }
 
     @Test

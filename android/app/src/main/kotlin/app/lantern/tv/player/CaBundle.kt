@@ -19,8 +19,8 @@ private var exported: File? = null
 private val lock = Any()
 
 /**
- * The file of the trusted authorities, written once per run of the app (an authority added or
- * removed in Android's settings counts from the next one). Throws if it cannot be written.
+ * The file of the trusted authorities, written once per run of the app (an authority disabled or
+ * enabled in Android's settings counts from the next one). Throws if it cannot be written.
  */
 internal fun caBundle(context: Context): File = synchronized(lock) {
     exported?.takeIf { it.isFile }
@@ -28,14 +28,11 @@ internal fun caBundle(context: Context): File = synchronized(lock) {
 }
 
 /**
- * The authorities of the system, and those the user installed: Android leaves the latter out of
- * an app's default trust, but its store lists them all.
+ * The authorities of the app's default trust, the one its API calls (OkHttp) use: those of the
+ * system, without the ones the user installed. A server is then trusted by both or by neither.
+ * One user authority that mbedTLS cannot parse would also make FFmpeg refuse the whole file.
  */
-private fun trustedAuthorities(): List<X509Certificate> {
-    val default = runCatching { acceptedIssuers(null) }
-    val store = runCatching { acceptedIssuers(KeyStore.getInstance("AndroidCAStore").apply { load(null) }) }
-    return default.getOrDefault(emptyList()) + store.getOrDefault(emptyList())
-}
+internal fun trustedAuthorities(): List<X509Certificate> = acceptedIssuers(null)
 
 /** The authorities `store` trusts; `null`: the default ones. */
 internal fun acceptedIssuers(store: KeyStore?): List<X509Certificate> =
