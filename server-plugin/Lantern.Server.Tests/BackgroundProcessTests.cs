@@ -70,13 +70,14 @@ public sealed class BackgroundProcessTests : IDisposable
     [Fact]
     public async Task LimitsTheReadRate()
     {
-        // 4 GB in well under a second without a limit. The timeout ignores the time spent suspended.
+        // A fast CPU reads 4 GB before the second poll, so the shell stays alive after dd: /proc then counts
+        // what dd read as its own. Without a limit this takes about a second, with it about four.
         var watch = Stopwatch.StartNew();
         var (exitCode, errors) = await Run(
-            "exec dd if=/dev/zero of=/dev/null bs=1M count=4000 status=none",
+            "dd if=/dev/zero of=/dev/null bs=1M count=4000 status=none; sleep 1",
             _limits with { BytesPerSecond = 1_000_000_000 });
         Assert.Equal((0, string.Empty), (exitCode, errors));
-        Assert.True(watch.Elapsed > TimeSpan.FromSeconds(2), $"finished in {watch.Elapsed}");
+        Assert.True(watch.Elapsed > TimeSpan.FromSeconds(3), $"finished in {watch.Elapsed}");
     }
 
     [Fact]
