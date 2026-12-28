@@ -113,8 +113,9 @@ public sealed class QuoteIndexerTests : IDisposable
     [Fact]
     public async Task FallsBackAndRetriesTheBestTrackLater()
     {
+        // The combined extraction failed on content, then the French track alone on the disk
         Extract(0, 1).ThrowsAsync(new InvalidDataException("no decoder"));
-        Extract(0).ThrowsAsync(new InvalidDataException("no decoder"));
+        Extract(0).ThrowsAsync(new IOException("Input/output error"));
         Extract(1).Returns([_english]);
         Assert.Equal(IndexOutcome.Indexed, await Run());
         Assert.Equal("eng", _index.GetState(_movie.Id)!.Value.Language);
@@ -123,6 +124,69 @@ public sealed class QuoteIndexerTests : IDisposable
         Assert.Equal(IndexOutcome.Indexed, await Run());
         Assert.Equal("fre", _index.GetState(_movie.Id)!.Value.Language);
         Assert.Equal(IndexOutcome.Unchanged, await Run());
+    }
+
+    [Fact]
+    public async Task DoesNotExtractBrokenTracksAgainUntilTheItemChanges()
+    {
+        Extract(0, 1).ThrowsAsync(new InvalidDataException("corrupt"));
+        Extract(0).ThrowsAsync(new InvalidDataException("corrupt"));
+        Extract(1).ThrowsAsync(new InvalidDataException("corrupt"));
+        Assert.Equal(IndexOutcome.Failed, await Run());
+        Assert.Equal(3, Extractions());
+        Assert.Equal(IndexOutcome.Unchanged, await Run());
+        Assert.Equal(3, Extractions());
+
+        _movie.DateModified = _movie.DateModified.AddDays(1);
+        Assert.Equal(IndexOutcome.Failed, await Run());
+        Assert.Equal(6, Extractions());
+
+        SetTracks(Embedded(1, "fre"), Embedded(2, "ger"));
+        Assert.Equal(IndexOutcome.Failed, await Run());
+        Assert.Equal(9, Extractions());
+    }
+
+    [Fact]
+    public async Task KeepsTheFallbackWhenTheBestTrackIsBroken()
+    {
+        Extract(0, 1).ThrowsAsync(new InvalidDataException("corrupt"));
+        Extract(0).ThrowsAsync(new InvalidDataException("corrupt"));
+        Extract(1).Returns([_english]);
+        Assert.Equal(IndexOutcome.Indexed, await Run());
+        Assert.Equal("eng", _index.GetState(_movie.Id)!.Value.Language);
+        Assert.Equal(IndexOutcome.Unchanged, await Run());
+        Assert.Equal(3, Extractions());
+    }
+
+    public static TheoryData<Exception> TransientFailures =>
+        new() { new FileNotFoundException(), new DirectoryNotFoundException(), new IOException(), new TimeoutException() };
+
+    [Theory]
+    [MemberData(nameof(TransientFailures))]
+    public async Task TriesAgainAfterATransientFailure(Exception failure)
+    {
+        Extract(0, 1).ThrowsAsync(failure);
+        Assert.Equal(IndexOutcome.Failed, await Run());
+        Assert.Null(_index.GetState(_movie.Id));
+        Assert.Equal(IndexOutcome.Failed, await Run());
+        Assert.Equal(2, Extractions());
+    }
+
+    [Theory]
+    [MemberData(nameof(TransientFailures))]
+    public async Task TriesTheBestTrackAgainAfterATransientFailure(Exception failure)
+    {
+        var srt = Path.Combine(_folder.Path, "film.fr.srt");
+        File.WriteAllText(srt, string.Empty);
+        SetTracks(
+            new MediaStream { Type = MediaStreamType.Subtitle, Index = 0, Codec = "srt", Language = "fre", IsExternal = true, Path = srt },
+            Embedded(1, "eng"));
+        _reader.ReadFileAsync(srt, Arg.Any<CancellationToken>()).ThrowsAsync(failure);
+        Extract(0).Returns([_english]);
+        Assert.Equal(IndexOutcome.Indexed, await Run());
+        Assert.EndsWith("|retry", _index.GetState(_movie.Id)!.Value.Signature);
+        Assert.Equal(IndexOutcome.Indexed, await Run());
+        await _reader.Received(2).ReadFileAsync(srt, Arg.Any<CancellationToken>());
     }
 
     [Fact]

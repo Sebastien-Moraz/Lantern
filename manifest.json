@@ -6,6 +6,15 @@
     "description": "Indexes the subtitles of the library so that Lantern can find a film or an episode from one of its lines, and tells SyncPlay group members who paused, resumed, seeked or reacted.",
     "owner": "Lantern",
     "category": "General",
-    "versions": []
+    "versions": [
+      {
+        "version": "1.1.1.0",
+        "changelog": "Skip permanently unreadable subtitle tracks on subsequent runs instead of re-extracting them every night; transient disk, network and timeout errors still retry.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://github.com/Sebastien-Moraz/Lantern/releases/download/plugin-v1.1.1/Lantern.Server-1.1.1.zip",
+        "checksum": "5831c493dbf162e38290f8acb2d1319b",
+        "timestamp": "2026-12-28T13:37:43Z"
+      }
+    ]
   }
 ]

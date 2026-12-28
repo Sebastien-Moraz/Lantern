@@ -149,6 +149,20 @@ public sealed class SubtitleReaderTests : IDisposable
         Assert.Equal(IndexOutcome.Unchanged, await indexer.IndexAsync(movie, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(1, "Invalid data found when processing input", false)]
+    [InlineData(139, "", false)]
+    [InlineData(1, "av_interleaved_write_frame(): No space left on device", true)]
+    [InlineData(251, "file:/a.mkv: Input/output error", true)]
+    [InlineData(127, "ffmpeg: not found", true)]
+    [InlineData(137, "", true)]
+    public async Task TellsBrokenContentFromATroubledMachine(int exitCode, string error, bool transient)
+    {
+        var reader = Reader(_folder.Script($"echo '{error}' >&2; exit {exitCode}"));
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() => reader.ExtractAsync("/x", [0], _limits, CancellationToken.None));
+        Assert.IsType(transient ? typeof(IOException) : typeof(InvalidDataException), thrown);
+    }
+
     [Fact]
     public async Task StopsASlowExtraction()
     {

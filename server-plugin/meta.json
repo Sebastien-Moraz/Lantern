@@ -5,9 +5,9 @@
   "description": "Indexes the subtitles of the library so that Lantern can find a film or an episode from one of its lines, and tells SyncPlay group members who paused, resumed, seeked or reacted.",
   "owner": "Lantern",
   "category": "General",
-  "version": "1.1.0.0",
+  "version": "1.1.1.0",
   "targetAbi": "12.4.0.0",
-  "changelog": "Subtitle indexing no longer saturates the disks: limited read rate, lowest priority, pause during playback, and each video read only once.",
+  "changelog": "Skip permanently unreadable subtitle tracks on subsequent runs instead of re-extracting them every night; transient disk, network and timeout errors still retry.",
   "status": "Active",
   "autoUpdate": true,
   "assemblies": ["Lantern.Server.dll"]

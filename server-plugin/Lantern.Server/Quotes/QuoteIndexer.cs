@@ -21,7 +21,10 @@ public enum IndexOutcome
     /// <summary>The item has no usable subtitles.</summary>
     NoSubtitles,
 
-    /// <summary>Unreadable for now: what was indexed before is kept, and the next run tries again.</summary>
+    /// <summary>
+    /// Unreadable. After a transient failure what was indexed before is kept and the next run tries
+    /// again; tracks that are broken for good are only tried again once the item changes.
+    /// </summary>
     Failed,
 }
 
@@ -82,6 +85,7 @@ public sealed class QuoteIndexer(
         MediaStream[] candidates = [.. tracks.Take(MaxAttempts)];
         var embedded = new EmbeddedTracks(reader, cache, item, streams, [.. candidates.Where(track => !track.IsExternal)], limits);
         var failed = false;
+        var retry = false;
         foreach (var track in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -94,25 +98,28 @@ public sealed class QuoteIndexer(
             {
                 logger.LogWarning("Subtitle track {Index} of {Path} could not be read: {Message}", track.Index, item.Path, e.Message);
                 failed = true;
+                // Only bad content fails the same way every time; anything else may pass
+                retry |= e is not InvalidDataException;
                 continue;
             }
 
             if (cues.Count > 0)
             {
-                // Not the best track: the different signature makes the next run try that one again
-                var state = new IndexedState(date, failed ? signature + "|retry" : signature, SubtitleSelector.NormalizeLanguage(track.Language));
+                // A better track may work next time: the different signature makes the next run try it again
+                var state = new IndexedState(date, retry ? signature + "|retry" : signature, SubtitleSelector.NormalizeLanguage(track.Language));
                 index.Replace(item.Id, state, cues);
                 return IndexOutcome.Indexed;
             }
         }
 
-        if (failed)
+        if (retry)
         {
             return IndexOutcome.Failed;
         }
 
+        // Also remembered when the tracks are broken: they are not extracted again every night
         index.Replace(item.Id, new IndexedState(date, signature, string.Empty), []);
-        return IndexOutcome.NoSubtitles;
+        return failed ? IndexOutcome.Failed : IndexOutcome.NoSubtitles;
     }
 
     private Task<IReadOnlyList<SubtitleCue>> ReadAsync(

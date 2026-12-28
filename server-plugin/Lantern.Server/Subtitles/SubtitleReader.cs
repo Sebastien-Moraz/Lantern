@@ -7,6 +7,7 @@ namespace Lantern.Server.Subtitles;
 public interface ISubtitleReader
 {
     /// <summary>Reads a subtitle file next to the video.</summary>
+    /// <exception cref="InvalidDataException">The content is unusable: reading it again would fail too.</exception>
     Task<IReadOnlyList<SubtitleCue>> ReadFileAsync(string path, CancellationToken cancellationToken);
 
     /// <summary>
@@ -14,8 +15,10 @@ public interface ISubtitleReader
     /// The result has one list of lines per requested track, in the same order.
     /// </summary>
     /// <exception cref="InvalidDataException">
-    /// ffmpeg failed. One bad track is enough, and the lines of the others may then be incomplete.
+    /// ffmpeg cannot read this content: it would fail again. One bad track is enough, and the lines
+    /// of the others may then be incomplete.
     /// </exception>
+    /// <exception cref="IOException">ffmpeg failed because of the machine: it may succeed later.</exception>
     Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(
         string mediaPath,
         IReadOnlyList<int> streamIndexes,
@@ -26,6 +29,16 @@ public interface ISubtitleReader
 public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor playback, ILogger<SubtitleReader> logger) : ISubtitleReader
 {
     private const long MaxFileSize = 32 * 1024 * 1024;
+
+    // What ffmpeg prints (never translated) when the disks, the network or the memory let it down
+    private static readonly string[] _machineErrors =
+    [
+        "No space left on device", "Disk quota exceeded", "Read-only file system", "Input/output error", "I/O error",
+        "No such file or directory", "No such device", "Permission denied", "Stale file handle",
+        "Transport endpoint is not connected", "Host is down", "No route to host", "Network is unreachable",
+        "Connection reset", "Connection timed out", "Resource temporarily unavailable", "Cannot allocate memory",
+        "Too many open files",
+    ];
 
     public async Task<IReadOnlyList<SubtitleCue>> ReadFileAsync(string path, CancellationToken cancellationToken)
     {
@@ -54,7 +67,8 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
             if (exitCode != 0)
             {
                 var message = errors.Trim();
-                throw new InvalidDataException($"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}");
+                var failure = $"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}";
+                throw IsMachineFailure(exitCode, message) ? new IOException(failure) : new InvalidDataException(failure);
             }
 
             var tracks = new List<IReadOnlyList<SubtitleCue>>();
@@ -70,6 +84,13 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
             DeleteFolder(folder);
         }
     }
+
+    /// <summary>Whether ffmpeg failed for a reason that has nothing to do with the content of the file.</summary>
+    internal static bool IsMachineFailure(int exitCode, string errors) =>
+        // 126 and 127: the shell could not run it. 130, 137, 143: interrupted or killed (out of memory…).
+        // 255: ffmpeg's own answer to a signal
+        exitCode is 126 or 127 or 130 or 137 or 143 or 255
+        || _machineErrors.Any(error => errors.Contains(error, StringComparison.OrdinalIgnoreCase));
 
     internal static IReadOnlyList<string> Arguments(string mediaPath, IReadOnlyList<int> streamIndexes, IReadOnlyList<string> outputs) =>
     [
