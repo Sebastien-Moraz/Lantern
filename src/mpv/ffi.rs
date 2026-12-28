@@ -151,11 +151,40 @@ pub(super) struct MpvOpenglFbo {
 
 // (Windows: FFmpeg is linked statically inside libmpv, there is no separate library)
 #[cfg(target_os = "linux")]
-#[link(name = "avutil")]
-unsafe extern "C" {
-    /// FFmpeg's log level (library shared with mpv).
-    pub(super) fn av_log_set_level(level: c_int);
+type AvLogSetLevel = unsafe extern "C" fn(c_int);
+
+/// Looked up at runtime: linking libavutil would pin the binary to the build machine's FFmpeg
+/// SONAME. libmpv has already loaded the host's copy into the process.
+#[cfg(target_os = "linux")]
+fn av_log_set_level_symbol() -> Option<AvLogSetLevel> {
+    static SYMBOL: std::sync::OnceLock<Option<AvLogSetLevel>> = std::sync::OnceLock::new();
+    *SYMBOL.get_or_init(|| {
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"av_log_set_level".as_ptr()) };
+        // SAFETY: a non-null result is FFmpeg's `void av_log_set_level(int)`.
+        (!ptr.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, AvLogSetLevel>(ptr) })
+    })
+}
+
+/// FFmpeg's log level (library shared with mpv). Does nothing if the symbol is not found.
+#[cfg(target_os = "linux")]
+pub(super) unsafe fn av_log_set_level(level: c_int) {
+    if let Some(set_level) = av_log_set_level_symbol() {
+        unsafe { set_level(level) };
+    }
 }
 /// AV_LOG_QUIET
 #[cfg(target_os = "linux")]
 pub(super) const AV_LOG_QUIET: c_int = -8;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn av_log_set_level_is_found_through_libmpv() {
+        // Calls into libmpv so that the linker keeps it in the test binary.
+        assert!(!err_str(0).is_empty());
+        assert!(av_log_set_level_symbol().is_some());
+        unsafe { av_log_set_level(AV_LOG_QUIET) };
+    }
+}
