@@ -41,9 +41,8 @@ fn embed_shaders() {
     std::fs::write(dest, out).unwrap();
 }
 
-/// Windows: compiles `assets/windows/lantern.rc` (icon, manifest) and links it into the
-/// executable. The manifest is required: without it Windows loads the old common
-/// controls, which lack `TaskDialogIndirect`, and refuses to start the program.
+/// Windows: compiles `assets/windows/lantern.rc` (icon) and links it into the
+/// executable. The application manifest is embedded by the gpui crate itself.
 fn embed_windows_resources() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -61,6 +60,6 @@ fn embed_windows_resources() {
         .status();
     match status {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
-        other => panic!("{windres} failed ({other:?}): the Windows manifest could not be embedded"),
+        other => panic!("{windres} failed ({other:?}): the Windows icon could not be embedded"),
     }
 }

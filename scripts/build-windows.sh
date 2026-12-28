@@ -8,14 +8,19 @@
 # The toolchain is downloaded once into target/windows-sdk/ (nothing is installed
 # system-wide):
 #   - llvm-mingw: C compiler and linker for Windows targets;
-#   - libmpv for Windows (development files and libmpv-2.dll).
-# Requirements: rustup, curl, tar, 7z.
+#   - libmpv for Windows (development files and libmpv-2.dll);
+#   - fxc.exe, Microsoft's HLSL compiler (from the Windows SDK NuGet package), run
+#     with Wine: GPUI's release builds embed precompiled Direct3D shaders.
+# Requirements: rustup, curl, tar, 7z, wine.
 set -euo pipefail
 
 LLVM_MINGW=20261104
 LLVM_MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
 MPV_DEV=mpv-dev-x86_64-20261111-git-bcde6b93cc
 MPV_DEV_URL="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/$MPV_DEV.7z"
+WIN_SDK=10.0.26100.9457
+WIN_SDK_URL="https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$WIN_SDK/microsoft.windows.sdk.cpp.$WIN_SDK.nupkg"
+WIN_SDK_SHA256=1c8b332abba402808880ddba4d70e663f834ded44cf4771a2c191e9485e7cdcd
 TARGET=x86_64-pc-windows-gnullvm
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,6 +39,16 @@ if [ ! -f "$sdk/mpv/libmpv.dll.a" ]; then
     curl -fL -o "$sdk/mpv-dev.7z" "$MPV_DEV_URL"
     7z x -y -o"$sdk/mpv" "$sdk/mpv-dev.7z" >/dev/null
 fi
+if [ ! -f "$sdk/fxc/fxc.exe" ]; then
+    echo "Downloading the HLSL compiler (Windows SDK $WIN_SDK)…"
+    curl -fL -o "$sdk/winsdk.nupkg" "$WIN_SDK_URL"
+    echo "$WIN_SDK_SHA256  $sdk/winsdk.nupkg" | sha256sum -c --quiet
+    rm -rf "$sdk/fxc.tmp"
+    7z e -y -o"$sdk/fxc.tmp" "$sdk/winsdk.nupkg" \
+        'c/bin/*/x64/fxc.exe' 'c/bin/*/x64/d3dcompiler_47.dll' >/dev/null
+    mv -T "$sdk/fxc.tmp" "$sdk/fxc"
+    rm "$sdk/winsdk.nupkg"
+fi
 rustup target add "$TARGET" >/dev/null
 
 export PATH="$sdk/llvm-mingw/bin:$PATH"
@@ -45,6 +60,42 @@ export AR_x86_64_pc_windows_gnullvm=llvm-ar
 export MPV_LIB_DIR="$sdk/mpv"
 
 cd "$root"
+
+# GPUI's build.rs only runs fxc.exe on a Windows host: compile the shaders here, with
+# the same modules, entry points, profiles and flags, and hand it the .cso files.
+manifest=$(cargo metadata --format-version 1 --locked --filter-platform "$TARGET" |
+    grep -o '"manifest_path":"[^"]*/gpui_renderer_d3d11-[^"/]*/Cargo.toml"' | cut -d'"' -f4)
+hlsl="$(dirname "$manifest")/src/shaders.hlsl"
+# A new GPUI version or compiler gets its own cache directory.
+key=$( (echo "$WIN_SDK"; cat "$hlsl" "$(dirname "$manifest")/build.rs") | sha256sum | cut -c1-16)
+shaders="$sdk/shaders/$key"
+if [ ! -d "$shaders" ]; then
+    command -v wine >/dev/null || { echo "wine is required to compile the shaders" >&2; exit 1; }
+    echo "Compiling Direct3D shaders…"
+    work=$(mktemp -d "$sdk/shaders.XXXXXX")
+    # A throwaway Wine prefix: the user's own one is left alone.
+    export WINEPREFIX="$work/prefix" WINEDEBUG=-all
+    export WINEDLLOVERRIDES='d3dcompiler_47=n;winemenubuilder.exe,mscoree,mshtml=d'
+    trap 'wineserver -k >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+    mkdir "$work/cso"
+    cp "$hlsl" "$work/cso/shaders.hlsl"
+    for module in quad opaque_quad shadow path_tile underline \
+        monochrome_sprite subpixel_sprite polychrome_sprite; do
+        for stage in vertex:vs fragment:ps; do
+            entry="${module}_${stage%:*}"
+            # Relative file names: fxc takes a leading "/" for an option.
+            (cd "$work/cso" && env -u DISPLAY -u WAYLAND_DISPLAY wine "$sdk/fxc/fxc.exe" \
+                /nologo /T "${stage#*:}_4_1" /E "$entry" /Fo "${module}_${stage#*:}.cso" \
+                /O3 shaders.hlsl) >"$work/fxc.log" 2>&1 ||
+                { echo "Shader compilation failed for $entry:" >&2; cat "$work/fxc.log" >&2; exit 1; }
+        done
+    done
+    rm "$work/cso/shaders.hlsl"
+    mkdir -p "$sdk/shaders"
+    mv -T "$work/cso" "$shaders"
+fi
+export GPUI_SHADERS_DIR="$shaders"
+
 cargo build --release --target "$TARGET"
 
 mkdir -p "$dist"

@@ -51,7 +51,7 @@ Au premier lancement, Lantern ajoute son icône et son lanceur dans `~/.local/sh
 
 ### Windows (depuis Linux)
 
-Il faut `rustup`, `curl`, `tar` et `7z`. Le reste est téléchargé dans `target/`.
+Il faut `rustup`, `curl`, `tar`, `7z` et `wine` (pour compiler les shaders Direct3D avec le `fxc.exe` de Microsoft). Le reste est téléchargé dans `target/`.
 
 ```sh
 scripts/build-windows.sh

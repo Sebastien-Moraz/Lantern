@@ -1,3 +1,4 @@
-// Resources embedded in lantern.exe: icon (id 1, the one GPUI gives its windows) and manifest.
+// Resources embedded in lantern.exe: the icon (id 1, the one GPUI gives its windows).
+// The application manifest comes from the gpui crate (feature `windows-manifest`, which
+// gpui_platform always enables): a second one fails the link with a duplicate resource.
 1 ICON "lantern.ico"
-1 24 "lantern.manifest"
