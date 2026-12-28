@@ -27,16 +27,12 @@ internal fun rect(x: Float, y: Float, w: Float, h: Float, r: Float, filled: Bool
     filled,
 )
 
-internal fun circle(cx: Float, cy: Float, r: Float) = IconStroke("M${cx - r} ${cy}a$r $r 0 1 0 ${2 * r} 0a$r $r 0 1 0 ${-2 * r} 0")
+internal fun circle(cx: Float, cy: Float, r: Float, filled: Boolean = false) =
+    IconStroke("M${cx - r} ${cy}a$r $r 0 1 0 ${2 * r} 0a$r $r 0 1 0 ${-2 * r} 0", filled)
 
 enum class Icon(private vararg val strokes: IconStroke) {
     Home(IconStroke("M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z")),
-    Logo(
-        IconStroke("M9.5 6a2.5 2.5 0 0 1 5 0"),
-        rect(6f, 6f, 12f, 12f, 2.5f),
-        IconStroke("M8.5 20h7"),
-        IconStroke("M10.4 9.4v5.2l4.5-2.6z", filled = true),
-    ),
+    Logo(rect(4f, 4f, 16f, 16f, 4.7f), circle(12f, 12f, 3.5f, filled = true)),
     Search(circle(11f, 11f, 6.5f), IconStroke("M16 16l4.5 4.5")),
     Film(rect(3.5f, 4.5f, 17f, 15f, 2f), IconStroke("M8 4.5v15M16 4.5v15M3.5 9.5H8M3.5 14.5H8M16 9.5h4.5M16 14.5h4.5")),
     Tv(rect(3f, 5f, 18f, 12f, 2f), IconStroke("M8 21h8M12 17v4")),

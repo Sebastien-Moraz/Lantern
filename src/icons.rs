@@ -126,7 +126,7 @@ impl Icon {
         let body = match self {
             Icon::Home => r##"<path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/>"##,
             Icon::Logo => {
-                r##"<path d="M9.5 6a2.5 2.5 0 0 1 5 0"/><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M8.5 20h7"/><path d="M10.4 9.4v5.2l4.5-2.6z" fill="#fff" stroke="none"/>"##
+                r##"<rect x="4" y="4" width="16" height="16" rx="4.7"/><circle cx="12" cy="12" r="3.5" fill="#fff" stroke="none"/>"##
             }
             Icon::Search => r##"<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>"##,
             Icon::Film => {
