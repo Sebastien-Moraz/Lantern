@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.lantern.tv.jellyfin.AesGcmTokenCipher
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.JSON
@@ -23,6 +24,8 @@ import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.Quote
 import app.lantern.tv.jellyfin.RemoteCommand
 import app.lantern.tv.jellyfin.Session
+import app.lantern.tv.jellyfin.SessionStore
+import app.lantern.tv.jellyfin.keystoreKey
 import app.lantern.tv.jellyfin.SyncPlayGroup
 import app.lantern.tv.jellyfin.SyncPlayGroupUpdate
 import app.lantern.tv.jellyfin.SyncPlayRequest
@@ -454,9 +457,7 @@ object App {
     fun init(context: Context) {
         this.context = context.applicationContext
         val prefs = this.context.getSharedPreferences("session", Context.MODE_PRIVATE)
-        var session = prefs.getString("session", null)
-            ?.let { runCatching { JSON.decodeFromString<Session>(it) }.getOrNull() }
-            ?: Session()
+        var session = sessions.decodeSession(prefs.getString("session", null)) ?: Session()
         if (session.deviceId.isEmpty()) {
             session = session.copy(deviceId = randomId())
         }
@@ -467,13 +468,12 @@ object App {
         this.prefs = prefs.getString("prefs", null)
             ?.let { runCatching { JSON.decodeFromString(Prefs.serializer(), it) }.getOrNull() }
             ?: Prefs()
-        accounts = prefs.getString("accounts", null)
-            ?.let { runCatching { JSON.decodeFromString(ACCOUNTS, it) }.getOrNull() }
-            .orEmpty()
+        accounts = sessions.decodeAccounts(prefs.getString("accounts", null))
         useClient(Client(session))
     }
 
-    private val ACCOUNTS = kotlinx.serialization.builtins.ListSerializer(Session.serializer())
+    /** (tokens encrypted by a key of the Android Keystore) */
+    private val sessions = SessionStore(AesGcmTokenCipher(::keystoreKey))
 
     /** Remembers the session (even signed out: keeps the server and the device id). */
     fun useClient(c: Client) {
@@ -519,8 +519,8 @@ object App {
     private fun save(session: Session) {
         accounts = accounts.withAccount(session)
         context.getSharedPreferences("session", Context.MODE_PRIVATE).edit()
-            .putString("session", JSON.encodeToString(Session.serializer(), session))
-            .putString("accounts", JSON.encodeToString(ACCOUNTS, accounts)).apply()
+            .putString("session", sessions.encodeSession(session))
+            .putString("accounts", sessions.encodeAccounts(accounts)).apply()
     }
 
     /** The avatar may have been changed, added or removed since the sign-in. */

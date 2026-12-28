@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Cleartext stays allowed in general: the server's address is typed by the user (or
+         found on the network) and is often plain HTTP, on a LAN IP, a Tailscale address or
+         a custom domain. A network security config only matches domain names written here
+         at build time: it cannot express ranges such as 192.168.0.0/16 or 100.64.0.0/10,
+         so any narrower rule would cut off working servers. (Over HTTP the password and
+         the token travel unencrypted: HTTPS on the server is what protects them.) -->
+    <base-config cleartextTrafficPermitted="true" />
+
+    <!-- The update check (Update.kt) only ever speaks HTTPS to GitHub. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+    </domain-config>
+</network-security-config>

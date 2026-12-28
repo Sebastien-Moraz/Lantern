@@ -10,15 +10,15 @@
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
-    <!-- usesCleartextTraffic: a Jellyfin server on the local network is plain HTTP -->
+    <!-- networkSecurityConfig: a Jellyfin server may be plain HTTP (see res/xml/network_security_config.xml) -->
     <application
         android:name=".LanternApp"
         android:allowBackup="false"
         android:banner="@drawable/banner"
         android:icon="@mipmap/ic_launcher"
         android:label="Lantern"
-        android:theme="@style/Theme.Lantern"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:theme="@style/Theme.Lantern">
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|density|colorMode|layoutDirection|uiMode"
