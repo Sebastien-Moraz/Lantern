@@ -26,9 +26,7 @@ impl Player {
         }
         // new frame arrived: end of the frame freeze
         if let (Some(j), Some(m)) = (&mut self.jellyfin, &self.mpv)
-            && j.frozen
-            && j.post_load.done
-            && (self.st.video_ready || self.st.audio_only())
+            && j.new_picture(self.st.video_ready || self.st.audio_only())
         {
             m.set_freeze(false);
             j.frozen = false;
@@ -305,7 +303,11 @@ impl Player {
     /// Writes how far a downloaded title was watched, in the background. Received from there:
     /// what is to be settled once the server knows, or an error if there is nothing. `busy` is
     /// held until it is written.
-    pub(super) fn write_record(&self, j: &JellyfinPlayback, busy: Option<Sender<()>>) -> std::sync::mpsc::Receiver<Told> {
+    pub(super) fn write_record(
+        &self,
+        j: &JellyfinPlayback,
+        busy: Option<Sender<()>>,
+    ) -> std::sync::mpsc::Receiver<Told> {
         let (tx, told) = channel();
         if let Some(record) = j.record(self.st.duration) {
             self.disk.run(move || {

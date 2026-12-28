@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, ShapedLine, SharedString, TextRun, Window, canvas, div, fill, point, prelude::*, px, size,
+    MouseDownEvent, Pixels, ShapedLine, SharedString, TextAlign, TextRun, Window, canvas, div, fill, point, prelude::*,
+    px, size,
 };
 
 use super::theme::{BG, ERR, LINE, T1, T3, accent, c};
@@ -220,8 +221,8 @@ impl TextField {
         self.focus.is_focused(window)
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
     }
 
     /// Copies the selection. `false` if there is none, or if it is not to be read.
@@ -301,7 +302,7 @@ impl TextField {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus(window);
+        self.focus(window, cx);
         let caret = self.caret.within(&self.text);
         if e.click_count > 1 {
             self.caret = Caret::all_of(&self.text);
@@ -379,7 +380,7 @@ impl Render for TextField {
                     ));
                 }
                 let height = window.line_height();
-                let _ = line.paint(point(left, middle - height / 2.), height, window, cx);
+                let _ = line.paint(point(left, middle - height / 2.), height, TextAlign::Left, None, window, cx);
                 if focused {
                     window.paint_quad(fill(bar(caret, CARET_W, CARET_H), a));
                 }

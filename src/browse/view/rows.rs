@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Style, Window, point, px, relative, size,
+    LayoutId, Pixels, Style, Window, point, px, relative, size,
 };
 
 use crate::browse::Browser;
@@ -47,14 +47,6 @@ fn visible(count: usize, height: f32, gap: f32, top: f32, bottom: f32) -> Range<
     let first = ((top + gap).max(0.) / pitch).floor() as usize;
     let last = (bottom / pitch).ceil() as usize;
     first.min(count)..last.min(count)
-}
-
-impl IntoElement for Rows {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Rows {

@@ -1,6 +1,6 @@
 //! libmpv integration.
 //!
-//! GPUI draws with Vulkan (through blade), whereas mpv's GPU rendering API is
+//! GPUI draws with Vulkan (through wgpu), whereas mpv's GPU rendering API is
 //! OpenGL. Three ways to display the video, from best to worst:
 //! 1. **direct**: mpv draws with OpenGL into a Wayland subsurface placed below
 //!    the GPUI window (see `subsurface`) — no copy, GPUI is not redrawn;

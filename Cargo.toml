@@ -22,7 +22,8 @@ smallvec = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Wayland only: the X11 backend is removed (libX11/xcb are no longer loaded)
-gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
 # signals (abrupt termination during Jellyfin playback), network interfaces, malloc_trim
 libc = "0.2"
 # D-Bus: MPRIS (media keys) and sleep inhibition (already used by GPUI)
@@ -30,19 +31,14 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # Wayland subsurface for the video (same versions as GPUI)
 wayland-client = "0.31.2"
 wayland-backend = { version = "0.3.3", features = ["client_system"] }
-wayland-protocols = { version = "0.31.2", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
 
 [target.'cfg(windows)'.dependencies]
-gpui = { version = "0.2.2", default-features = false }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
 # DXGI: name of the high-performance graphics card (same version as GPUI)
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
-
-# xattr 0.2.3 (transitive dependency of gpui) no longer compiles with recent libc
-[patch.crates-io]
-xattr = { path = "patches/xattr" }
-blade-graphics = { path = "patches/blade-graphics" }
-gpui = { path = "patches/gpui" }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 
 # Keep full debug symbols for Lantern itself, skip them for third-party crates
 # to shrink target/ by ~3-4x in dev and test builds

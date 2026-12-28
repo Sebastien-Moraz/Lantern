@@ -238,7 +238,7 @@ impl Browser {
         self.login.error = None;
         self.login.busy = false;
         self.login.user.update(cx, |f, cx| f.set_text("", cx));
-        self.login.server.read(cx).focus(window);
+        self.login.server.update(cx, |field, cx| field.focus(window, cx));
         self.scan_network(cx);
         cx.notify();
     }

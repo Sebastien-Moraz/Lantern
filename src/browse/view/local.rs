@@ -10,7 +10,7 @@ use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::recent;
 use crate::ui::theme::{LINE, S1, S2, S3, T2, accent, c};
-use crate::ui::widgets::{Btn, button, icon_button};
+use crate::ui::widgets::{Btn, button, icon, icon_button};
 
 impl Browser {
     pub(super) fn local_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -62,7 +62,7 @@ impl Browser {
                 }
             }))
             .child(left)
-            .child(svg().path(Icon::Drop.path()).size(px(24.)).flex_none())
+            .child(svg().path(Icon::Drop.path()).size(px(24.)).flex_none().text_color(c(T2)))
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
@@ -110,7 +110,7 @@ impl Browser {
                                     .items_center()
                                     .justify_center()
                                     .text_color(c(T2))
-                                    .child(svg().path(if url { Icon::Link } else { Icon::File }.path()).size(px(20.))),
+                                    .child(icon(if url { Icon::Link } else { Icon::File }, 20.).text_color(c(T2))),
                             )
                             .child(
                                 div()

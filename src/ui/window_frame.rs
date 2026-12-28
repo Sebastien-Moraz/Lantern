@@ -121,6 +121,7 @@ fn window_shadow() -> Vec<BoxShadow> {
         blur_radius: RESIZE_MARGIN / 2.,
         spread_radius: px(0.),
         offset: point(px(0.), px(0.)),
+        inset: false,
     }]
 }
 
@@ -143,7 +144,7 @@ fn margin_shadow() -> impl IntoElement {
             let shadow = window_shadow();
             for strip in strips {
                 window.with_content_mask(Some(gpui::ContentMask { bounds: strip }), |window| {
-                    window.paint_shadows(inner, gpui::Corners::all(ROUNDING), &shadow)
+                    window.paint_drop_shadows(inner, gpui::Corners::all(ROUNDING), &shadow)
                 });
             }
         },

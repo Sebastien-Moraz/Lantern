@@ -29,7 +29,7 @@ impl Browser {
             Nav::Search => {
                 self.stack.push(Page::Search(SearchPage::default()));
                 self.run_search(cx);
-                self.search.read(cx).focus(window);
+                self.search.update(cx, |field, cx| field.focus(window, cx));
             }
             Nav::Library(id) => {
                 if let Some(lib) = self.home.views.iter().find(|v| v.id == id).cloned() {
@@ -91,7 +91,12 @@ impl Browser {
         [load(Category::Anime), load(Category::Other)]
     }
 
-    pub(super) fn set_default_shaders(&mut self, category: crate::shaders::Category, list: Vec<String>, cx: &mut Context<Self>) {
+    pub(super) fn set_default_shaders(
+        &mut self,
+        category: crate::shaders::Category,
+        list: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.pref_shaders[(category == crate::shaders::Category::Other) as usize] = list.clone();
         cx.emit(BrowseEvent::SetShaders(category, list));
         cx.notify();
@@ -113,7 +118,7 @@ impl Browser {
         self.shortcut_note = None;
         if !again {
             self.capturing = Some((shortcut, window.focused(cx)));
-            window.focus(&self.capture_focus);
+            window.focus(&self.capture_focus, cx);
         }
     }
 
@@ -123,7 +128,7 @@ impl Browser {
         if self.capture_focus.is_focused(window)
             && let Some(before) = before
         {
-            window.focus(&before);
+            window.focus(&before, cx);
         }
         cx.notify();
     }
@@ -257,7 +262,7 @@ impl Browser {
         self.local_only = false;
         self.login.step = LoginStep::Server;
         self.login.error = None;
-        self.login.server.read(cx).focus(window);
+        self.login.server.update(cx, |field, cx| field.focus(window, cx));
         self.scan_network(cx);
     }
 

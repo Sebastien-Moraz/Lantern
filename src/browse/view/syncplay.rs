@@ -43,7 +43,7 @@ fn heading(group: &SyncPlayGroup, detail: String) -> gpui::Div {
                 .items_center()
                 .justify_center()
                 .text_color(c(T2))
-                .child(svg().path(Icon::Users.path()).size(px(20.))),
+                .child(svg().path(Icon::Users.path()).size(px(20.)).text_color(c(T2))),
         )
         .child(
             div()

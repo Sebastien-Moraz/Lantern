@@ -83,7 +83,13 @@ impl Player {
     }
 
     /// `None` if nothing can be played (signed out).
-    pub(super) fn opening(&self, item: Item, source_id: Option<String>, start: f64, cx: &Context<Self>) -> Option<Opening> {
+    pub(super) fn opening(
+        &self,
+        item: Item,
+        source_id: Option<String>,
+        start: f64,
+        cx: &Context<Self>,
+    ) -> Option<Opening> {
         let browser = self.browser.read(cx);
         let local = browser.downloaded(&item.id, source_id.as_deref());
         let client = match browser.client_for_playback() {
@@ -149,7 +155,7 @@ impl Player {
         self.clear_frame(window, cx);
         let anime = if local.is_some() { stream.anime } else { self.anime.get(&item).unwrap_or(false) };
         let category = if anime { crate::shaders::Category::Anime } else { crate::shaders::Category::Other };
-        self.apply_playback_prefs(&m, category, window);
+        self.apply_playback_prefs(&m, category, window, cx);
         let (loaded_gen, restart_gen) = (m.state().file_gen, m.state().restart_gen);
         self.ended_naturally = false;
         // (for a group: paused until everyone is ready)

@@ -418,7 +418,7 @@ mod tests {
         let file = dir.join("sub").join("file.json");
         write_atomic(&file, b"first").unwrap();
         std::thread::scope(|s| {
-            for letter in [b'a', b'b', b'c', b'd'] {
+            for letter in *b"abcd" {
                 let file = &file;
                 s.spawn(move || (0..10).for_each(|_| write_atomic(file, &vec![letter; 50_000]).unwrap()));
             }

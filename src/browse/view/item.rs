@@ -552,6 +552,8 @@ impl Browser {
         div()
             .id(group.clone())
             .group(group.clone())
+            // (laid out as the root of its own tree by `rows`: nothing else stretches it)
+            .w_full()
             .flex()
             .items_start()
             .gap_4()

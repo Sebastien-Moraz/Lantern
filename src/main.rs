@@ -32,13 +32,29 @@ mod system;
 mod ui;
 mod update;
 
+use std::rc::Rc;
+
 use gpui::{
-    App, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, prelude::*,
-    px, size,
+    App, Application, Bounds, CursorHideMode, Platform, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions, prelude::*, px, size,
 };
 
 use icons::Assets;
 use player::Player;
+
+/// GPUI's platform, to hide the mouse cursor: `App` only does it on key presses.
+struct HostPlatform(Rc<dyn Platform>);
+
+impl gpui::Global for HostPlatform {}
+
+impl HostPlatform {
+    /// Hides the cursor until the mouse moves.
+    fn hide_cursor(cx: &App) {
+        if let Some(platform) = cx.try_global::<Self>() {
+            platform.0.hide_cursor_until_mouse_moves();
+        }
+    }
+}
 
 /// Command-line mode for Jellyfin (diagnostics):
 /// `--jellyfin-login <server>` (Quick Connect) and `--jellyfin-test`.
@@ -210,11 +226,15 @@ fn main() {
     // must run before any other thread exists
     #[cfg(target_os = "linux")]
     std::thread::spawn(install::desktop_entry);
-    Application::new().with_assets(Assets).run(|cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    Application::with_platform(platform.clone()).with_assets(Assets).run(|cx: &mut App| {
+        cx.set_global(HostPlatform(platform));
+        // the player hides the cursor itself, along with its controls
+        cx.set_cursor_hide_mode(CursorHideMode::Never);
         ui::theme::load_fonts(cx);
         ui::theme::set_accent(prefs::get().accent);
         keys::apply(&prefs::get().shortcuts, cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -222,7 +242,7 @@ fn main() {
         .detach();
 
         let bounds = Bounds::centered(None, size(px(1280.), px(760.)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -238,8 +258,11 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Player::new(window, cx)),
-        )
-        .unwrap();
-        cx.activate(true);
+        );
+        cx.spawn(async move |cx| {
+            window.await.expect("cannot open the window");
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

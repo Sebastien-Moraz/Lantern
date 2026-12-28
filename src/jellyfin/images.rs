@@ -438,7 +438,7 @@ fn fetch(client: &Client, request: &str, url: &str, shared: &Shared) -> Option<V
     let prune = {
         let mut st = shared.state.lock().unwrap();
         st.downloads += 1;
-        st.downloads % DISK_PRUNE_EVERY == 0
+        st.downloads.is_multiple_of(DISK_PRUNE_EVERY)
     };
     if prune {
         let _ = shared.prune.try_send(());
@@ -525,7 +525,7 @@ fn decode(bytes: &[u8], square: bool) -> Option<RenderImage> {
     if let Some((w, h)) = fitted(rgba.width(), rgba.height()) {
         rgba = image::imageops::thumbnail(&rgba, w, h);
     }
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Some(RenderImage::new(smallvec::smallvec![image::Frame::new(rgba)]))

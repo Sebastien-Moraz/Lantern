@@ -223,7 +223,7 @@ fn crop(sheet: &RgbaImage, info: &TrickplayInfo, pos: u32) -> Option<RenderImage
         return None;
     }
     let mut out = image::imageops::crop_imm(sheet, x, y, w, h).to_image();
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Some(RenderImage::new(smallvec::smallvec![image::Frame::new(out)]))

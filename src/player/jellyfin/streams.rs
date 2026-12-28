@@ -236,7 +236,12 @@ impl Player {
     // ------------------------------------------------------------ quality
 
     /// Changes the quality: the stream is reopened at the current position.
-    pub(in crate::player) fn set_jellyfin_quality(&mut self, q: Option<Quality>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::player) fn set_jellyfin_quality(
+        &mut self,
+        q: Option<Quality>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.jellyfin_quality = q;
         crate::jellyfin::save_quality(q);
         self.close_menu();

@@ -544,6 +544,17 @@ impl JellyfinPlayback {
     }
 
     /// The position mpv gives is that of this stream (until it is open: the previous one's).
+    /// A reload is under way: the last frame is on screen.
+    pub(in crate::player) fn reloading(&self) -> bool {
+        self.frozen
+    }
+
+    /// The reloaded stream has its picture (`shown`): the freeze ends. Not while it is still
+    /// being prepared: `post_load` and the picture are then those of the previous stream.
+    fn new_picture(&self, shown: bool) -> bool {
+        self.frozen && self.pending.is_none() && self.post_load.done && shown
+    }
+
     fn position_known(&self, st: &Status) -> bool {
         self.post_load.done && st.duration > 0.
     }
@@ -711,6 +722,20 @@ mod tests {
         assert!(!j.position_known(&status(0.)));
         j.post_load.done = false; // the position is still the previous file's
         assert!(!j.position_known(&status(1200.)));
+    }
+
+    #[test]
+    fn the_frame_stays_until_the_new_stream_has_its_picture() {
+        let mut j = playback(None, None, SubChoice::Off);
+        j.frozen = true;
+        j.pending = Some(j.wanted(&[])); // the server is preparing: the old stream still plays
+        assert!(!j.new_picture(true));
+        j.pending = None;
+        j.post_load.done = false; // `loadfile` sent
+        assert!(!j.new_picture(true));
+        j.post_load.done = true;
+        assert!(!j.new_picture(false));
+        assert!(j.new_picture(true));
     }
 
     #[test]

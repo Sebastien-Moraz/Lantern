@@ -23,7 +23,7 @@ impl Browser {
         if let Some(page) = self.search_results() {
             *page = SearchPage::default();
         }
-        self.search.read(cx).focus(window);
+        self.search.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 

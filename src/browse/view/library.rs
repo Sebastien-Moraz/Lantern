@@ -19,7 +19,7 @@ use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::jellyfin::{Item, LibraryQuery, Sort, decade_label, genre_label, has_resolution_filter};
 use crate::ui::theme::{LINE, S1, S2, S3, T1, T2, T3, c};
-use crate::ui::widgets::{Btn, button, chip, count_badge, icon, icon_button, overline, segment, segmented};
+use crate::ui::widgets::{Btn, button, chip, count_badge, icon, icon_button_on, overline, segment, segmented};
 
 /// Columns and poster width for an available width (fluid columns,
 /// 148 px minimum).
@@ -146,15 +146,11 @@ impl Browser {
             })))
             // sort direction (none in random order: another click on it shuffles again)
             .when(query.sort != Sort::Random, |d| {
-                d.child(
-                    div().bg(c(S2)).rounded(px(8.)).child(
-                        icon_button("sort-dir", Icon::Sort, false)
-                            .when(query.reversed, |d| d.text_color(crate::ui::theme::accent()))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_library_query(|q| q.reversed = !q.reversed, cx)),
-                            ),
+                d.child(div().bg(c(S2)).rounded(px(8.)).child(
+                    icon_button_on("sort-dir", Icon::Sort, false, query.reversed).on_click(
+                        cx.listener(|this, _, _, cx| this.set_library_query(|q| q.reversed = !q.reversed, cx)),
                     ),
-                )
+                ))
             })
             .child(self.filter_button(window, cx));
 
@@ -252,7 +248,7 @@ impl Browser {
                     rows
                 }),
             )
-            .track_scroll(self.grid_scroll.clone())
+            .track_scroll(&self.grid_scroll)
             .size_full()
             .pb(px(PAD_BOTTOM));
             let handle = self.grid_scroll.0.borrow().base_handle.clone();

@@ -96,8 +96,11 @@ impl Player {
         // no picture yet: in direct mode the picture is not in GPUI (`frame`), so we ask mpv
         let direct = self.mpv.as_ref().is_some_and(|m| m.is_direct());
         let no_picture = if direct { !self.st.video_ready } else { self.frame.is_none() };
-        let loading =
-            !self.st.idle && (self.st.buffering || no_picture && !self.st.audio_only()) && self.error.is_none();
+        // (a reload keeps the last frame: the spinner says that the new stream is on its way)
+        let reloading = self.jellyfin.as_ref().is_some_and(|j| j.reloading());
+        let loading = !self.st.idle
+            && (self.st.buffering || reloading || no_picture && !self.st.audio_only())
+            && self.error.is_none();
         // visual feedback: an 88 px circle that appears, stays, then grows while fading out
         let flash = self.flash.map(|(seq, kind, _)| {
             let i = match kind {
@@ -257,7 +260,7 @@ impl Player {
                 .font_weight(FontWeight::MEDIUM)
                 .child(icon(Icon::Warning, 20.).text_color(theme::c(theme::WARN)))
                 .child(div().flex_1().min_w_0().child(msg))
-                .child(icon_button("close-banner", Icon::Close, false).text_color(theme::c(0xF8E3B0)).on_click(
+                .child(icon_button_colored("close-banner", Icon::Close, false, theme::c(0xF8E3B0)).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.banner_closed = true;
                         cx.notify();
@@ -274,6 +277,7 @@ impl Player {
         Some(
             div()
                 .id("skip-segment")
+                .group("skip-segment")
                 .absolute()
                 .right(px(24.))
                 .bottom(px(if controls_shown { 124. } else { 32. }))
@@ -292,7 +296,7 @@ impl Player {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.skip_segment(&SkipSegment, window, cx)))
                 .child(label)
-                .child(svg().path(Icon::Next.path()).size(px(16.)).flex_none()),
+                .child(icon(Icon::Next, 16.).group_hover("skip-segment", |s| s.text_color(theme::c(theme::BG)))),
         )
     }
 

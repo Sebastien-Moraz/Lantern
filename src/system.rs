@@ -54,6 +54,7 @@ fn nvidia_library_version() -> Option<String> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn set_default(var: &str, value: &str) {
     if std::env::var_os(var).is_none() {
         // SAFETY: called at the very start of main, before any thread is created.
@@ -63,10 +64,6 @@ fn set_default(var: &str, value: &str) {
 
 /// To be called first thing in `main`.
 pub fn select_graphics_driver() {
-    // GPUI keeps a window-sized texture for drawing vector paths,
-    // in ×4 MSAA by default: 60 MB of video memory at 1440p, 130 MB at 4K. The interface
-    // draws none (rectangles, images, mask icons): a single sample is enough.
-    set_default("ZED_PATH_SAMPLE_COUNT", "1");
     #[cfg(target_os = "linux")]
     select_nvidia_driver();
 }

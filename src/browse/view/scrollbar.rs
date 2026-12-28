@@ -13,7 +13,7 @@ const THUMB_MIN_H: f32 = 48.;
 
 /// Height of the scrolled area and maximum scroll, as last laid out.
 fn extent(handle: &ScrollHandle) -> (f32, f32) {
-    (handle.bounds().size.height / px(1.), handle.max_offset().height / px(1.))
+    (handle.bounds().size.height / px(1.), handle.max_offset().y / px(1.))
 }
 
 /// Geometry of a scrollbar: (top of the track, height of the track, top of the

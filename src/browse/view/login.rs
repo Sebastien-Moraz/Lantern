@@ -249,7 +249,7 @@ impl Browser {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.login.step = LoginStep::Password;
                         this.login.error = None;
-                        this.login.user.read(cx).focus(window);
+                        this.login.user.update(cx, |field, cx| field.focus(window, cx));
                         cx.notify();
                     })),
                 )
@@ -337,7 +337,7 @@ impl Browser {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.login.step = LoginStep::Server;
                                 this.login.error = None;
-                                this.login.server.read(cx).focus(window);
+                                this.login.server.update(cx, |field, cx| field.focus(window, cx));
                                 cx.notify();
                             })),
                         )

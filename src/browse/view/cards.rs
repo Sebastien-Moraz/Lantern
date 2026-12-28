@@ -303,7 +303,7 @@ impl Browser {
             let h = handle.clone();
             move |_: &gpui::ClickEvent, window: &mut Window, _: &mut gpui::App| {
                 let o = h.offset();
-                let max = h.max_offset().width;
+                let max = h.max_offset().x;
                 h.set_offset(point((o.x - px(step * dir)).clamp(-max, px(0.)), o.y));
                 window.refresh();
             }

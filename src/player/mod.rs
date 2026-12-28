@@ -28,10 +28,10 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Decorations, DispatchPhase, Entity,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, RenderImage, ScrollHandle, SharedString, Transformation, Window, actions, black, canvas, div,
-    img, linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
+    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, Decorations, DispatchPhase, Entity, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Pixels, RenderImage, ScrollHandle, SharedString, Transformation, Window, actions, black, canvas, div, img,
+    linear_color_stop, linear_gradient, percentage, prelude::*, px, relative, rgb, svg, transparent_black, white,
 };
 
 use crate::icons::Icon;
@@ -270,7 +270,7 @@ pub struct Player {
 impl Player {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
 
         // mpv signals new frames and state changes from its own threads.
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
@@ -672,6 +672,10 @@ impl Player {
             has_video: self.st.has_video,
             cache_end: ps.cache_end,
         };
+        // a reload: mpv has no duration nor position until the new stream is open
+        if self.jellyfin.as_ref().is_some_and(|j| j.reloading()) && (ps.duration <= 0. || ps.pos <= 0.) {
+            (st.pos, st.duration) = (self.st.pos, self.st.duration);
+        }
         if ps.eof_gen != self.eof_gen {
             self.eof_gen = ps.eof_gen;
             // A stream cut off (network, server restarted) also ends in "end of file" once
@@ -781,7 +785,7 @@ impl Player {
         // local file: the library is unknown, the folder or file name may tell
         let anime = source.to_lowercase().contains("anime");
         let category = if anime { shaders::Category::Anime } else { shaders::Category::Other };
-        self.apply_playback_prefs(&m, category, window);
+        self.apply_playback_prefs(&m, category, window, cx);
         self.ended_naturally = false;
         match m.load(source) {
             Ok(()) => {
@@ -805,10 +809,16 @@ impl Player {
     /// Preferences applied to each new playback: languages, subtitles, speed,
     /// resume (local files), shaders, fullscreen, statistics.
     /// `category`: kind of video, which picks the shader chain.
-    pub(super) fn apply_playback_prefs(&mut self, m: &Mpv, category: shaders::Category, window: &mut Window) {
+    pub(super) fn apply_playback_prefs(
+        &mut self,
+        m: &Mpv,
+        category: shaders::Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use crate::prefs::SubMode;
         // a field of the catalogue (server address, search) no longer on screen would keep the keys
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let p = crate::prefs::get();
         let alang = p.audio_lang.mpv_alang();
         m.set_string("alang", &alang);

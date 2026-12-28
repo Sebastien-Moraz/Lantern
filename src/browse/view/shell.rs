@@ -1,7 +1,7 @@
 //! Side navigation: Home, Search, SyncPlay, libraries (with their number of
 //! titles), local files, preferences, account. Icons only below 900 px wide.
 
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, svg};
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 
 use super::{COMPACT_BELOW, SIDE_W, SIDE_W_COMPACT};
 use crate::browse::{Browser, Nav};
@@ -39,8 +39,11 @@ fn nav_item(
     enabled: bool,
     compact: bool,
 ) -> Stateful<Div> {
+    // (an SVG does not take the text color of its parent)
+    let color = if on { accent() } else { c(T2) };
     div()
         .id(id)
+        .group("nav-item")
         .h(px(40.))
         .flex_none()
         .flex()
@@ -54,7 +57,9 @@ fn nav_item(
         .when(!on, |d| d.text_color(c(T2)))
         .when(!on && enabled, |d| d.cursor_pointer().hover(|s| s.bg(c(S2)).text_color(c(T1))))
         .when(!enabled, |d| d.opacity(0.38))
-        .child(svg().path(i.path()).size(px(20.)).flex_none().when(on, |s| s.text_color(accent())))
+        .child(
+            icon(i, 20.).text_color(color).when(!on && enabled, |s| s.group_hover("nav-item", |s| s.text_color(c(T1)))),
+        )
         .when(!compact, |d| {
             d.child(div().flex_1().min_w_0().truncate().child(label.to_string())).children(count.map(|n| {
                 div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(c(T3)).child(thousands(n))

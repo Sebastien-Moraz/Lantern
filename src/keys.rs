@@ -5,8 +5,9 @@
 //! effect at the next one, without a restart.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
-use gpui::{App, KeyBinding, Keystroke, Modifiers};
+use gpui::{App, KeyBinding, Keystroke, Modifiers, OperatingSystem};
 
 use crate::i18n::{Text, tr};
 use crate::player;
@@ -17,6 +18,9 @@ pub type Overrides = BTreeMap<String, Vec<String>>;
 
 /// Keys of every shortcut, as they work now (see `table`).
 pub type Table = BTreeMap<Shortcut, Vec<String>>;
+
+/// System whose key names are used ("super" or "win").
+const OS: OperatingSystem = if cfg!(windows) { OperatingSystem::Windows } else { OperatingSystem::Linux };
 
 /// Player shortcuts are disabled while typing in a text field.
 const KEYS: Option<&str> = Some("!TextInput");
@@ -155,6 +159,7 @@ impl Shortcut {
     }
 
     fn binding(self, keystroke: &str) -> KeyBinding {
+        let keystroke = interned(keystroke);
         match self {
             Shortcut::PlayPause => KeyBinding::new(keystroke, player::PlayPause, KEYS),
             Shortcut::SeekBack5 => KeyBinding::new(keystroke, player::SeekBack5, KEYS),
@@ -177,14 +182,26 @@ impl Shortcut {
     }
 }
 
+/// `KeyBinding::new` only takes static strings: each key ever bound is kept once.
+fn interned(key: &str) -> &'static str {
+    static KEYS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut keys = KEYS.lock().unwrap();
+    if let Some(k) = keys.get(key) {
+        return k;
+    }
+    let k: &'static str = Box::leak(key.into());
+    keys.insert(k);
+    k
+}
+
 /// Canonical spelling of a key read in prefs.json; `None` if it cannot be bound
 /// (unreadable, or one of the fixed keys).
 fn normalize(key: &str) -> Option<String> {
     if key.is_empty() || key.contains(char::is_whitespace) {
         return None;
     }
-    let k = Keystroke::parse(key).ok()?;
-    (k.key != "escape" && !is_fixed(&k)).then(|| k.unparse())
+    let k = Keystroke::parse_with_os(key, OS).ok()?;
+    (k.key != "escape" && !is_fixed(&k)).then(|| k.unparse(OS))
 }
 
 /// 0-9, < and >, handled by `Player::on_key`.
@@ -320,16 +337,16 @@ pub fn capture(k: &Keystroke) -> Capture {
             } else {
                 Modifiers { control: m.control, platform: m.platform, ..Default::default() }
             };
-            Keystroke { modifiers, key: c.into(), key_char: None }.unparse()
+            Keystroke { modifiers, key: c.into(), key_char: None }.unparse(OS)
         }
-        None => k.unparse(),
+        None => k.unparse(OS),
     };
     normalize(&key).map_or(Capture::Ignore, Capture::Key)
 }
 
 /// Key as shown to the user: "Ctrl+W", "Espace", "Page préc.".
 pub fn format(key: &str) -> String {
-    let Ok(k) = Keystroke::parse(key) else { return key.into() };
+    let Ok(k) = Keystroke::parse_with_os(key, OS) else { return key.into() };
     let m = &k.modifiers;
     let mut out = String::new();
     for (on, name) in [
@@ -383,7 +400,7 @@ mod tests {
     /// Name of the action a key press triggers.
     fn pressed(map: &Keymap, key: &str, contexts: &[&str]) -> Option<&'static str> {
         let contexts: Vec<KeyContext> = contexts.iter().map(|c| KeyContext::parse(c).unwrap()).collect();
-        let (found, _) = map.bindings_for_input(&[Keystroke::parse(key).unwrap()], &contexts);
+        let (found, _) = map.bindings_for_input(&[Keystroke::parse_with_os(key, OS).unwrap()], &contexts);
         found.first().map(|b| b.action().name())
     }
 
@@ -490,7 +507,7 @@ mod tests {
 
     #[test]
     fn captured_keys() {
-        let press = |s: &str| capture(&Keystroke::parse(s).unwrap());
+        let press = |s: &str| capture(&Keystroke::parse_with_os(s, OS).unwrap());
         let key = |s: &str| Capture::Key(s.into());
         assert_eq!(press("ctrl-shift-p->P"), key("ctrl-shift-p"));
         assert_eq!(press("shift-a->A"), key("shift-a"));
@@ -533,7 +550,7 @@ mod tests {
     fn a_new_key_works_at_once_and_the_old_one_no_longer_does() {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = seen.clone();
-        gpui::Application::headless().run(move |cx| {
+        gpui_platform::headless().run(move |cx| {
             let mut o = Overrides::new();
             let look = |cx: &App| {
                 let map = cx.key_bindings();

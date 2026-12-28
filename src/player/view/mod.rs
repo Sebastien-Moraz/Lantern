@@ -158,6 +158,10 @@ impl Render for Player {
             _ => (0., false, false),
         };
         let show_ui = self.controls_visible || self.st.idle;
+        if !show_ui {
+            // (until the mouse moves, which also shows the controls again)
+            crate::HostPlatform::hide_cursor(cx);
+        }
 
         let content = div()
             .id("player")
@@ -182,7 +186,7 @@ impl Render for Player {
             .on_action(cx.listener(Self::toggle_stats))
             .on_action(cx.listener(Self::toggle_help))
             .on_key_down(cx.listener(Self::on_key))
-            .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| {
                 // scroll wheel = volume
                 if this.st.idle {
                     return;
@@ -198,7 +202,6 @@ impl Render for Player {
             .overflow_hidden()
             .bg(video_bg)
             .text_color(white())
-            .when(!show_ui, |d| d.cursor(CursorStyle::None))
             .child(self.global_mouse_listener(cx))
             .child(self.video_layer(video_corners, cx))
             .child(self.center_overlays())

@@ -26,6 +26,15 @@ pub enum Btn {
     Ghost,
 }
 
+/// Group of a button's icon: an SVG has no colour of its own and does not take its
+/// parent's, so it follows the button's hover state through this group.
+const BUTTON: &str = "button";
+
+/// Icon of a button: `color`, and `hover` while the mouse is over the button.
+fn button_icon(i: Icon, sz: f32, color: Hsla, hover: Hsla) -> Svg {
+    icon(i, sz).text_color(color).group_hover(BUTTON, move |s| s.text_color(hover))
+}
+
 /// Text button (40 px high, radius 8), with an optional icon.
 pub fn button(
     id: impl Into<gpui::ElementId>,
@@ -41,6 +50,7 @@ pub fn button(
     };
     div()
         .id(id)
+        .group(BUTTON)
         .h(px(40.))
         .px(px(18.))
         .flex()
@@ -57,16 +67,21 @@ pub fn button(
         .when_some(bg, |d, bg| d.bg(bg))
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(active_bg))
-        .when_some(i, |d, i| d.child(svg().path(i.path()).size(px(16.)).flex_none()))
+        .when_some(i, |d, i| d.child(button_icon(i, 16., fg, hover_fg)))
         .child(label.into())
 }
 
 /// Square icon button (36 px, or 44 px during playback).
 pub fn icon_button(id: impl Into<gpui::ElementId>, i: Icon, large: bool) -> Stateful<Div> {
+    icon_button_colored(id, i, large, if large { white() } else { c(T2) })
+}
+
+/// Same, with the icon in `color` (white on hover).
+pub fn icon_button_colored(id: impl Into<gpui::ElementId>, i: Icon, large: bool, color: Hsla) -> Stateful<Div> {
     let size = if large { 44. } else { 36. };
-    let color = if large { white() } else { c(T2) };
     div()
         .id(id)
+        .group(BUTTON)
         .size(px(size))
         .flex()
         .flex_none()
@@ -74,15 +89,14 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, i: Icon, large: bool) -> Stat
         .justify_center()
         .rounded(px(8.))
         .cursor_pointer()
-        .text_color(color)
-        .hover(|s| s.bg(white().opacity(0.12)).text_color(white()))
+        .hover(|s| s.bg(white().opacity(0.12)))
         .active(|s| s.bg(white().opacity(0.2)))
-        .child(svg().path(i.path()).size(px(if large { 24. } else { 20. })).flex_none())
+        .child(button_icon(i, if large { 24. } else { 20. }, color, white()))
 }
 
 /// Active variant (icon in the accent color), e.g. subtitles enabled.
 pub fn icon_button_on(id: impl Into<gpui::ElementId>, i: Icon, large: bool, on: bool) -> Stateful<Div> {
-    icon_button(id, i, large).when(on, |d| d.text_color(accent()))
+    if on { icon_button_colored(id, i, large, accent()) } else { icon_button(id, i, large) }
 }
 
 /// Filter chip ("Non vus", genres).
@@ -93,9 +107,10 @@ pub fn chip(
     on: bool,
 ) -> Stateful<Div> {
     let a = accent();
-    let fg = if on { on_accent() } else { c(T2) };
+    let (fg, hover_fg) = if on { (on_accent(), on_accent()) } else { (c(T2), c(T1)) };
     div()
         .id(id)
+        .group(BUTTON)
         .h(px(32.))
         .px_3()
         .flex()
@@ -109,8 +124,8 @@ pub fn chip(
         .cursor_pointer()
         .text_color(fg)
         .when(on, |d| d.bg(a).border_color(a))
-        .when(!on, |d| d.border_color(c(LINE)).hover(|s| s.border_color(c(0x566070)).text_color(c(T1))))
-        .when_some(i, |d, i| d.child(svg().path(i.path()).size(px(16.)).flex_none()))
+        .when(!on, |d| d.border_color(c(LINE)).hover(move |s| s.border_color(c(0x566070)).text_color(hover_fg)))
+        .when_some(i, |d, i| d.child(button_icon(i, 16., fg, hover_fg)))
         .child(label.into())
 }
 
@@ -245,8 +260,10 @@ pub fn mini_spinner(id: impl Into<gpui::ElementId>) -> impl IntoElement {
 /// Title bar button (44 × 38). We stop the propagation of the mouse click
 /// so that the title bar does not start a window move.
 pub fn window_button(id: &'static str, i: Icon, close: bool) -> Stateful<Div> {
+    let (hover_bg, hover_fg) = if close { (c(0xC42B3A), white()) } else { (c(S3), c(T1)) };
     div()
         .id(id)
+        .group(BUTTON)
         .w(px(44.))
         .h(px(38.))
         .flex()
@@ -255,9 +272,7 @@ pub fn window_button(id: &'static str, i: Icon, close: bool) -> Stateful<Div> {
         .cursor_pointer()
         // (Windows: the bar behind is the window's drag area; the button must cover it)
         .occlude()
-        .text_color(c(T2))
-        .when(close, |d| d.hover(|s| s.bg(c(0xC42B3A)).text_color(white())))
-        .when(!close, |d| d.hover(|s| s.bg(c(S3)).text_color(c(T1))))
+        .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(svg().path(i.path()).size(px(16.)).flex_none())
+        .child(button_icon(i, 16., c(T2), hover_fg))
 }

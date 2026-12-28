@@ -6,11 +6,11 @@
 
 mod catalogue;
 mod detail;
+mod groups;
 mod login;
 mod navigation;
 mod offline;
 mod search;
-mod groups;
 mod view;
 mod workers;
 
@@ -578,7 +578,7 @@ impl Browser {
         this.check_update(false, cx);
         // not logged in yet: the cursor is in the server field
         if this.client.is_none() {
-            this.login.server.read(cx).focus(window);
+            this.login.server.update(cx, |field, cx| field.focus(window, cx));
             this.scan_network(cx);
         }
         this
@@ -688,7 +688,6 @@ impl Browser {
         self.images.cancel_pending();
         self.action_error = None;
     }
-
 }
 
 #[cfg(test)]
