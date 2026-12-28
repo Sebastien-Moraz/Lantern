@@ -41,6 +41,8 @@ tar = { version = "0.4", default-features = false }
 
 # the tests of the Windows update run on Linux
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# self-signed certificate of a test server (mpv/mod.rs)
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]

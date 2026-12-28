@@ -77,6 +77,20 @@ pub struct Gpu {
 // NVML can be called from any thread, and its device handles belong to none.
 unsafe impl Send for Gpu {}
 
+/// NVIDIA's library, shipped with the driver.
+#[cfg(not(windows))]
+unsafe fn load_nvml() -> Option<Library> {
+    unsafe { Library::new("libnvidia-ml.so.1") }.ok()
+}
+
+/// NVIDIA's library, which the driver installs in System32. It is only looked for there: a
+/// `nvml.dll` left in the program's folder or in the current one must not be run.
+#[cfg(windows)]
+unsafe fn load_nvml() -> Option<Library> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WindowsLibrary};
+    unsafe { WindowsLibrary::load_with_flags("nvml.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok().map(Into::into)
+}
+
 impl Gpu {
     pub fn open() -> Option<Self> {
         Self::open_nvml().or_else(Self::open_sysfs)
@@ -84,9 +98,7 @@ impl Gpu {
 
     fn open_nvml() -> Option<Self> {
         unsafe {
-            // shipped with the driver: `libnvidia-ml.so.1` on Linux, `nvml.dll` on Windows
-            let name = if cfg!(windows) { "nvml.dll" } else { "libnvidia-ml.so.1" };
-            let lib = Library::new(name).ok()?;
+            let lib = load_nvml()?;
             let init: Symbol<extern "C" fn() -> i32> = lib.get(b"nvmlInit_v2").ok()?;
             if init() != NVML_SUCCESS {
                 return None;

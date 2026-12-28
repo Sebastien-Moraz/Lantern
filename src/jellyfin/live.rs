@@ -303,7 +303,7 @@ fn listen(
         if payload_len(&buf).is_some_and(|len| len > MAX_MESSAGE as u64) {
             return Err("message too long".into());
         }
-        if answers && last_heard.elapsed() > keep_alive * 3 {
+        if answers && last_heard.elapsed() > keep_alive.saturating_mul(3) {
             return Err("the server went silent".into());
         }
         if last_sent.elapsed() >= keep_alive {
@@ -320,6 +320,9 @@ fn listen(
 
 /// Type of the server's answer to a keep-alive ("ForceKeepAlive" is another message).
 const ANSWER: &[u8] = br#""KeepAlive""#;
+
+/// Limits of the keep-alive interval, whatever the server asks for.
+const KEEP_ALIVE_SECS: std::ops::RangeInclusive<u64> = 5..=300;
 
 /// A message of the server; returns the keep-alive interval when it gives one.
 fn handle(message: &[u8], changed: &Changes, commands: &mpsc::Sender<RemoteCommand>) -> Option<Duration> {
@@ -340,7 +343,10 @@ fn handle(message: &[u8], changed: &Changes, commands: &mpsc::Sender<RemoteComma
         let _ = commands.send(command);
     }
     // "ForceKeepAlive": the server drops the connection after `Data` seconds of silence
-    (m.kind == "ForceKeepAlive").then(|| Duration::from_secs((m.data.as_u64().unwrap_or(60) / 2).max(5)))
+    (m.kind == "ForceKeepAlive").then(|| {
+        let secs = m.data.as_u64().unwrap_or(60) / 2;
+        Duration::from_secs(secs.clamp(*KEEP_ALIVE_SECS.start(), *KEEP_ALIVE_SECS.end()))
+    })
 }
 
 /// The command carried by a message, `None` if it holds none that Lantern follows.
@@ -590,6 +596,15 @@ mod tests {
         handle(br#"{"MessageType":"LibraryChanged","Data":{}}"#, &changed, &tx);
         assert_eq!(changed.take(), (true, false));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_keep_alive_interval_stays_within_limits() {
+        for (data, secs) in [(0, 5), (9, 5), (60, 30), (600, 300), (601, 300), (u64::MAX, 300)] {
+            let message = format!(r#"{{"MessageType":"ForceKeepAlive","Data":{data}}}"#);
+            let every = handle(message.as_bytes(), &Changes::default(), &mpsc::channel().0);
+            assert_eq!(every, Some(Duration::from_secs(secs)), "{data}");
+        }
     }
 
     /// The commands a message gives; it must not pass for a change of the catalogue.

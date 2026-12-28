@@ -82,6 +82,15 @@ fn is_software(renderer: &str) -> bool {
     r.contains("llvmpipe") || r.contains("softpipe") || r.contains("lavapipe") || r.contains("swrast")
 }
 
+/// Text returned by `glGetString`, which is null when the context is unusable.
+fn gl_string(text: *const u8) -> Result<String, String> {
+    if text.is_null() {
+        return Err("glGetString returned nothing".into());
+    }
+    // SAFETY: when not null, OpenGL returns a static string ending with a NUL.
+    Ok(unsafe { CStr::from_ptr(text as *const c_char) }.to_string_lossy().into_owned())
+}
+
 impl GlContext {
     /// Creates a windowless OpenGL context on a hardware GPU and makes it current
     /// on the calling thread.
@@ -196,8 +205,15 @@ impl GlContext {
         // eglSwapBuffers must not block when the window is hidden.
         let _ = egl.swap_interval(display, 0);
         let fns = Self::load_fns(&egl)?;
-        let renderer =
-            unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }.to_string_lossy().into_owned();
+        let renderer = match gl_string((fns.get_string)(GL_RENDERER)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = egl.make_current(display, None, None, None);
+                let _ = egl.destroy_surface(display, surface);
+                let _ = egl.destroy_context(display, context);
+                return Err(e);
+            }
+        };
         Ok(Self { egl, display, context, surface: Some(surface), fns, renderer, depth, fbo: 0, tex: 0, size: (0, 0) })
     }
 
@@ -281,8 +297,14 @@ impl GlContext {
         egl.make_current(display, None, None, Some(context)).map_err(|e| format!("eglMakeCurrent: {e}"))?;
 
         let fns = Self::load_fns(egl)?;
-        let renderer =
-            unsafe { CStr::from_ptr((fns.get_string)(GL_RENDERER) as *const c_char) }.to_string_lossy().into_owned();
+        let renderer = match gl_string((fns.get_string)(GL_RENDERER)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = egl.make_current(display, None, None, None);
+                let _ = egl.destroy_context(display, context);
+                return Err(e);
+            }
+        };
         if is_software(&renderer) {
             let _ = egl.make_current(display, None, None, None);
             let _ = egl.destroy_context(display, context);
@@ -390,5 +412,16 @@ impl Drop for GlContext {
         let _ = self.egl.destroy_context(self.display, self.context);
         // No eglTerminate: the EGLDisplay is shared per Wayland connection (a single
         // object for the whole window); closing it would cut off any other context.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_opengl_string_is_an_error() {
+        assert!(gl_string(std::ptr::null()).is_err());
+        assert_eq!(gl_string(c"Some GPU".as_ptr() as *const u8), Ok("Some GPU".into()));
     }
 }

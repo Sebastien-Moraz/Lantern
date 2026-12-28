@@ -391,6 +391,23 @@ pub struct TrickplayInfo {
     pub interval: u32,
 }
 
+impl TrickplayInfo {
+    /// Largest side of a JPEG: no sheet can be bigger.
+    const MAX_SHEET_SIDE: u32 = 65_535;
+
+    /// Thumbnails per sheet; `None` if the sizes given by the server make no sense (zero, or a
+    /// sheet larger than any JPEG).
+    pub fn per_sheet(&self) -> Option<u32> {
+        let side_ok = |size: u32, count: u32| {
+            size.checked_mul(count).is_some_and(|side| (1..=Self::MAX_SHEET_SIDE).contains(&side))
+        };
+        if !side_ok(self.width, self.tile_width) || !side_ok(self.height, self.tile_height) {
+            return None;
+        }
+        self.tile_width.checked_mul(self.tile_height)
+    }
+}
+
 /// Section detected in the video ("Intro Skipper" plugin or server-side chapters).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -421,7 +438,8 @@ impl Item {
     /// Previews of the file `source_id`, in the smallest width of at least 240 px.
     pub fn trickplay_for(&self, source_id: &str) -> Option<TrickplayInfo> {
         let by_width = self.trickplay.as_ref()?.get(source_id)?;
-        let mut v: Vec<TrickplayInfo> = by_width.values().copied().filter(|t| t.thumbnail_count > 0).collect();
+        let usable = |t: &TrickplayInfo| t.thumbnail_count > 0 && t.per_sheet().is_some();
+        let mut v: Vec<TrickplayInfo> = by_width.values().copied().filter(usable).collect();
         v.sort_by_key(|t| t.width);
         v.iter().find(|t| t.width >= 240).or(v.last()).copied()
     }
@@ -768,6 +786,34 @@ mod tests {
 
     fn person(id: &str, kind: &str) -> Person {
         Person { id: id.into(), kind: kind.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn previews_with_impossible_sizes_are_ignored() {
+        let good =
+            TrickplayInfo { width: 320, height: 180, tile_width: 10, tile_height: 10, thumbnail_count: 5, interval: 1 };
+        assert_eq!(good.per_sheet(), Some(100));
+        let bad = [
+            TrickplayInfo { width: 0, ..good },
+            TrickplayInfo { height: 0, ..good },
+            TrickplayInfo { tile_width: 0, ..good },
+            TrickplayInfo { tile_height: 0, ..good },
+            TrickplayInfo { width: u32::MAX, ..good },
+            TrickplayInfo { height: u32::MAX, ..good },
+            TrickplayInfo { tile_width: u32::MAX, ..good },
+            TrickplayInfo { tile_height: u32::MAX, ..good },
+            TrickplayInfo { tile_width: 1 << 16, tile_height: 1 << 16, ..good },
+        ];
+        let item = |infos: &[TrickplayInfo]| {
+            let by_width = infos.iter().enumerate().map(|(i, t)| (i.to_string(), *t)).collect();
+            Item { trickplay: Some(HashMap::from([("s".to_string(), by_width)])), ..Default::default() }
+        };
+        for info in bad {
+            assert_eq!(info.per_sheet(), None, "{info:?}");
+            assert!(item(&[info]).trickplay_for("s").is_none(), "{info:?}");
+            // the other sizes of the file remain usable
+            assert_eq!(item(&[info, good]).trickplay_for("s").map(|t| t.tile_width), Some(10), "{info:?}");
+        }
     }
 
     #[test]

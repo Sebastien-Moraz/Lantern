@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{CLIENT_NAME, CLIENT_VERSION};
 
 /// What is remembered between two launches.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub server: String,
     pub server_name: String,
@@ -15,6 +15,23 @@ pub struct Session {
     pub device_id: String,
     /// Version of the user's avatar, if the server told there is one.
     pub primary_image_tag: Option<String>,
+}
+
+/// By hand: the token gives access to the account and must not end up in a log.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // (all the fields are named: a new one must be thought of here)
+        let Self { server, server_name, user_id, user_name, token: _, device_id, primary_image_tag } = self;
+        f.debug_struct("Session")
+            .field("server", server)
+            .field("server_name", server_name)
+            .field("user_id", user_id)
+            .field("user_name", user_name)
+            .field("token", &"[REDACTED]")
+            .field("device_id", device_id)
+            .field("primary_image_tag", primary_image_tag)
+            .finish()
+    }
 }
 
 impl Session {
@@ -101,4 +118,18 @@ pub(crate) fn authorization(s: &Session) -> String {
         h.push_str(&format!(r#", Token="{}""#, s.token));
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_is_not_shown_by_debug() {
+        let s = Session { user_name: "someone".into(), token: "very-secret".into(), ..Default::default() };
+        for shown in [format!("{s:?}"), format!("{s:#?}")] {
+            assert!(!shown.contains("very-secret"), "{shown}");
+            assert!(shown.contains("[REDACTED]") && shown.contains("someone"), "{shown}");
+        }
+    }
 }

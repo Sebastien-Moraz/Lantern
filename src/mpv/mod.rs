@@ -247,8 +247,19 @@ impl Mpv {
             let (name, v) = (c_string(k)?, c_string(v)?);
             check(unsafe { mpv_set_option_string(raw, name.as_ptr(), v.as_ptr()) }, k)
         };
-        // Essential: the video goes through the render API, not through an mpv window.
-        opt("vo", "libmpv")?;
+        // Essential options: without one of them, no player.
+        for (k, v) in [
+            // the video goes through the render API, not through an mpv window
+            ("vo", "libmpv"),
+            // the server's certificate is checked (off by default with some versions of mpv):
+            // the stream URLs contain the Jellyfin token
+            ("tls-verify", "yes"),
+        ] {
+            if let Err(e) = opt(k, v) {
+                unsafe { mpv_terminate_destroy(raw) };
+                return Err(e);
+            }
+        }
         // Convenience options: a failure (option missing depending on the version) is not fatal.
         for (k, v) in [
             // Hardware decoding, frames copied back to RAM (adjusted later if GPU rendering
@@ -879,6 +890,92 @@ mod tests {
             assert_eq!(get(), "");
             mpv_terminate_destroy(handle.0);
         }
+    }
+
+    /// HTTPS server on the loopback address, whose certificate no authority has signed: it
+    /// sends a short sound to whoever accepts it. Returns its URL and the requests received.
+    #[cfg(target_os = "linux")]
+    fn untrusted_https_server() -> (String, Arc<AtomicU64>) {
+        use std::io::{Read, Write};
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key.into())
+            .unwrap();
+        let config = Arc::new(config);
+
+        // WAV: half a second of silence, 8000 Hz, mono, 16 bits
+        let data = [0u8; 8000];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://127.0.0.1:{}/sound.wav", listener.local_addr().unwrap().port());
+        let requests = Arc::new(AtomicU64::new(0));
+        let received = requests.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), tcp);
+                // (a client that refuses the certificate leaves here, without a request)
+                let mut request = [0; 4096];
+                if !matches!(tls.read(&mut request), Ok(n) if n > 0) {
+                    continue;
+                }
+                received.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                );
+                let _ = tls.write_all(head.as_bytes()).and_then(|()| tls.write_all(&wav));
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+        (url, requests)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_with_an_untrusted_certificate_is_refused() {
+        let (url, requests) = untrusted_https_server();
+        let mpv = Mpv::new(|_| {}, None).unwrap();
+        mpv.set_string("ao", "null");
+        // state once the file is open or refused (no `load`: the sound needs no rendering)
+        let open = || {
+            let before = mpv.state();
+            mpv.command(&["loadfile", &url]).unwrap();
+            let limit = Instant::now() + Duration::from_secs(20);
+            loop {
+                let now = mpv.state();
+                if now.file_gen > before.file_gen || now.error_gen > before.error_gen {
+                    return now;
+                }
+                assert!(Instant::now() < limit, "mpv neither opened nor refused the file");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let refused = open();
+        assert_eq!((refused.file_gen, refused.error_gen), (0, 1), "{}", refused.error);
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "the URL was sent to an untrusted server");
+
+        // the certificate was the only reason: the same file opens without the check
+        mpv.set_string("tls-verify", "no");
+        let opened = open();
+        assert_eq!((opened.file_gen, opened.error_gen), (1, 1), "{}", opened.error);
+        assert!(requests.load(Ordering::SeqCst) > 0);
     }
 
     #[test]

@@ -153,7 +153,8 @@ fn worker(
     wake: Receiver<()>,
     on_ready: impl Fn(),
 ) {
-    let per_sheet = (info.tile_width * info.tile_height).max(1);
+    // (`trickplay_for` already leaves such previews aside)
+    let Some(per_sheet) = info.per_sheet() else { return };
     let sheet_count = info.thumbnail_count.div_ceil(per_sheet);
     let mut sheets = Sheets::default();
     let mut decoded: Option<(u32, RgbaImage)> = None;
@@ -215,7 +216,8 @@ fn worker(
 
 /// Crops thumbnail number `pos` out of a decoded sheet → GPUI image (BGRA).
 fn crop(sheet: &RgbaImage, info: &TrickplayInfo, pos: u32) -> Option<RenderImage> {
-    let (x, y) = ((pos % info.tile_width) * info.width, (pos / info.tile_width) * info.height);
+    let x = pos.checked_rem(info.tile_width)?.checked_mul(info.width)?;
+    let y = pos.checked_div(info.tile_width)?.checked_mul(info.height)?;
     // the last sheet may be smaller; the actual image takes precedence over the metadata
     let w = info.width.min(sheet.width().checked_sub(x)?);
     let h = info.height.min(sheet.height().checked_sub(y)?);
@@ -248,6 +250,17 @@ mod tests {
         // shown again later: one more try
         assert!(!s.may_fetch(0, now));
         assert!(s.may_fetch(0, now + RETRY_AFTER));
+    }
+
+    #[test]
+    fn impossible_sizes_give_no_thumbnail() {
+        let sheet = RgbaImage::new(4, 4);
+        let info =
+            TrickplayInfo { width: 2, height: 2, tile_width: 2, tile_height: 2, thumbnail_count: 4, interval: 1 };
+        assert!(crop(&sheet, &info, 3).is_some());
+        assert!(crop(&sheet, &TrickplayInfo { tile_width: 0, ..info }, 3).is_none());
+        assert!(crop(&sheet, &TrickplayInfo { width: u32::MAX, ..info }, 3).is_none());
+        assert!(crop(&sheet, &TrickplayInfo { tile_width: 1, height: u32::MAX, ..info }, 3).is_none());
     }
 
     #[test]
