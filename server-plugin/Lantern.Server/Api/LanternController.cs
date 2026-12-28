@@ -24,6 +24,7 @@ public sealed class LanternController(
     IUserManager userManager,
     ISessionManager sessionManager,
     ISyncPlayManager syncPlayManager,
+    RequestLimiter limiter,
     ILogger<LanternController> logger) : ControllerBase
 {
     private const string ClientName = "Lantern";
@@ -41,10 +42,16 @@ public sealed class LanternController(
     [HttpGet("Quotes")]
     public ActionResult GetQuotes([FromQuery] string? query, [FromQuery] int limit = 20)
     {
-        var user = userManager.GetUserById(UserId());
-        if (user is null)
+        var userId = UserId();
+        if (userId == Guid.Empty)
         {
             // API key: no user whose access rights could be applied
+            return Forbid();
+        }
+
+        var user = userManager.GetUserById(userId);
+        if (user is null)
+        {
             return StatusCode(StatusCodes.Status403Forbidden);
         }
 
@@ -52,6 +59,12 @@ public sealed class LanternController(
         if (query.Length < 2)
         {
             return new JsonResult(new QuotesResponse([]), _json);
+        }
+
+        using var search = limiter.TryStartSearch(userId);
+        if (search is null)
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests);
         }
 
         var items = new Dictionary<Guid, BaseItem>();
@@ -80,6 +93,16 @@ public sealed class LanternController(
         }
 
         var userId = UserId();
+        if (userId == Guid.Empty)
+        {
+            return Forbid();
+        }
+
+        if (!limiter.TryAcceptEvent(userId))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests);
+        }
+
         var user = userManager.GetUserById(userId);
         var deviceId = User.FindFirstValue("Jellyfin-DeviceId");
         var session = sessionManager.Sessions

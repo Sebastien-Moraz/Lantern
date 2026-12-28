@@ -1,5 +1,6 @@
 using Lantern.Server.Quotes;
 using Lantern.Server.Subtitles;
+using Microsoft.Data.Sqlite;
 
 namespace Lantern.Server.Tests;
 
@@ -98,5 +99,56 @@ public sealed class QuoteIndexTests : IDisposable
         var reopened = new QuoteIndex(Path.Combine(_folder.Path, "lantern", "quotes.db"));
         var hit = Assert.Single(reopened.Search("été", 5, _ => true, CancellationToken.None));
         Assert.Equal(new QuoteHit(_film, 20, 25, "L'été sera chaud", "fre"), hit);
+    }
+
+    [Fact]
+    public void LimitsTheQuery()
+    {
+        Assert.Equal(["\"p\""], QuoteIndex.MatchExpressions("p"));
+        Assert.Equal(["\"je p\"", "\"je\" AND \"p\""], QuoteIndex.MatchExpressions("je p"));
+        Assert.Equal(["\"pè\" *"], QuoteIndex.MatchExpressions("pè"));
+
+        var words = QuoteIndex.MatchExpressions(string.Join(' ', Enumerable.Range(10, 30)))[1];
+        Assert.Equal(12, words.Split(" AND ").Length);
+        Assert.Equal([$"\"{new string('a', 200)}\" *"], QuoteIndex.MatchExpressions(new string('a', 5000)));
+    }
+
+    [Fact]
+    public void ReadsALimitedNumberOfRows()
+    {
+        var index = new QuoteIndex(Path.Combine(_folder.Path, "lantern", "quotes.db")) { MaxRowsExamined = 2 };
+        var asked = new List<Guid>();
+        Assert.Empty(index.Search("père", 20, id =>
+        {
+            asked.Add(id);
+            return false;
+        }, CancellationToken.None));
+        Assert.Equal([_film], asked);
+    }
+
+    [Fact]
+    public void CanBeCancelled()
+    {
+        using var cancelled = new CancellationTokenSource();
+        Assert.ThrowsAny<OperationCanceledException>(() => _index.Search("père", 20, _ =>
+        {
+            cancelled.Cancel();
+            return true;
+        }, cancelled.Token));
+        Assert.ThrowsAny<OperationCanceledException>(() => _index.Search("père", 20, _ => true, cancelled.Token));
+        Assert.NotEmpty(Search("père"));
+    }
+
+    [Fact]
+    public async Task CancellationInterruptsSqlite()
+    {
+        // Ranking this many lines takes SQLite long enough to be stopped before it returns the first one
+        Put(Guid.NewGuid(), [.. Enumerable.Repeat("je suis là " + string.Join(' ', Enumerable.Repeat("encore", 30)), 100_000)]);
+        using var cancelled = new CancellationTokenSource(20);
+        var asked = false;
+        var thrown = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Task.Run(() => _index.Search("je suis", 20, _ => asked = true, cancelled.Token)));
+        Assert.IsType<SqliteException>(thrown.InnerException);
+        Assert.False(asked);
     }
 }

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Lantern.Server.Subtitles;
 
@@ -59,4 +60,59 @@ public class SubtitleParserTests
         Assert.Equal("père", SubtitleParser.Decode([.. Encoding.Unicode.Preamble, .. Encoding.Unicode.GetBytes("père")]));
         Assert.Equal("père", SubtitleParser.Decode([0x70, 0xE8, 0x72, 0x65]));
     }
+
+    [Theory]
+    [InlineData(@"{\p1", ".ass")]
+    [InlineData(@"{\p1", ".srt")]
+    [InlineData(@"{\p1}{", ".ass")]
+    [InlineData(@"{\p1}{\p", ".srt")]
+    [InlineData("{", ".ass")]
+    [InlineData(@"{\", ".srt")]
+    public void ReadsUnclosedDrawingTagsQuickly(string tag, string extension)
+    {
+        var text = string.Concat(Enumerable.Repeat(tag, (64 * 1024 / tag.Length) + 1));
+        var content = extension == ".ass"
+            ? "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,," + text
+            : "1\n00:00:01,000 --> 00:00:02,000\n" + text;
+        var watch = Stopwatch.StartNew();
+        var cues = SubtitleParser.Parse(content, extension);
+        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(500), $"parsed in {watch.Elapsed}");
+        Assert.All(cues, cue => Assert.True(cue.Text.Length <= SubtitleParser.MaxCueLength));
+    }
+
+    [Theory]
+    [InlineData(@"a{\p1}m 0 0{\p0}b", "a b")]
+    [InlineData(@"a{\p1}m 0 0", "a")]
+    [InlineData(@"a{\p4}x{\i1}y{\p0\p1}z{\p0}b", "a b")]
+    [InlineData(@"a{\pos(1,2)}b{\p0}c", "abc")]
+    [InlineData(@"a {note} {{\an8}b {open", "a {note} {b {open")]
+    public void RemovesDrawingsAndOverrides(string text, string expected) => Assert.Equal(expected, SubtitleParser.CleanText(text));
+
+    [Fact]
+    public void CutsLongLinesAfterTheFormatting()
+    {
+        var drawing = @"{\p1}" + new string('m', 10_000) + @"{\p0}";
+        Assert.Equal("end", SubtitleParser.CleanText(drawing + "end"));
+        Assert.Equal(SubtitleParser.MaxCueLength, SubtitleParser.CleanText(new string('a', 10_000)).Length);
+        var emoji = SubtitleParser.CleanText("a" + string.Concat(Enumerable.Repeat("\U0001F602", 3000)));
+        Assert.Equal(SubtitleParser.MaxCueLength - 1, emoji.Length);
+    }
+
+    [Fact]
+    public void ReadsALimitedNumberOfLines()
+    {
+        var content = new StringBuilder();
+        for (var i = 0; i <= SubtitleParser.MaxCues; i++)
+        {
+            content.Append("00:00:01.000 --> 00:00:02.000\n").Append(i).Append("x\n\n");
+        }
+
+        Assert.Equal(SubtitleParser.MaxCues, SubtitleParser.Parse(content.ToString(), ".vtt").Count);
+    }
+
+    [Theory]
+    [InlineData(".srt", "1\n00:00:01,000 --> 00:00:02,000\nUn\n")]
+    [InlineData(".ass", "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Un")]
+    public void CanBeCancelled(string extension, string content) =>
+        Assert.Throws<OperationCanceledException>(() => SubtitleParser.Parse(content, extension, new CancellationToken(true)));
 }

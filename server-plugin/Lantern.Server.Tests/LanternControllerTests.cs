@@ -40,13 +40,16 @@ public sealed class LanternControllerTests : IDisposable
     private readonly ISyncPlayManager _syncPlay = Substitute.For<ISyncPlayManager>();
     private readonly User _user = new("Zoé \"Z\"", "x", "y");
     private readonly Guid _group = Guid.NewGuid();
+    private readonly FakeTime _time = new();
+    private readonly RequestLimiter _limiter;
     private readonly LanternController _controller;
 
     public LanternControllerTests()
     {
         _index = new QuoteIndex(Path.Combine(_folder.Path, "quotes.db"));
         _users.GetUserById(_user.Id).Returns(_user);
-        _controller = new LanternController(_index, _library, _users, _sessions, _syncPlay, NullLogger<LanternController>.Instance);
+        _limiter = new RequestLimiter(_time);
+        _controller = new LanternController(_index, _library, _users, _sessions, _syncPlay, _limiter, NullLogger<LanternController>.Instance);
         SignIn(_user.Id);
 
         var own = Session("own", "Lantern", _user.Username, _user.Id);
@@ -149,8 +152,13 @@ public sealed class LanternControllerTests : IDisposable
     public async Task RequiresAUser()
     {
         SignIn(Guid.Empty);
+        Assert.IsType<ForbidResult>(_controller.GetQuotes("père"));
+        Assert.IsType<ForbidResult>(await Post("pause", null));
+        _users.DidNotReceive().GetUserById(Guid.Empty);
+
+        // A user that is gone
+        SignIn(Guid.NewGuid());
         Assert.Equal(403, Assert.IsType<StatusCodeResult>(_controller.GetQuotes("père")).StatusCode);
-        Assert.Equal(403, Assert.IsType<StatusCodeResult>(await Post("pause", null)).StatusCode);
     }
 
     [Fact]
@@ -215,5 +223,47 @@ public sealed class LanternControllerTests : IDisposable
             new GroupInfoDto(_group, "Soirée", GroupStateType.Playing, ["Ana"], DateTime.UtcNow));
         Assert.Equal(403, Assert.IsType<StatusCodeResult>(await Post("pause", null)).StatusCode);
         Assert.Empty(Sent());
+    }
+
+    [Fact]
+    public void LimitsSimultaneousSearchesPerUserAndInTotal()
+    {
+        var own = Enumerable.Range(0, RequestLimiter.MaxSearchesPerUser).Select(_ => _limiter.TryStartSearch(_user.Id)!).ToList();
+        Assert.Equal(429, Assert.IsType<StatusCodeResult>(_controller.GetQuotes("père")).StatusCode);
+
+        own[0].Dispose();
+        own[0].Dispose(); // frees one place only
+        Assert.IsType<JsonResult>(_controller.GetQuotes("père"));
+        Assert.NotNull(_limiter.TryStartSearch(_user.Id)); // the request gave its place back
+        Assert.Null(_limiter.TryStartSearch(_user.Id));
+
+        var others = Enumerable.Range(0, RequestLimiter.MaxSearches - RequestLimiter.MaxSearchesPerUser)
+            .Select(_ => _limiter.TryStartSearch(Guid.NewGuid())).ToList();
+        Assert.All(others, Assert.NotNull);
+        Assert.Null(_limiter.TryStartSearch(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public async Task LimitsTheSyncPlayEventsOfAUser()
+    {
+        for (var i = 0; i < RequestLimiter.MaxEventsPerSecond; i++)
+        {
+            Assert.IsType<NoContentResult>(await Post("pause", null));
+        }
+
+        Assert.Equal(429, Assert.IsType<StatusCodeResult>(await Post("pause", null)).StatusCode);
+        Assert.True(_limiter.TryAcceptEvent(Guid.NewGuid()));
+
+        _time.Now += TimeSpan.FromSeconds(1).Ticks;
+        Assert.IsType<NoContentResult>(await Post("pause", null));
+    }
+
+    private sealed class FakeTime : TimeProvider
+    {
+        public long Now { get; set; }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Now;
     }
 }

@@ -28,7 +28,7 @@ public interface ISubtitleReader
 
 public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor playback, ILogger<SubtitleReader> logger) : ISubtitleReader
 {
-    private const long MaxFileSize = 32 * 1024 * 1024;
+    internal const long MaxFileSize = 32 * 1024 * 1024;
 
     // What ffmpeg prints (never translated) when the disks, the network or the memory let it down
     private static readonly string[] _machineErrors =
@@ -42,13 +42,18 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
 
     public async Task<IReadOnlyList<SubtitleCue>> ReadFileAsync(string path, CancellationToken cancellationToken)
     {
+        CheckSize(path);
+        var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        return SubtitleParser.Parse(SubtitleParser.Decode(bytes), Path.GetExtension(path), cancellationToken);
+    }
+
+    /// <summary>To call before reading a subtitle file into memory.</summary>
+    internal static void CheckSize(string path)
+    {
         if (new FileInfo(path).Length > MaxFileSize)
         {
             throw new InvalidDataException("Subtitle file too large");
         }
-
-        var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-        return SubtitleParser.Parse(SubtitleParser.Decode(bytes), Path.GetExtension(path));
     }
 
     public async Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(
@@ -67,14 +72,16 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
             if (exitCode != 0)
             {
                 var message = errors.Trim();
-                var failure = $"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}";
+                var failure = $"ffmpeg exited with code {exitCode}: {message[^Math.Min(message.Length, 500)..]}";
                 throw IsMachineFailure(exitCode, message) ? new IOException(failure) : new InvalidDataException(failure);
             }
 
             var tracks = new List<IReadOnlyList<SubtitleCue>>();
             foreach (var output in outputs)
             {
-                tracks.Add(SubtitleParser.Parse(await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false), ".srt"));
+                CheckSize(output);
+                var text = await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false);
+                tracks.Add(SubtitleParser.Parse(text, ".srt", cancellationToken));
             }
 
             return tracks;
@@ -94,11 +101,14 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor p
 
     internal static IReadOnlyList<string> Arguments(string mediaPath, IReadOnlyList<int> streamIndexes, IReadOnlyList<string> outputs) =>
     [
-        // "file:" so that a colon in the name is not taken for a protocol
-        "-nostdin", "-y", "-v", "error", "-i", "file:" + mediaPath,
+        // "file:" so that a colon in the name is not taken for a protocol. The whitelist keeps a crafted
+        // file (playlist…) from making ffmpeg open anything on the network
+        "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file,crypto,data", "-i", "file:" + mediaPath,
         .. streamIndexes.Zip(outputs).SelectMany(track => (string[])
         [
-            "-map", "0:" + track.First.ToString(CultureInfo.InvariantCulture), "-f", "srt", "file:" + track.Second,
+            // One byte more than accepted: an output that ffmpeg cut short is then refused, not read
+            "-map", "0:" + track.First.ToString(CultureInfo.InvariantCulture),
+            "-fs", (MaxFileSize + 1).ToString(CultureInfo.InvariantCulture), "-f", "srt", "file:" + track.Second,
         ]),
     ];
 

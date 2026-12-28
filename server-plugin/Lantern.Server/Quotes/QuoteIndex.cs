@@ -18,6 +18,11 @@ public sealed class QuoteIndex
     // and can be replaced without another index.
     private const int LineBits = 20;
 
+    // What one search may ask for: what a user types is much shorter
+    private const int MaxQueryLength = 200;
+    private const int MaxWords = 12;
+    private const int MinPrefixLength = 2;
+
     private readonly string _path;
     private readonly string _connectionString;
     private readonly Lock _initLock = new();
@@ -28,6 +33,9 @@ public sealed class QuoteIndex
         _path = path;
         _connectionString = new SqliteConnectionStringBuilder { DataSource = path, DefaultTimeout = 30 }.ToString();
     }
+
+    /// <summary>Most rows one search reads, hidden items included.</summary>
+    internal int MaxRowsExamined { get; init; } = 20_000;
 
     public (long Items, long Lines) Count()
     {
@@ -131,41 +139,54 @@ public sealed class QuoteIndex
         var results = new List<QuoteHit>();
         var seen = new HashSet<long>();
         var visible = new Dictionary<Guid, bool>();
+        cancellationToken.ThrowIfCancellationRequested();
         using var connection = Open();
+        // Also stops SQLite while it looks for the next row or ranks them (SqliteCommand.Cancel does nothing)
+        using var interrupt = cancellationToken.Register(() => SQLitePCL.raw.sqlite3_interrupt(connection.Handle));
+        var examined = 0;
         var expressions = MatchExpressions(query);
         // Ranking a single word only favours the short lines, and takes seconds on a word that is
         // everywhere ("je"): in that case the lines come in the order of the index
         var order = expressions.Count > 1 ? "rank" : "rowid";
-        foreach (var expression in expressions)
+        try
         {
-            using var command = connection.CreateCommand();
-            command.CommandText = $"""
-                SELECT lines.rowid, items.item_id, lines.start_ticks, lines.end_ticks, lines.text, items.language
-                FROM lines JOIN items ON items.id = lines.rowid >> {LineBits}
-                WHERE lines MATCH $query ORDER BY lines.{order}
-                """;
-            command.Parameters.AddWithValue("$query", expression);
-            using var reader = command.ExecuteReader();
-            // Read row by row: how many are hidden from this user is not known in advance
-            while (results.Count < limit && reader.Read())
+            foreach (var expression in expressions)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var itemId = Guid.ParseExact(reader.GetString(1), "N");
-                if (!visible.TryGetValue(itemId, out var allowed))
+                using var command = connection.CreateCommand();
+                command.CommandText = $"""
+                    SELECT lines.rowid, items.item_id, lines.start_ticks, lines.end_ticks, lines.text, items.language
+                    FROM lines JOIN items ON items.id = lines.rowid >> {LineBits}
+                    WHERE lines MATCH $query ORDER BY lines.{order}
+                    """;
+                command.Parameters.AddWithValue("$query", expression);
+                using var reader = command.ExecuteReader();
+                // Read row by row: how many are hidden from this user is not known in advance
+                while (results.Count < limit && examined < MaxRowsExamined && reader.Read())
                 {
-                    visible[itemId] = allowed = isVisible(itemId);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    examined++;
+                    var itemId = Guid.ParseExact(reader.GetString(1), "N");
+                    if (!visible.TryGetValue(itemId, out var allowed))
+                    {
+                        visible[itemId] = allowed = isVisible(itemId);
+                    }
+
+                    if (allowed && seen.Add(reader.GetInt64(0)))
+                    {
+                        results.Add(new QuoteHit(itemId, reader.GetInt64(2), reader.GetInt64(3), reader.GetString(4), reader.GetString(5)));
+                    }
                 }
 
-                if (allowed && seen.Add(reader.GetInt64(0)))
+                if (results.Count >= limit || examined >= MaxRowsExamined)
                 {
-                    results.Add(new QuoteHit(itemId, reader.GetInt64(2), reader.GetInt64(3), reader.GetString(4), reader.GetString(5)));
+                    break;
                 }
             }
-
-            if (results.Count >= limit)
-            {
-                break;
-            }
+        }
+        catch (SqliteException e) when (e.SqliteErrorCode == SQLitePCL.raw.SQLITE_INTERRUPT && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("Search cancelled", e, cancellationToken);
         }
 
         return results;
@@ -173,7 +194,8 @@ public sealed class QuoteIndex
 
     /// <summary>
     /// The FTS5 queries to try, in order. Every word is quoted, so that nothing typed by the user is
-    /// taken for the query syntax. The last word may be incomplete: the search runs while typing.
+    /// taken for the query syntax. The last word may be incomplete: the search runs while typing. A single
+    /// letter is not completed, as it would match much of the index.
     /// </summary>
     internal static IReadOnlyList<string> MatchExpressions(string query)
     {
@@ -184,8 +206,9 @@ public sealed class QuoteIndex
         }
 
         var last = words.Count - 1;
-        var all = string.Join(" AND ", words.Select((word, i) => Term(word, i == last)));
-        return words.Count == 1 ? [all] : [$"\"{string.Join(' ', words)}\" *", all];
+        var prefix = words[last].EnumerateRunes().Count() >= MinPrefixLength;
+        var all = string.Join(" AND ", words.Select((word, i) => Term(word, prefix && i == last)));
+        return words.Count == 1 ? [all] : [$"\"{string.Join(' ', words)}\"{(prefix ? " *" : string.Empty)}", all];
     }
 
     /// <summary>One word; the "oe" and "œ" spellings are equivalent (the tokenizer does not know it).</summary>
@@ -200,6 +223,7 @@ public sealed class QuoteIndex
     /// <summary>Splits like the unicode61 tokenizer: runs of letters and digits.</summary>
     private static List<string> Words(string query)
     {
+        query = query[..Math.Min(query.Length, MaxQueryLength)];
         var words = new List<string>();
         var word = new StringBuilder();
         // Lone surrogates cannot be normalized, and are not part of a word anyway
@@ -222,7 +246,7 @@ public sealed class QuoteIndex
             words.Add(word.ToString());
         }
 
-        return words;
+        return words.Count > MaxWords ? words[..MaxWords] : words;
     }
 
     private static string Key(Guid itemId) => itemId.ToString("N", CultureInfo.InvariantCulture);

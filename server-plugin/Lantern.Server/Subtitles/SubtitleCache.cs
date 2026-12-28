@@ -33,8 +33,9 @@ public sealed class SubtitleCache(IPathManager pathManager)
                 return [];
             }
 
+            SubtitleReader.CheckSize(path);
             var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-            return SubtitleParser.Parse(SubtitleParser.Decode(bytes), extension);
+            return SubtitleParser.Parse(SubtitleParser.Decode(bytes), extension, cancellationToken);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

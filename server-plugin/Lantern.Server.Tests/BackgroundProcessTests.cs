@@ -36,6 +36,15 @@ public sealed class BackgroundProcessTests : IDisposable
     }
 
     [Fact]
+    public async Task KeepsOnlyTheEndOfTheErrors()
+    {
+        var (exitCode, errors) = await Run("i=0; while [ $i -lt 2000 ]; do echo 0123456789 >&2; i=$((i + 1)); done; echo last >&2", _limits);
+        Assert.Equal(0, exitCode);
+        Assert.Equal(BackgroundProcess.MaxErrorLength, errors.Length);
+        Assert.EndsWith("0123456789\nlast\n", errors, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task RunsWithoutIoniceAndNice()
     {
         var start = BackgroundProcess.StartInfo(_folder.Script("echo \"$1\" >&2"), ["a b"], useShell: true);

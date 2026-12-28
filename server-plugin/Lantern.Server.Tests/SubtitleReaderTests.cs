@@ -74,7 +74,10 @@ public sealed class SubtitleReaderTests : IDisposable
         var output = line.Split("file:")[2].Split(' ')[0];
         Assert.False(Directory.Exists(Path.GetDirectoryName(output)));
         Assert.Equal(
-            ["-nostdin", "-y", "-v", "error", "-i", "file:/a b.mkv", "-map", "0:4", "-f", "srt", "file:/t/0", "-map", "0:2", "-f", "srt", "file:/t/1"],
+            [
+                "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file,crypto,data", "-i", "file:/a b.mkv",
+                "-map", "0:4", "-fs", "33554433", "-f", "srt", "file:/t/0", "-map", "0:2", "-fs", "33554433", "-f", "srt", "file:/t/1",
+            ],
             SubtitleReader.Arguments("/a b.mkv", [4, 2], ["/t/0", "/t/1"]));
     }
 
@@ -161,6 +164,34 @@ public sealed class SubtitleReaderTests : IDisposable
         var reader = Reader(_folder.Script($"echo '{error}' >&2; exit {exitCode}"));
         var thrown = await Assert.ThrowsAnyAsync<Exception>(() => reader.ExtractAsync("/x", [0], _limits, CancellationToken.None));
         Assert.IsType(transient ? typeof(IOException) : typeof(InvalidDataException), thrown);
+    }
+
+    [Fact]
+    public async Task RefusesSubtitleFilesThatAreTooLarge()
+    {
+        var large = Path.Combine(_folder.Path, "large.srt");
+        using (var file = File.Create(large))
+        {
+            file.SetLength(SubtitleReader.MaxFileSize + 1);
+        }
+
+        var reader = Reader(_folder.Script($$"""
+            for a in "$@"; do
+              [ "$last" = srt ] && cp '{{large}}' "${a#file:}"
+              last=$a
+            done
+            """));
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ReadFileAsync(large, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidDataException>(() => reader.ExtractAsync("/x", [0], _limits, CancellationToken.None));
+
+        var movie = new Movie { Id = Guid.NewGuid(), Path = Path.Combine(_folder.Path, "film.mkv") };
+        await File.WriteAllTextAsync(movie.Path, "video");
+        var video = new FileInfo(movie.Path);
+        await File.WriteAllTextAsync(large + ".meta", $"{video.Length}:{video.LastWriteTimeUtc.Ticks}");
+        var paths = Substitute.For<IPathManager>();
+        paths.GetSubtitlePath(default!, default, default!).ReturnsForAnyArgs(large);
+        var track = new MediaStream { Type = MediaStreamType.Subtitle, Index = 0, Codec = "subrip" };
+        await Assert.ThrowsAsync<InvalidDataException>(() => new SubtitleCache(paths).ReadAsync(movie, track, CancellationToken.None));
     }
 
     [Fact]

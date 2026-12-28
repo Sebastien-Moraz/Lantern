@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Extensions.Logging;
 
 namespace Lantern.Server.Subtitles;
@@ -19,6 +20,9 @@ public sealed record ExtractionLimits(TimeSpan Timeout, long BytesPerSecond, boo
 /// </summary>
 internal static class BackgroundProcess
 {
+    /// <summary>How much of the end of the error output is kept: a broken file can make ffmpeg print without end.</summary>
+    internal const int MaxErrorLength = 8 * 1024;
+
     private const int SigCont = 18;
     private const int SigStop = 19;
 
@@ -43,7 +47,7 @@ internal static class BackgroundProcess
         };
     }
 
-    /// <summary>Returns the exit code and the error output.</summary>
+    /// <summary>Returns the exit code and the end of the error output.</summary>
     public static async Task<(int ExitCode, string Errors)> RunAsync(
         string command,
         IEnumerable<string> arguments,
@@ -63,7 +67,7 @@ internal static class BackgroundProcess
                 LowerPriority(process);
             }
 
-            var errors = process.StandardError.ReadToEndAsync(cancellationToken);
+            var errors = ReadTailAsync(process.StandardError, cancellationToken);
             await SuperviseAsync(process, limits, playback, logger, cancellationToken).ConfigureAwait(false);
             return (process.ExitCode, await errors.ConfigureAwait(false));
         }
@@ -77,6 +81,23 @@ internal static class BackgroundProcess
                 await Task.WhenAny(process.WaitForExitAsync(CancellationToken.None), Task.Delay(_killWait, CancellationToken.None)).ConfigureAwait(false);
             }
         }
+    }
+
+    private static async Task<string> ReadTailAsync(StreamReader reader, CancellationToken cancellationToken)
+    {
+        var tail = new StringBuilder();
+        var buffer = new char[4096];
+        int read;
+        while ((read = await reader.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            tail.Append(buffer, 0, read);
+            if (tail.Length > MaxErrorLength)
+            {
+                tail.Remove(0, tail.Length - MaxErrorLength);
+            }
+        }
+
+        return tail.ToString();
     }
 
     /// <summary>What the process read so far, page cache included. Null when unknown.</summary>

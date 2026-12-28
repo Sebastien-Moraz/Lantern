@@ -11,6 +11,15 @@ public readonly record struct SubtitleCue(long StartTicks, long EndTicks, string
 /// <summary>Turns SubRip, WebVTT and (Advanced) SubStation Alpha files into plain text cues.</summary>
 public static partial class SubtitleParser
 {
+    /// <summary>Longest text of one line, formatting blocks and drawings excluded.</summary>
+    internal const int MaxCueLength = 4 * 1024;
+
+    /// <summary>Most lines read from one file, before repetitions are merged.</summary>
+    internal const int MaxCues = 100_000;
+
+    // A safety net: every expression below runs in linear time on a line of MaxCueLength
+    private const int RegexTimeout = 1000;
+
     private static readonly string[] _lineBreaks = ["\r\n", "\n", "\r"];
 
     static SubtitleParser()
@@ -23,10 +32,20 @@ public static partial class SubtitleParser
     public static bool IsSupported(string? extension) =>
         extension?.ToLowerInvariant() is ".srt" or ".vtt" or ".ass" or ".ssa";
 
-    public static IReadOnlyList<SubtitleCue> Parse(string content, string extension)
+    /// <exception cref="InvalidDataException">A line takes too long to read.</exception>
+    public static IReadOnlyList<SubtitleCue> Parse(string content, string extension, CancellationToken cancellationToken = default)
     {
-        var cues = extension.ToLowerInvariant() is ".ass" or ".ssa" ? ParseAss(content) : ParseTimedBlocks(content);
-        return Deduplicate(cues.OrderBy(cue => cue.StartTicks));
+        var cues = extension.ToLowerInvariant() is ".ass" or ".ssa"
+            ? ParseAss(content, cancellationToken)
+            : ParseTimedBlocks(content, cancellationToken);
+        try
+        {
+            return Deduplicate(cues.Take(MaxCues).OrderBy(cue => cue.StartTicks));
+        }
+        catch (RegexMatchTimeoutException e)
+        {
+            throw new InvalidDataException("Subtitle content too complex to read", e);
+        }
     }
 
     /// <summary>
@@ -50,12 +69,13 @@ public static partial class SubtitleParser
     }
 
     /// <summary>SubRip and WebVTT: a timing line, then text up to the next blank line.</summary>
-    private static IEnumerable<SubtitleCue> ParseTimedBlocks(string content)
+    private static IEnumerable<SubtitleCue> ParseTimedBlocks(string content, CancellationToken cancellationToken)
     {
         var lines = content.Split(_lineBreaks, StringSplitOptions.None);
         var text = new List<string>();
         for (var i = 0; i < lines.Length; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var timing = TimingLine().Match(lines[i]);
             if (!timing.Success)
             {
@@ -83,13 +103,16 @@ public static partial class SubtitleParser
         }
     }
 
-    private static IEnumerable<SubtitleCue> ParseAss(string content)
+    private static IEnumerable<SubtitleCue> ParseAss(string content, CancellationToken cancellationToken)
     {
         // The usual layout, replaced by the "Format:" line of the [Events] section
         string[] columns = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"];
+        var start = Array.IndexOf(columns, "start");
+        var end = Array.IndexOf(columns, "end");
         var inEvents = false;
         foreach (var raw in content.Split(_lineBreaks, StringSplitOptions.None))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var line = raw.Trim();
             if (line.StartsWith('['))
             {
@@ -98,20 +121,19 @@ public static partial class SubtitleParser
             else if (inEvents && line.StartsWith("Format:", StringComparison.OrdinalIgnoreCase))
             {
                 columns = [.. line["Format:".Length..].Split(',').Select(column => column.Trim().ToLowerInvariant())];
+                start = Array.IndexOf(columns, "start");
+                end = Array.IndexOf(columns, "end");
             }
             else if (inEvents && line.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
             {
                 // The text comes last and may contain commas
                 var fields = line["Dialogue:".Length..].Split(',', columns.Length);
-                var start = Array.IndexOf(columns, "start");
-                var end = Array.IndexOf(columns, "end");
                 if (fields.Length != columns.Length || start < 0 || end < 0)
                 {
                     continue;
                 }
 
-                var text = AssDrawing().Replace(fields[^1], " ");
-                text = AssBraces().Replace(text, string.Empty);
+                var text = RemoveBlocks(RemoveDrawings(fields[^1]), "{");
                 var cue = MakeCue(ParseTime(fields[start]), ParseTime(fields[end]), text);
                 if (cue is not null)
                 {
@@ -132,8 +154,7 @@ public static partial class SubtitleParser
     /// <summary>Removes the formatting and puts the text on one line.</summary>
     public static string CleanText(string text)
     {
-        text = AssDrawing().Replace(text, " ");
-        text = AssOverride().Replace(text, string.Empty);
+        text = Truncate(RemoveBlocks(RemoveDrawings(text), "{\\"));
         text = AssBreak().Replace(text, " ");
         text = Tag().Replace(text, string.Empty);
         text = WebUtility.HtmlDecode(text);
@@ -141,6 +162,86 @@ public static partial class SubtitleParser
         text = Invisible().Replace(text, string.Empty);
         return Whitespace().Replace(text, " ").Trim();
     }
+
+    /// <summary>
+    /// The first "{...}" block from <paramref name="from"/> that begins with <paramref name="opening"/>. When
+    /// this one is not closed, neither are the next ones: the callers stay linear.
+    /// </summary>
+    private static bool NextBlock(string text, int from, string opening, out int open, out int close)
+    {
+        open = text.IndexOf(opening, from, StringComparison.Ordinal);
+        close = open < 0 ? -1 : text.IndexOf('}', open + 1);
+        return close >= 0;
+    }
+
+    private static string RemoveBlocks(string text, string opening)
+    {
+        var result = new StringBuilder(text.Length);
+        var copied = 0;
+        while (NextBlock(text, copied, opening, out var open, out var close))
+        {
+            result.Append(text, copied, open - copied);
+            copied = close + 1;
+        }
+
+        return result.Append(text, copied, text.Length - copied).ToString();
+    }
+
+    /// <summary>
+    /// Replaces the vector drawings with a space: from a {\p1} block to the next {\p0} one, or to the end.
+    /// Written by hand: a regular expression takes cubic time on unclosed blocks.
+    /// </summary>
+    private static string RemoveDrawings(string text)
+    {
+        var result = new StringBuilder(text.Length);
+        var copied = 0;
+        var from = 0;
+        while (NextBlock(text, from, "{", out var open, out var close))
+        {
+            from = close + 1;
+            if (!StartsDrawing(text.AsSpan(open, close - open)))
+            {
+                continue;
+            }
+
+            var end = text.Length;
+            while (NextBlock(text, from, "{", out var next, out var nextClose))
+            {
+                if (text.AsSpan(next, nextClose - next).Contains(@"\p0", StringComparison.Ordinal))
+                {
+                    end = next;
+                    break;
+                }
+
+                from = nextClose + 1;
+            }
+
+            result.Append(text, copied, open - copied).Append(' ');
+            copied = from = end;
+        }
+
+        return result.Append(text, copied, text.Length - copied).ToString();
+    }
+
+    /// <summary>Whether the block holds \p1 to \p9.</summary>
+    private static bool StartsDrawing(ReadOnlySpan<char> block)
+    {
+        for (var at = block.IndexOf(@"\p"); at >= 0; at = block.IndexOf(@"\p"))
+        {
+            block = block[(at + 2)..];
+            if (block.Length > 0 && block[0] is >= '1' and <= '9')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string Truncate(string text) =>
+        text.Length <= MaxCueLength
+            ? text
+            : text[..(char.IsHighSurrogate(text[MaxCueLength - 1]) ? MaxCueLength - 1 : MaxCueLength)];
 
     /// <summary>"01:02:03,456", "02:03.456" (WebVTT) or "1:02:03.45" (SubStation Alpha).</summary>
     private static long? ParseTime(string value)
@@ -180,32 +281,22 @@ public static partial class SubtitleParser
         return result;
     }
 
-    [GeneratedRegex(@"^\s*((?:\d{1,3}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})")]
+    [GeneratedRegex(@"^\s*((?:\d{1,3}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})\s*-->\s*((?:\d{1,3}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})", RegexOptions.None, RegexTimeout)]
     private static partial Regex TimingLine();
 
-    [GeneratedRegex(@"^\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$")]
+    [GeneratedRegex(@"^\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$", RegexOptions.None, RegexTimeout)]
     private static partial Regex Time();
 
-    /// <summary>A vector drawing: from {\p1} to {\p0}, or to the end.</summary>
-    [GeneratedRegex(@"\{[^}]*\\p[1-9][^}]*\}.*?(?=\{[^}]*\\p0[^}]*\}|$)", RegexOptions.Singleline)]
-    private static partial Regex AssDrawing();
-
-    [GeneratedRegex(@"\{[^}]*\}")]
-    private static partial Regex AssBraces();
-
-    [GeneratedRegex(@"\{\\[^}]*\}")]
-    private static partial Regex AssOverride();
-
-    [GeneratedRegex(@"\\[Nnh]")]
+    [GeneratedRegex(@"\\[Nnh]", RegexOptions.None, RegexTimeout)]
     private static partial Regex AssBreak();
 
     /// <summary>HTML and WebVTT tags, including karaoke timestamps. Not "&lt;3" nor "a &lt; b".</summary>
-    [GeneratedRegex(@"</?[a-zA-Z][^<>]*>|</>|<\d[\d:.]*>")]
+    [GeneratedRegex(@"</?[a-zA-Z][^<>]*>|</>|<\d[\d:.]*>", RegexOptions.None, RegexTimeout)]
     private static partial Regex Tag();
 
-    [GeneratedRegex(@"[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u00AD]")]
+    [GeneratedRegex(@"[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF\u00AD]", RegexOptions.None, RegexTimeout)]
     private static partial Regex Invisible();
 
-    [GeneratedRegex(@"\s+")]
+    [GeneratedRegex(@"\s+", RegexOptions.None, RegexTimeout)]
     private static partial Regex Whitespace();
 }
