@@ -1,212 +1,227 @@
+<div align="center">
+
+<img src="assets/lantern.svg" alt="Lantern" width="96" height="96" />
+
 # Lantern
 
-Un lecteur pour ton serveur [Jellyfin](https://jellyfin.org), en deux applications :
+**Native client for [Jellyfin](https://jellyfin.org) — Desktop (Linux & Windows) and Android TV.**
 
-- **Ordinateur** (Linux sous Wayland, Windows) : en Rust, avec GPUI pour l'interface et libmpv pour la lecture.
-- **Android TV / Google TV** : en Kotlin, avec Jetpack Compose et la même libmpv.
+[![Latest Release](https://img.shields.io/github/v/release/Sebastien-Moraz/Lantern?style=flat-square&color=FF8C2B&label=release)](https://github.com/Sebastien-Moraz/Lantern/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Sebastien-Moraz/Lantern/ci.yml?branch=master&style=flat-square&label=CI)](https://github.com/Sebastien-Moraz/Lantern/actions/workflows/ci.yml)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20Android%20TV-1f2937?style=flat-square)](#download)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-4b5563?style=flat-square)](LICENSE)
 
-L'interface est disponible en français et en anglais. L'application pour ordinateur lit aussi les fichiers locaux, sans serveur, et permet le téléchargement hors-ligne.
+[Download](#download) · [Features](#features) · [Server Plugin](#jellyfin-server-plugin-lanternserver) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source)
 
-## Ce que Lantern sait faire
+</div>
 
-**Catalogue**
-- Accueil avec « Reprendre », « À suivre » et « Favoris », bibliothèques, playlists, collections et recherche (titres, acteurs, réalisateurs, ainsi que répliques de sous-titres avec lecture directe au bon passage via le plugin serveur `Lantern.Server`).
-- Bibliothèques triées par nom, date d'ajout, année, note, durée ou au hasard, avec panneau « Filtres » unifié (non vus, favoris, 4K, HDR, note minimale, décennie/année et multi-genres).
-- Fiches des films et des séries : choix de version, actions par épisode, favoris, sagas/collections, distribution, titres similaires, bande-annonce, informations techniques.
-- Page d'un acteur, avec tous ses titres présents sur le serveur.
-- Catalogue tenu à jour en direct : un ajout ou une lecture sur un autre appareil apparaît sans recharger.
-- Plusieurs comptes (avec avatars), sur un ou plusieurs serveurs, sans se déconnecter.
-- Connexion par Quick Connect ou par mot de passe, serveur trouvé tout seul sur le réseau local.
-- Vérification de mise à jour (GitHub Releases) dans « À propos ».
+---
 
-**Lecture**
-- Lecture directe du fichier d'origine, ou transcodage par le serveur si une qualité plus basse est choisie.
-- Choix de la langue et des sous-titres (français, anglais, japonais, espagnol, allemand, italien, portugais, coréen, originale ; incrustation serveur des sous-titres image en transcodage), réglages du son (dialogues, mode nuit, normalisation, passthrough HDMI, vitesse, volume).
-- Aperçus et chapitres sur la barre de progression, saut des génériques, écran « Épisode suivant » avec compte à rebours.
-- **SyncPlay** : regarder ensemble dans un groupe synchronisé entre appareils (avec événements de groupe et réactions rapides lorsque le plugin serveur `Lantern.Server` est installé).
-- Pilotage à distance depuis Jellyfin Web ou l'application mobile : lancer un titre, pause, avance, arrêt, épisode suivant.
-- Sur ordinateur : téléchargement et lecture hors-ligne (avec synchronisation de la progression au retour en ligne), agrandissement de l'image par shaders (Anime4K, FSRCNNX) réglable par catégorie, aide et personnalisation des raccourcis clavier.
+Lantern consists of two native applications powered by the same playback engine (`libmpv`), plus an optional Jellyfin server plugin. The interface is available in **English** and **French**.
 
-Les bandes-annonces s'ouvrent dans YouTube : le navigateur sur ordinateur, l'application YouTube sur la TV.
+| Component | Platforms | Stack | Highlights |
+|---|---|---|---|
+| **Lantern Desktop** | Linux (Wayland), Windows | Rust · GPUI · `libmpv` | Direct play & transcoding, local files, offline downloads, GPU shaders |
+| **Lantern TV** | Android TV, Google TV | Kotlin · Jetpack Compose · `libmpv` | Remote-first UI, HDMI passthrough, audio filters |
+| **Lantern.Server** *(optional)* | Jellyfin Server 12.4+ | C# · .NET 10 | Subtitle quote search, SyncPlay group events & quick reactions |
 
-### Limite connue : l'accueil de Google TV
+## Download
 
-Lantern transmet ses titres en cours à la rangée « Continuer à regarder » du système, par l'interface
-prévue par Android. Sur le Google TV testé, les titres sont bien enregistrés mais l'accueil ne les
-affiche pas. Il semble réservé à certaines applications ; la documentation de Google ne le précise pas.
-L'affichage sur un accueil Android TV classique n'a pas été vérifié.
+Prebuilt binaries are available on [**GitHub Releases**](https://github.com/Sebastien-Moraz/Lantern/releases/latest), with built-in in-app updates and SHA-256 verification under *About*:
 
-## Compiler
+| Platform | Package | Notes |
+|---|---|---|
+| **Linux (x86_64)** | `.AppImage` or `.tar.gz` | Requires a Wayland session |
+| **Windows (x86_64)** | `.zip` | Extract the folder and run `lantern.exe` |
+| **Android TV / Google TV** | `.apk` | Sideload via `adb` or a file manager |
+| **Jellyfin Plugin** | Plugin repository | One-click install from the Jellyfin dashboard ([see below](#jellyfin-server-plugin-lanternserver)) |
+
+## Features
+
+### Library & Accounts
+- **Home & browsing**: *Continue Watching*, *Next Up*, and *Favorites* rows, libraries, playlists, collections, and global search (titles, actors, directors, plus **subtitle quote search** jumping straight to the matching timestamp via `Lantern.Server`).
+- **Sorting & filters**: sort by name, date added, year, rating, runtime, or random; unified *Filters* panel (unwatched, favorites, 4K, HDR, minimum rating, decade/year, and multi-genre).
+- **Detail pages**: version picker, per-episode actions, favorites, collections/sagas, cast, similar titles, trailers, and technical media info.
+- **Actor pages**: full filmography available on the server.
+- **Live updates**: library additions and playback progress from other devices appear automatically without reloading.
+- **Multi-account & multi-server**: switch between accounts (with avatars) across one or more servers without signing out; automatic local network discovery; sign in with Quick Connect or password.
+- **Updates**: check and install updates directly from *About* (GitHub Releases).
+
+### Playback, Audio & SyncPlay
+- **Direct play or transcoding**: play the original file untouched, or transcode on the server when a lower quality is selected.
+- **Audio & subtitles**: track selection (English, French, Japanese, Spanish, German, Italian, Portuguese, Korean, original; server-side image subtitle burn-in during transcoding).
+- **Sound controls**: dialogue boost, night mode, loudness normalization, HDMI passthrough, playback speed, and volume.
+- **Viewing comfort**: seekbar thumbnails and chapters, intro skip, and *Next Episode* countdown overlay.
+- **SyncPlay**: watch together in synchronized groups across devices (with group events and quick reactions when `Lantern.Server` is installed).
+- **Remote control**: control playback from Jellyfin Web or the mobile app (play, pause, seek, stop, next episode).
+- **Desktop extras**: local file playback without a server, **offline downloads & playback** (progress syncs automatically when back online), GPU upscaling shaders (**Anime4K**, **FSRCNNX**) configurable per category, and customizable keyboard shortcuts.
+
+> [!NOTE]
+> - Trailers open in YouTube (web browser on desktop, YouTube app on TV).
+> - **Known limitation (Google TV home screen)**: Lantern publishes in-progress titles to Android's system *Continue Watching* channel via the standard API. On the tested Google TV device, entries are stored properly but not displayed on the home screen (Google appears to restrict this row to select apps). Standard Android TV launchers have not been tested.
+
+## Jellyfin Server Plugin (`Lantern.Server`)
+
+Optional (requires **Jellyfin 12.4+**). Unlocks **subtitle quote search** (library subtitle indexing) and **SyncPlay group events & reactions** (*"who paused?"*, quick reactions). Indexing is gentle on disks: reads are capped at 30 MB/s and automatically pause during active playback (configurable in the plugin settings).
+
+### Install from the Jellyfin Dashboard
+
+1. In **Dashboard → Plugins → Manage Repositories**, add:
+   ```text
+   https://raw.githubusercontent.com/Sebastien-Moraz/Lantern/master/manifest.json
+   ```
+2. Install **Lantern** from the catalog, then restart Jellyfin.
+
+Jellyfin automatically downloads future plugin updates and applies them on the next restart.
+
+<details>
+<summary>Manual build & publishing a new plugin release</summary>
+
+#### Build manually
+
+Requirements: `curl` and `zip` (the .NET 10 SDK is downloaded once into `target/`).
+
+```sh
+scripts/build-plugin.sh
+```
+
+Extract `target/plugin-dist/Lantern.Server-<version>.zip` into `<Jellyfin data dir>/plugins/Lantern_<version>/` and restart Jellyfin.
+
+#### Publish a version
+
+Bump the version in `server-plugin/Lantern.Server/Lantern.Server.csproj` (`Version`, `AssemblyVersion`) and `server-plugin/meta.json` (`version`, `changelog`), then push a `v*` tag. The release workflow attaches the zip to the GitHub Release and updates `manifest.json` (with its MD5 checksum) on `master`.
+
+</details>
+
+## Keyboard Shortcuts
+
+Customizable in **Preferences** (unless marked *fixed*).
+
+| Key | Action |
+|---|---|
+| <kbd>Space</kbd>, <kbd>K</kbd> | Play / pause |
+| <kbd>←</kbd> <kbd>→</kbd> | Seek backward / forward 5 s |
+| <kbd>J</kbd> <kbd>L</kbd> | Seek backward / forward 10 s |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Volume |
+| <kbd>M</kbd> | Mute |
+| <kbd>F</kbd>, <kbd>F11</kbd> | Fullscreen |
+| <kbd>C</kbd> | Next subtitle track |
+| <kbd>S</kbd> | Skip intro |
+| <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>[</kbd> <kbd>]</kbd> | Previous / next chapter |
+| <kbd>I</kbd> | Playback stats |
+| <kbd>?</kbd>, <kbd>F1</kbd> | Keyboard shortcuts help |
+| <kbd>&lt;</kbd> <kbd>&gt;</kbd> | Decrease / increase playback speed *(fixed)* |
+| <kbd>0</kbd>–<kbd>9</kbd> | Jump to 0–90% of the video *(fixed)* |
+| <kbd>Esc</kbd> | Close menu, exit fullscreen, or go back *(fixed)* |
+| <kbd>Backspace</kbd>, <kbd>Ctrl</kbd>+<kbd>W</kbd> | Close video |
+| <kbd>Q</kbd>, <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quit |
+
+## Build from Source
 
 ### Linux
 
-Il faut Rust (édition 2024), une session Wayland et libmpv : `mpv-devel` sous Fedora, `libmpv-dev` sous
-Debian et Ubuntu.
+Requirements: Rust (2024 edition), a Wayland session, and `libmpv` (`mpv-devel` on Fedora, `libmpv-dev` on Debian/Ubuntu).
 
 ```sh
 cargo run --release
 ```
 
-Au premier lancement, Lantern ajoute son icône et son lanceur dans `~/.local/share`.
+On first launch, Lantern installs its icon and desktop entry into `~/.local/share`.
 
-### Windows (depuis Linux)
+### Windows (cross-compiled from Linux)
 
-Il faut `rustup`, `curl`, `tar`, `7z` et `wine` (pour compiler les shaders Direct3D avec le `fxc.exe` de Microsoft). Le reste est téléchargé dans `target/`.
+Requirements: `rustup`, `curl`, `tar`, `7z`, and `wine` (used to compile Direct3D shaders with Microsoft's `fxc.exe`). The rest of the toolchain is downloaded into `target/`.
 
 ```sh
 scripts/build-windows.sh
 ```
 
-Copie ensuite tout le dossier `target/windows-dist/Lantern/` sur le PC et lance `lantern.exe`.
+Copy the entire `target/windows-dist/Lantern/` folder to Windows and run `lantern.exe`.
 
 ### Android TV
 
-Il faut un JDK 17 ou plus récent, `curl` et `unzip`. Le script télécharge le SDK Android dans `target/`
-et en accepte les licences.
+Requirements: JDK 17+, `curl`, and `unzip`. The script downloads the Android SDK into `target/` and accepts its licenses automatically. Developer mode and USB/network debugging must be enabled on the TV.
 
 ```sh
 scripts/build-android.sh
-adb connect <adresse de la TV>
+adb connect <TV address>
 adb install -r target/android-dist/Lantern-tv.apk
 ```
 
-Le mode développeur et le débogage doivent être activés sur la TV.
+<details>
+<summary>Android TV options: Dolby/DTS passthrough (FFmpeg) & APK signing</summary>
 
-Pour activer le passthrough Dolby / DTS (envoi direct à un ampli ou une barre de son via HDMI) ainsi
-que les filtres audio ffmpeg (normalisation du volume, renfort des dialogues, mode nuit sans mixage
-stéréo), lance d'abord :
+#### Dolby / DTS Passthrough & FFmpeg Audio Filters
+
+To enable HDMI passthrough to an AVR or soundbar as well as FFmpeg audio filters (loudness normalization, dialogue boost, night mode without stereo downmix), build FFmpeg first:
 
 ```sh
 scripts/build-android-ffmpeg.sh
 scripts/build-android.sh
 ```
 
-Sans cette première étape, l'APK fonctionne normalement mais le son reste décodé par l'appareil.
-Même avec les bibliothèques FFmpeg embarquées, le passthrough HDMI est désactivé par défaut (à activer
-dans *Réglages → Son* si le volume est géré par la TV ou l'ampli).
+Without this step, the APK works normally but audio is decoded on the device. HDMI passthrough is disabled by default (enable it in *Settings → Audio*).
 
-#### Signature de l'APK (release publique)
+#### APK Signing (public releases)
 
-Par défaut, `assembleRelease` utilise la clé debug locale pour le sideloading personnel. Pour
-produire un APK distribuable avec une clé stable entre machines et mises à jour, crée un keystore
-(hors du dépôt) puis configure soit `android/keystore.properties` (ignoré par git) :
+By default, `assembleRelease` signs with the local debug key. To sign distributable APKs with a stable release key across updates, create a keystore outside the repository and configure `android/keystore.properties` (git-ignored):
 
 ```properties
-storeFile=/chemin/vers/lantern-release.jks
+storeFile=/path/to/lantern-release.jks
 storePassword=...
 keyAlias=lantern
 keyPassword=...
 ```
 
-soit les variables d'environnement `LANTERN_KEYSTORE_FILE`, `LANTERN_KEYSTORE_PASSWORD`,
-`LANTERN_KEY_ALIAS` et `LANTERN_KEY_PASSWORD`.
+Or set the environment variables `LANTERN_KEYSTORE_FILE`, `LANTERN_KEYSTORE_PASSWORD`, `LANTERN_KEY_ALIAS`, and `LANTERN_KEY_PASSWORD`.
 
-### Plugin serveur Jellyfin (`Lantern.Server`)
+</details>
 
-Optionnel. Il débloque la recherche par répliques (indexation des sous-titres de la bibliothèque) et
-les événements/réactions SyncPlay (« qui a mis en pause ? », réactions rapides). L'indexation ménage
-les disques : lecture limitée à 30 Mo/s et pause pendant les lectures, réglables dans la page du plugin.
+<details>
+<summary>Packaging (AppImage, Flatpak, Windows installer) & tests</summary>
 
-#### Depuis le tableau de bord Jellyfin
+#### Packaging
+- **AppImage (Linux)**: `scripts/build-appimage.sh` produces `target/appimage-dist/Lantern-<version>-x86_64.AppImage`.
+- **Flatpak (Linux)**: manifest and metadata live in `packaging/flatpak/`.
+- **Windows installer**: if `iscc` (Inno Setup) is on `PATH`, `scripts/build-windows.sh` also builds the installer from `packaging/windows/lantern.iss`.
 
-Le plugin demande Jellyfin 12.4 ou plus récent.
-
-1. Dans **Tableau de bord → Plugins → Gérer les dépôts** (*Repositories*), ajoute ce dépôt :
-
-   ```
-   https://raw.githubusercontent.com/Sebastien-Moraz/Lantern/master/manifest.json
-   ```
-
-2. Installe **Lantern** depuis le catalogue, puis redémarre Jellyfin.
-
-Jellyfin installe ensuite les nouvelles versions lui-même ; elles prennent effet au redémarrage suivant.
-
-Le serveur Jellyfin télécharge sans s'identifier : le dépôt GitHub et ses releases doivent être
-publics. Une version apparaît dans le catalogue une fois sa release publiée.
-
-#### À la main
-
-Il faut `curl` et `zip` (le SDK .NET 10 est téléchargé une fois dans `target/`).
+#### Tests
 
 ```sh
-scripts/build-plugin.sh
+cargo test                                      # desktop
+cd android && ./gradlew testDebugUnitTest       # Android, no TV or server needed (run build-android.sh first)
+scripts/build-plugin.sh                         # server plugin (.NET: builds and runs tests)
 ```
 
-Extrais ensuite `target/plugin-dist/Lantern.Server-<version>.zip` dans
-`<dossier de données Jellyfin>/plugins/Lantern_<version>/` puis redémarre Jellyfin.
+</details>
 
-#### Publier une version
+## Local Data
 
-Augmente le numéro dans `server-plugin/Lantern.Server/Lantern.Server.csproj` (`Version`,
-`AssemblyVersion`) et dans `server-plugin/meta.json` (`version`, `changelog`), puis pousse un tag
-`v*`. Le workflow de release joint le zip à la release et ajoute la version, avec son empreinte MD5,
-à `manifest.json` sur `master`.
+| Platform | Accounts & Preferences | Image Cache | Offline Downloads |
+|---|---|---|---|
+| **Linux** | `~/.local/state/lantern/` | `~/.cache/lantern/` | `~/.local/share/lantern/offline/` |
+| **Windows** | `%APPDATA%\Lantern` | `%LOCALAPPDATA%\Lantern` | `%LOCALAPPDATA%\Lantern` |
 
-### Paquets (AppImage, Flatpak, installateur Windows)
+> [!WARNING]
+> `jellyfin.json` and `accounts.json` store your access tokens: never share or commit them.
 
-- **AppImage (Linux)** : `scripts/build-appimage.sh` produit `target/appimage-dist/Lantern-<version>-x86_64.AppImage`.
-- **Flatpak (Linux)** : manifeste et métadonnées dans `packaging/flatpak/`.
-- **Installateur Windows** : si `iscc` (Inno Setup) est installé, `scripts/build-windows.sh` génère aussi l'installateur depuis `packaging/windows/lantern.iss`.
+## Repository Structure
 
-## Raccourcis clavier (personnalisables dans Préférences)
-
-| Touche | Action |
+| Path | Description |
 |---|---|
-| `Espace`, `K` | Lecture / pause |
-| `←` `→` | Reculer / avancer de 5 s |
-| `J` `L` | Reculer / avancer de 10 s |
-| `↑` `↓` | Volume |
-| `M` | Couper le son |
-| `F`, `F11` | Plein écran |
-| `C` | Sous-titres suivants |
-| `S` | Passer le générique |
-| `Page préc.` `Page suiv.`, `[` `]` | Chapitre précédent / suivant |
-| `I` | Statistiques de lecture |
-| `?`, `F1` | Aide des raccourcis clavier |
-| `<` `>` | Ralentir / accélérer la lecture (fixe) |
-| `0`–`9` | Aller à 0–90 % de la vidéo (fixe) |
-| `Échap` | Fermer le menu, quitter le plein écran ou revenir en arrière (fixe) |
-| `Retour arrière`, `Ctrl+W` | Fermer la vidéo |
-| `Q`, `Ctrl+Q` | Quitter |
+| `src/browse` | Library browsing, detail views, accounts, SyncPlay, offline downloads, and preferences |
+| `src/jellyfin` | Jellyfin API client, images, accounts, SyncPlay |
+| `src/player`, `src/mpv` | Video player and `libmpv` bindings |
+| `android/` | Android TV / Google TV application |
+| `server-plugin/` | Jellyfin server plugin (`Lantern.Server`, C# / .NET) |
+| `shaders/` | Bundled GLSL shaders (Anime4K, FSRCNNX, KrigBilateral) |
+| `packaging/`, `scripts/` | Packaging (AppImage, Flatpak, Windows) and build scripts |
+| `patches/` | Minimal patch to GPUI's Direct3D 11 renderer (see [patches/README.md](patches/README.md)) |
 
-## Tests
+## Credits & License
 
-```sh
-cargo test                                      # ordinateur
-cd android && ./gradlew testDebugUnitTest       # Android, sans TV ni serveur
-scripts/build-plugin.sh                         # plugin serveur (.NET, compile et lance les tests)
-```
+- **Shaders**: Anime4K (bloc97), FSRCNNX, and KrigBilateral (igv) — see [shaders/LICENCES.md](shaders/LICENCES.md).
+- **Audio**: KEMAR head measurements (W. G. Gardner & K. D. Martin, MIT Media Lab) — see [assets/audio/README.md](assets/audio/README.md).
+- **Typography**: Figtree font under the SIL Open Font License — see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
 
-Les tests Android ont besoin du SDK : lance d'abord `scripts/build-android.sh`.
-
-## Où sont les données
-
-Sous Linux, les comptes, les préférences et les fichiers récents sont dans `~/.local/state/lantern/`,
-le cache d'images dans `~/.cache/lantern/` et les téléchargements hors-ligne dans
-`~/.local/share/lantern/offline/` (sous Windows : `%APPDATA%\Lantern` et `%LOCALAPPDATA%\Lantern`).
-`jellyfin.json` et `accounts.json` contiennent les jetons de connexion : ne les partage pas.
-
-## Organisation du code
-
-| Dossier | Contenu |
-|---|---|
-| `src/browse` | Catalogue, fiches, comptes, SyncPlay, hors-ligne et préférences |
-| `src/jellyfin` | Échanges avec le serveur, images, comptes, SyncPlay |
-| `src/player`, `src/mpv` | Lecteur et liaison avec libmpv |
-| `android/` | Application Android TV |
-| `server-plugin/` | Plugin serveur Jellyfin (`Lantern.Server`, C# / .NET) |
-| `shaders/` | Shaders intégrés au programme |
-| `packaging/`, `scripts/` | Empaquetage (AppImage, Flatpak, Windows) et scripts de compilation |
-| `patches/` | Copie modifiée du moteur de rendu Direct3D 11 de GPUI (voir [patches/README.md](patches/README.md)) |
-
-## Crédits
-
-- Shaders Anime4K (bloc97), FSRCNNX et KrigBilateral (igv) : voir [shaders/LICENCES.md](shaders/LICENCES.md).
-- Mesures de tête KEMAR, W. G. Gardner et K. D. Martin, MIT Media Lab : voir [assets/audio/README.md](assets/audio/README.md).
-- Police Figtree, sous licence OFL : voir [assets/fonts/OFL.txt](assets/fonts/OFL.txt).
-
-Lantern est un projet indépendant, sans lien avec Jellyfin. Le code propre à Lantern est publié sous
-licence [PolyForm Noncommercial 1.0.0](LICENSE) (utilisation, modification et redistribution autorisées
-à des fins non commerciales uniquement). Les bibliothèques FFmpeg optionnelles compilées par
-`scripts/build-android-ffmpeg.sh` sont sous GPLv3 et ne doivent pas être redistribuées sous des termes
-plus restrictifs.
+Lantern is an independent project and is not affiliated with Jellyfin. Lantern's own source code is licensed under [**PolyForm Noncommercial 1.0.0**](LICENSE) (use, modification, and redistribution are permitted for noncommercial purposes only). The optional FFmpeg libraries built by `scripts/build-android-ffmpeg.sh` are licensed under **GPLv3** and must not be redistributed under more restrictive terms.
