@@ -80,6 +80,11 @@ private const val DETAIL_FIELDS =
 
 private const val MIB = 1L shl 20
 
+/** Largest answers read: JSON (a whole library fits), a sheet of previews, the detail of an error. */
+private const val MAX_JSON = 32 * MIB
+private const val MAX_IMAGE = 16 * MIB
+private const val MAX_ERROR = 4L * 1024
+
 /** For the lists that show neither their length nor more than one image of a kind. */
 private val LIGHT_LIST = arrayOf("enableTotalRecordCount" to "false", "imageTypeLimit" to "1")
 
@@ -280,7 +285,7 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
             else -> null
         }
         return send(Request.Builder().url(target(path, query)).header("Authorization", authHeader()).method(method, payload).build(), timeout) {
-            it.body.string()
+            it.body.bounded(MAX_JSON).readUtf8()
         }
     }
 
@@ -307,6 +312,8 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
             override fun onResponse(call: Call, response: Response) {
                 val answer = try {
                     response.use { if (it.isSuccessful) read(it) else throw refusal(it) }
+                } catch (e: BodyTooLargeException) {
+                    return done.resumeWithException(JellyfinException(tr("réponse trop volumineuse du serveur", "answer from the server too large")))
                 } catch (e: IOException) {
                     return unreachable(e)
                 } catch (e: Throwable) {
@@ -319,7 +326,7 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
 
     private fun refusal(resp: Response): JellyfinException {
         if (resp.code == 401) return JellyfinException(tr("session expirée ou révoquée", "session expired or revoked"), unauthorized = true, code = 401)
-        val detail = resp.body.string().take(200).trim()
+        val detail = resp.peekBody(MAX_ERROR).string().take(200).trim()
         return JellyfinException(tr("erreur HTTP ${resp.code}", "error HTTP ${resp.code}") + if (detail.isEmpty()) "" else " — $detail", code = resp.code)
     }
 
@@ -341,7 +348,7 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
             .url(url("/Videos/$itemId/Trickplay/$width/$index.jpg?mediaSourceId=$sourceId"))
             .header("Authorization", authHeader())
             .build()
-        return send(request, CALL_TIMEOUT) { it.body.bytes() }
+        return send(request, CALL_TIMEOUT) { it.body.bounded(MAX_IMAGE).readByteArray() }
     }
 
     /** The same client, signed in with this authentication result. */
@@ -512,7 +519,7 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
         val request = Request.Builder().url(target("/Items", query)).header("Authorization", authHeader()).build()
         return send(request, LONG_CALL_TIMEOUT) {
             try {
-                JSON.decodeFromStream<HdrPage>(it.body.byteStream())
+                JSON.decodeFromStream<HdrPage>(it.body.bounded(MAX_JSON).inputStream())
             } catch (e: SerializationException) {
                 throw JellyfinException(tr("réponse illisible du serveur", "unreadable answer from the server"))
             }

@@ -12,6 +12,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
+import app.lantern.tv.jellyfin.BodyTooLargeException
+import app.lantern.tv.jellyfin.bounded
 import app.lantern.tv.jellyfin.http
 import java.io.File
 import java.io.IOException
@@ -38,6 +40,9 @@ private const val CHECKSUMS_NAME = "SHA256SUMS.txt"
 
 private const val MAX_APK = 250L * 1024 * 1024
 private const val MAX_CHECKSUMS = 64L * 1024
+
+/** GitHub's description of a release (its notes, and a few files). */
+private const val MAX_RELEASE = 2L * 1024 * 1024
 
 /** An APK left in the cache for longer than this is of no use any more. */
 private const val STALE_AFTER = 60 * 60 * 1000L
@@ -121,11 +126,13 @@ suspend fun checkUpdate(current: String, address: String = LATEST): UpdateCheck 
     try {
         http.newBuilder().callTimeout(8, TimeUnit.SECONDS).build().newCall(request).execute().use { resp ->
             when {
-                resp.isSuccessful -> evaluateRelease(current, resp.body.string())
+                resp.isSuccessful -> evaluateRelease(current, resp.body.bounded(MAX_RELEASE).readUtf8())
                 resp.code == 404 -> UpdateCheck.NoRelease
                 else -> UpdateCheck.Failed
             }
         }
+    } catch (e: BodyTooLargeException) {
+        UpdateCheck.Failed
     } catch (e: IOException) {
         UpdateCheck.Offline
     }

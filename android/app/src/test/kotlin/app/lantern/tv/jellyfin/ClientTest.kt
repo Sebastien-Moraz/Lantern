@@ -75,6 +75,29 @@ class ClientTest {
     }
 
     @Test
+    fun `only the beginning of a long error is read`() = runBlocking {
+        answer("x".repeat(1_000_000), 500)
+        try {
+            client.views()
+            fail("an error was expected")
+        } catch (e: JellyfinException) {
+            assertEquals(500, e.code)
+            assertTrue(e.message!!.endsWith(" — " + "x".repeat(200)))
+        }
+    }
+
+    @Test
+    fun `an endless answer is given up`() = runBlocking {
+        server.enqueue(MockResponse.Builder().chunkedBody(okio.Buffer().write(ByteArray(33 shl 20) { ' '.code.toByte() }), 1 shl 16).build())
+        try {
+            client.views()
+            fail("an error was expected")
+        } catch (e: JellyfinException) {
+            assertTrue(e.message!!, e.message!!.contains("volumineuse") || e.message!!.contains("too large"))
+        }
+    }
+
+    @Test
     fun `an unreadable answer is an error, not a crash`() = runBlocking {
         answer("<html>proxy</html>")
         try {

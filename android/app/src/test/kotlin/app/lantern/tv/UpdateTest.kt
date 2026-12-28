@@ -74,6 +74,9 @@ class UpdateTest {
         assertEquals("application/vnd.github+json", request.headers["Accept"])
         assertEquals(UpdateCheck.NoRelease, checkUpdate("0.2.0", address))
         assertEquals(UpdateCheck.Failed, checkUpdate("0.2.0", address))
+        // (far larger than any description of a release)
+        server.enqueue(MockResponse.Builder().body(release("v0.3.0") + " ".repeat(3 shl 20)).build())
+        assertEquals(UpdateCheck.Failed, checkUpdate("0.2.0", address))
         server.close()
         assertEquals(UpdateCheck.Offline, checkUpdate("0.2.0", address))
     }
