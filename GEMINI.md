@@ -1,7 +1,9 @@
 # Lantern
 
 Jellyfin player: Rust/GPUI on the desktop (`src/`), Kotlin/Compose on Android TV
-(`android/`). See `README.md` for building and testing.
+(`android/`), and an optional C#/.NET 10 Jellyfin server plugin (`server-plugin/`).
+See `README.md` for user docs and `CONTRIBUTING.md` for architecture, build/test
+commands, release pipeline, brand assets, and security invariants.
 
 In T3 Code, follow the `t3-orchestration` skill to choose who does a task.
 
