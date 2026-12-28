@@ -1,0 +1,313 @@
+name: Release
+
+# A `v*` tag builds every platform and publishes a GitHub Release.
+# A manual run only builds (dry run): the results are attached to the workflow run.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libmpv-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libegl-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build AppImage and release archive
+        run: |
+          ./scripts/build-appimage.sh
+
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist
+
+          cp "target/appimage-dist/Lantern-${version}-x86_64.AppImage" dist/
+
+          stage="target/release-tar/lantern-${version}-linux-x86_64"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          install -m755 target/release/lantern "$stage/lantern"
+          install -m644 packaging/linux/lantern.desktop "$stage/lantern.desktop"
+          install -m644 assets/lantern.svg "$stage/lantern.svg"
+          install -m644 LICENSE README.md "$stage/"
+          tar -C target/release-tar -czf "dist/Lantern-${version}-linux-x86_64.tar.gz" "lantern-${version}-linux-x86_64"
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64, cross-compiled)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl \
+            xz-utils \
+            zip \
+            p7zip-full \
+            wine \
+            wine64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnullvm
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      # Must stay after the Cargo cache: post steps run in reverse order, and rust-cache
+      # prunes what it does not know under target/ before saving.
+      - name: Cache Windows SDK and shaders
+        uses: actions/cache@v4
+        with:
+          path: target/windows-sdk
+          key: windows-sdk-${{ hashFiles('scripts/build-windows.sh', 'Cargo.lock') }}
+
+      - name: Build and package
+        run: |
+          ./scripts/build-windows.sh
+
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p dist
+          (cd target/windows-dist && zip -X "../../dist/Lantern-${version}-windows-x86_64.zip" \
+            Lantern/lantern.exe \
+            Lantern/libmpv-2.dll \
+            Lantern/libunwind.dll)
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android TV
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: target/android-sdk
+          key: android-sdk-${{ hashFiles('scripts/build-android.sh') }}
+
+      # A release signed with the runner's throwaway debug key could never be updated
+      # in place: a tag build requires the release keystore.
+      - name: Prepare the signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          # Gradle silently falls back to the debug key if any of the four is missing
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Missing repository secrets: ${missing[*]}. Refusing to publish an APK signed with a debug key."
+              exit 1
+            fi
+            echo "::warning::Missing repository secrets: ${missing[*]}. The APK is signed with a temporary debug key."
+            exit 0
+          fi
+          (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore")
+          echo "LANTERN_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          LANTERN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LANTERN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          LANTERN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./scripts/build-android.sh
+          mkdir -p dist
+          cp target/android-dist/Lantern-tv.apk dist/Lantern-tv.apk
+
+      - name: Run unit tests
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist/Lantern-tv.apk
+          if-no-files-found: error
+
+  plugin:
+    name: Jellyfin server plugin
+    runs-on: ubuntu-24.04
+    outputs:
+      plugin_zip: ${{ steps.build.outputs.plugin_zip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build and test plugin
+        id: build
+        run: |
+          dotnet build server-plugin/Lantern.Server.Tests -c Release
+          dotnet test server-plugin/Lantern.Server.Tests -c Release --no-build
+
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' server-plugin/Lantern.Server/Lantern.Server.csproj)
+          # Jellyfin reads the version from meta.json and the manifest: they must agree with the DLL
+          meta_version=$(jq -r .version server-plugin/meta.json)
+          if [ "$meta_version" != "${version}.0" ]; then
+            echo "::error::meta.json has version ${meta_version}, expected ${version}.0 (from the .csproj)"
+            exit 1
+          fi
+
+          mkdir -p dist
+          zip -jqX "dist/Lantern.Server-${version}.zip" \
+            target/plugin-build/bin/Lantern.Server/release/Lantern.Server.dll \
+            server-plugin/meta.json
+          echo "plugin_zip=Lantern.Server-${version}.zip" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-plugin
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    runs-on: ubuntu-24.04
+    needs: [linux, windows, android, plugin]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      # Before the download: checkout empties the workspace
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute checksums
+        run: |
+          (cd dist && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "Lantern ${tag}" \
+              --generate-notes
+          fi
+
+      # The plugin repository URL given to Jellyfin points at manifest.json on the default
+      # branch, which therefore keeps the list of every published version.
+      - name: Check out the default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+
+      - name: Publish the plugin repository manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          PLUGIN_ZIP: ${{ needs.plugin.outputs.plugin_zip }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${PLUGIN_ZIP}"
+
+          # Starts over from the latest branch if something else was pushed in the meantime
+          published=false
+          for attempt in 1 2 3; do
+            git -C default-branch fetch origin "$BRANCH"
+            git -C default-branch reset --hard FETCH_HEAD
+            python3 -I server-plugin/update_manifest.py \
+              --manifest default-branch/manifest.json \
+              --meta server-plugin/meta.json \
+              --zip "dist/${PLUGIN_ZIP}" \
+              --url "$url"
+            git -C default-branch add manifest.json
+            git -C default-branch \
+              -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "Plugin manifest: ${GITHUB_REF_NAME}"
+            if git -C default-branch push origin "HEAD:${BRANCH}"; then
+              published=true
+              break
+            fi
+          done
+
+          # Attached to the release as well, even if the branch refused the push
+          gh release upload "$GITHUB_REF_NAME" default-branch/manifest.json --clobber
+          if [ "$published" != true ]; then
+            echo "::error::manifest.json could not be pushed to ${BRANCH}: commit the copy attached to the release"
+            exit 1
+          fi

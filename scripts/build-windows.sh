@@ -28,20 +28,20 @@ sdk="$root/target/windows-sdk"
 dist="$root/target/windows-dist/Lantern"
 mkdir -p "$sdk"
 
-if [ ! -x "$sdk/llvm-mingw/bin/x86_64-w64-mingw32-clang" ]; then
+if [[ ! -x "$sdk/llvm-mingw/bin/x86_64-w64-mingw32-clang" ]]; then
     echo "Downloading llvm-mingw $LLVM_MINGW…"
-    curl -fL -o "$sdk/llvm-mingw.tar.xz" "$LLVM_MINGW_URL"
+    curl --proto '=https' --tlsv1.2 -fL -o "$sdk/llvm-mingw.tar.xz" "$LLVM_MINGW_URL"
     mkdir -p "$sdk/llvm-mingw"
     tar -xJf "$sdk/llvm-mingw.tar.xz" -C "$sdk/llvm-mingw" --strip-components=1
 fi
-if [ ! -f "$sdk/mpv/libmpv.dll.a" ]; then
+if [[ ! -f "$sdk/mpv/libmpv.dll.a" ]]; then
     echo "Downloading libmpv for Windows…"
-    curl -fL -o "$sdk/mpv-dev.7z" "$MPV_DEV_URL"
+    curl --proto '=https' --tlsv1.2 -fL -o "$sdk/mpv-dev.7z" "$MPV_DEV_URL"
     7z x -y -o"$sdk/mpv" "$sdk/mpv-dev.7z" >/dev/null
 fi
-if [ ! -f "$sdk/fxc/fxc.exe" ]; then
+if [[ ! -f "$sdk/fxc/fxc.exe" ]]; then
     echo "Downloading the HLSL compiler (Windows SDK $WIN_SDK)…"
-    curl -fL -o "$sdk/winsdk.nupkg" "$WIN_SDK_URL"
+    curl --proto '=https' --tlsv1.2 -fL -o "$sdk/winsdk.nupkg" "$WIN_SDK_URL"
     echo "$WIN_SDK_SHA256  $sdk/winsdk.nupkg" | sha256sum -c --quiet
     rm -rf "$sdk/fxc.tmp"
     7z e -y -o"$sdk/fxc.tmp" "$sdk/winsdk.nupkg" \
@@ -69,7 +69,7 @@ hlsl="$(dirname "$manifest")/src/shaders.hlsl"
 # A new GPUI version or compiler gets its own cache directory.
 key=$( (echo "$WIN_SDK"; cat "$hlsl" "$(dirname "$manifest")/build.rs") | sha256sum | cut -c1-16)
 shaders="$sdk/shaders/$key"
-if [ ! -d "$shaders" ]; then
+if [[ ! -d "$shaders" ]]; then
     command -v wine >/dev/null || { echo "wine is required to compile the shaders" >&2; exit 1; }
     echo "Compiling Direct3D shaders…"
     work=$(mktemp -d "$sdk/shaders.XXXXXX")

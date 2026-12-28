@@ -218,6 +218,9 @@ fn main() {
     if let Some(code) = jellyfin_cli(&args) {
         std::process::exit(code);
     }
+    // (just updated: the previous version is still quitting)
+    #[cfg(target_os = "linux")]
+    update::wait_for_previous();
     env_logger::init(); // internal GPUI/mpv messages: RUST_LOG=warn cargo run
     system::select_graphics_driver();
     // after select_graphics_driver (which modifies the environment): spawns a thread
@@ -226,6 +229,8 @@ fn main() {
     // must run before any other thread exists
     #[cfg(target_os = "linux")]
     std::thread::spawn(install::desktop_entry);
+    #[cfg(windows)]
+    std::thread::spawn(update::remove_old_files);
     let platform = gpui_platform::current_platform(false);
     Application::with_platform(platform.clone()).with_assets(Assets).run(|cx: &mut App| {
         cx.set_global(HostPlatform(platform));

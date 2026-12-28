@@ -8,7 +8,7 @@
         <div class="content-primary">
             <form id="LanternConfigForm">
                 <div class="inputContainer">
-                    <input is="emby-input" type="text" id="LanternLanguages" label="Preferred subtitle languages" />
+                    <input is="emby-input" type="text" id="LanternLanguages" label="Preferred subtitle languages" aria-label="Preferred subtitle languages" />
                     <div class="fieldDescription">
                         Three-letter codes in order of preference, for example <code>fre,eng</code>. One track is
                         indexed per film or episode. Changing this re-indexes the library at the next run of the
@@ -17,12 +17,12 @@
                 </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="LanternTimeout" min="1" max="120" required
-                           label="Extraction timeout (minutes per file)" />
+                           label="Extraction timeout (minutes per file)" aria-label="Extraction timeout (minutes per file)" />
                     <div class="fieldDescription">Embedded subtitles require ffmpeg to read the whole file. Pauses do not count.</div>
                 </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="LanternReadRate" min="0" max="10000" required
-                           label="Maximum read rate (MB/s)" />
+                           label="Maximum read rate (MB/s)" aria-label="Maximum read rate (MB/s)" />
                     <div class="fieldDescription">Keeps the disks available while indexing. 0 for no limit. Linux servers only.</div>
                 </div>
                 <div class="checkboxContainer checkboxContainer-withDescription">
@@ -57,8 +57,8 @@
                 Dashboard.showLoadingMsg();
                 ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                     config.PreferredLanguages = page.querySelector('#LanternLanguages').value;
-                    config.ExtractionTimeoutMinutes = parseInt(page.querySelector('#LanternTimeout').value, 10);
-                    config.MaxReadRateMegabytes = parseInt(page.querySelector('#LanternReadRate').value, 10);
+                    config.ExtractionTimeoutMinutes = Number.parseInt(page.querySelector('#LanternTimeout').value, 10);
+                    config.MaxReadRateMegabytes = Number.parseInt(page.querySelector('#LanternReadRate').value, 10);
                     config.PauseDuringPlayback = page.querySelector('#LanternPausePlayback').checked;
                     ApiClient.updatePluginConfiguration(pluginId, config).then(Dashboard.processPluginConfigurationUpdateResult);
                 });

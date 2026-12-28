@@ -15,6 +15,7 @@ mod view;
 mod workers;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -31,6 +32,7 @@ use crate::jellyfin::{
 use crate::keys::{self, Capture, Shortcut};
 use crate::offline::{Download, Key, Offline};
 use crate::ui::text_field::{TextField, TextFieldEvent};
+use crate::update::{self, Check};
 
 /// Size of a library page loaded in one go.
 const PAGE: u32 = 120;
@@ -185,13 +187,19 @@ pub enum Nav {
     Prefs,
 }
 
-/// Where the search for a newer release stands.
+/// Where the search for a newer release, then its installation, stand.
 #[derive(Default)]
 enum UpdateStatus {
     #[default]
     Idle,
     Checking,
-    Done(crate::update::Check),
+    Done(Check),
+    Installing(update::Progress),
+    /// Why the installation failed, and the release to try again.
+    Failed(String, Check),
+    /// The new version is in place, to start in this file. Shown when it could not be started
+    /// right away, for the reason given or because Lantern was busy.
+    Installed(PathBuf, Option<String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -600,20 +608,19 @@ impl Browser {
     /// Asks GitHub for a newer release, in the background. `asked`: the user pressed the
     /// button and gets an answer; otherwise (startup) only a newer release is reported.
     fn check_update(&mut self, asked: bool, cx: &mut Context<Self>) {
-        if matches!(self.update, UpdateStatus::Checking) {
+        if matches!(self.update, UpdateStatus::Checking | UpdateStatus::Installing(_) | UpdateStatus::Installed(..)) {
             return;
         }
         if asked {
             self.update = UpdateStatus::Checking;
             cx.notify();
         }
-        let check = self.workers.run(crate::update::check);
+        let check = self.workers.run(update::check);
         cx.spawn(async move |this, cx| {
-            let result = check.await.unwrap_or(crate::update::Check::Failed);
+            let result = check.await.unwrap_or(Check::Failed);
             let _ = this.update(cx, |this, cx| {
                 // (startup: never replaces what the button asked for)
-                let wanted = asked
-                    || matches!((&this.update, &result), (UpdateStatus::Idle, crate::update::Check::Available { .. }));
+                let wanted = asked || matches!((&this.update, &result), (UpdateStatus::Idle, Check::Available { .. }));
                 if wanted {
                     this.update = UpdateStatus::Done(result);
                     cx.notify();
@@ -621,6 +628,66 @@ impl Browser {
             });
         })
         .detach();
+    }
+
+    /// Installs the newer release that was found, then restarts Lantern.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let (UpdateStatus::Done(found) | UpdateStatus::Failed(_, found)) = &self.update else { return };
+        let Check::Available { package: Some(package), .. } = found else { return };
+        let (found, package) = (found.clone(), package.clone());
+        self.update = UpdateStatus::Installing(update::Progress::Downloading { done: 0, total: None });
+        cx.notify();
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let install = self.workers.run(move || {
+            update::install(&package, |progress| {
+                let _ = tx.unbounded_send(progress);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // (ends with the installation, which holds the other end)
+            while let Some(progress) = rx.next().await {
+                let shown = this.update(cx, |this, cx| {
+                    this.update = UpdateStatus::Installing(progress);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+            let result = install
+                .await
+                .unwrap_or_else(|_| Err(tr("L'installation a échoué.", "The installation failed.").to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(exe) => {
+                        this.update = UpdateStatus::Installed(exe, None);
+                        // never cuts a film started in the meantime, nor a download
+                        if this.was_idle && !this.offline.busy() {
+                            this.restart_updated(cx);
+                        }
+                    }
+                    Err(e) => this.update = UpdateStatus::Failed(e, found),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Starts the version just installed and quits this one.
+    fn restart_updated(&mut self, cx: &mut Context<Self>) {
+        let UpdateStatus::Installed(exe, error) = &mut self.update else { return };
+        match update::relaunch(exe) {
+            Ok(()) => cx.quit(),
+            Err(e) => {
+                *error = Some(trf!(
+                    "Mise à jour installée, mais Lantern n'a pas pu redémarrer : {e}",
+                    "Update installed, but Lantern could not restart: {e}"
+                ));
+                cx.notify();
+            }
+        }
     }
 
     fn client(&self) -> Option<Client> {

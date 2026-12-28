@@ -49,11 +49,13 @@ import androidx.compose.ui.unit.sp
 import app.lantern.tv.AccountsScreen
 import app.lantern.tv.App
 import app.lantern.tv.BuildConfig
+import app.lantern.tv.InstallState
 import app.lantern.tv.SettingsScreen
 import app.lantern.tv.StartPage
 import app.lantern.tv.SubPref
 import app.lantern.tv.UiLang
 import app.lantern.tv.UpdateCheck
+import app.lantern.tv.UpdateInstaller
 import app.lantern.tv.jellyfin.Lang
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.langLabel
@@ -313,29 +315,58 @@ fun Settings(screen: SettingsScreen) {
     }
 }
 
-/** Whether GitHub has a newer release; its page opens in a browser, when the TV has one. */
+/** Whether GitHub has a newer release, and its installation; failing that, its page opens in a browser. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UpdateRow(screen: SettingsScreen) {
     val context = LocalContext.current
     val result = screen.update
+    val install = UpdateInstaller.state
     val available = (result as? UpdateCheck.Available)?.takeUnless { screen.checkingUpdate }
     val status = when {
         screen.checkingUpdate -> tr("Recherche d'une nouvelle version…", "Looking for a new version…")
         result == null -> tr("Version installée : ${BuildConfig.VERSION_NAME}", "Installed version: ${BuildConfig.VERSION_NAME}")
-        else -> result.message(BuildConfig.VERSION_NAME)
+        else -> install.message() ?: result.message(BuildConfig.VERSION_NAME)
     }
-    ChoiceRow(tr("Mises à jour", "Updates"), status) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            PillButton(
-                if (screen.checkingUpdate) tr("Vérification…", "Checking…") else tr("Vérifier les mises à jour", "Check for updates"),
-                { screen.searchUpdate() },
-                Modifier.screenFocus(screen, "update"),
-                icon = Icon.Retry,
-            )
-            if (available != null) {
-                PillButton(tr("Voir sur GitHub", "See on GitHub"), { openRelease(context, available.url) }, Modifier.screenFocus(screen, "release"), primary = true)
+    val fraction = (install as? InstallState.Downloading)?.fraction
+    Column {
+        ChoiceRow(tr("Mises à jour", "Updates"), status) {
+            FlowRow(
+                Modifier.widthIn(max = 460.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PillButton(
+                    if (screen.checkingUpdate) tr("Vérification…", "Checking…") else tr("Vérifier les mises à jour", "Check for updates"),
+                    { screen.searchUpdate() },
+                    Modifier.screenFocus(screen, "update"),
+                    icon = Icon.Retry,
+                )
+                if (available != null && available.installable) {
+                    // (stays there while it works, doing nothing: the focus is not lost)
+                    PillButton(
+                        when {
+                            fraction != null -> tr("Téléchargement ${(fraction * 100).toInt()} %", "Downloading ${(fraction * 100).toInt()}%")
+                            install is InstallState.Downloading -> tr("Téléchargement…", "Downloading…")
+                            install is InstallState.Verifying -> tr("Vérification…", "Verifying…")
+                            else -> tr("Installer la mise à jour", "Install update")
+                        },
+                        { UpdateInstaller.start(context, available) },
+                        Modifier.screenFocus(screen, "install"),
+                        primary = !install.busy,
+                    )
+                }
+                if (available != null && (!available.installable || install is InstallState.Failed)) {
+                    PillButton(
+                        tr("Voir sur GitHub", "See on GitHub"),
+                        { openRelease(context, available.url) },
+                        Modifier.screenFocus(screen, "release"),
+                        primary = !available.installable,
+                    )
+                }
             }
         }
+        if (fraction != null) ProgressBar(fraction, Modifier.fillMaxWidth())
     }
 }
 

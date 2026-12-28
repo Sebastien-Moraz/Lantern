@@ -1,6 +1,6 @@
 [package]
 name = "lantern"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 
@@ -19,6 +19,8 @@ ureq = { version = "3", features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 smallvec = "1"
+# checksum of a downloaded update (update.rs)
+sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Wayland only: the X11 backend is removed (libX11/xcb are no longer loaded)
@@ -33,12 +35,21 @@ wayland-client = "0.31.2"
 wayland-backend = { version = "0.3.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client"] }
 khronos-egl = { version = "6", features = ["dynamic"] }
+# archive of an update (update.rs)
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+
+# the tests of the Windows update run on Linux
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 gpui = { version = "0.3.0", default-features = false }
 gpui_platform = { version = "0.3.0", default-features = false }
 # DXGI: name of the high-performance graphics card (same version as GPUI)
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+# archive of an update (update.rs)
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Keep full debug symbols for Lantern itself, skip them for third-party crates
 # to shrink target/ by ~3-4x in dev and test builds

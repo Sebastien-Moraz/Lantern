@@ -193,12 +193,13 @@ class SettingsScreen : Screen() {
     val page = LazyListState()
 
     /** Answer to "Vérifier les mises à jour"; `null` until asked. */
-    var update by mutableStateOf<UpdateCheck?>(null)
+    var update by mutableStateOf<UpdateCheck?>(UpdateInstaller.release)
     var checkingUpdate by mutableStateOf(false)
         private set
 
     fun searchUpdate() {
-        if (checkingUpdate) return
+        if (checkingUpdate || UpdateInstaller.state.busy) return
+        UpdateInstaller.reset()
         checkingUpdate = true
         App.scope.launch {
             update = checkUpdate(BuildConfig.VERSION_NAME)
@@ -477,6 +478,7 @@ object App {
             ?: Prefs()
         accounts = sessions.decodeAccounts(prefs.getString("accounts", null))
         useClient(Client(session))
+        scope.launch(Dispatchers.IO) { cleanUpdates(updatesDir(this@App.context)) }
     }
 
     /** (tokens encrypted by a key of the Android Keystore) */

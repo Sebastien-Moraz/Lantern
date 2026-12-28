@@ -147,49 +147,88 @@ impl Browser {
         }))
     }
 
-    /// "À propos": the version, and whether GitHub has a newer one.
+    /// "À propos": the version, whether GitHub has a newer one, and its installation.
     fn about_card(&self, cx: &mut Context<Self>) -> Div {
-        let checking = matches!(self.update, UpdateStatus::Checking);
-        let (status, download) = match &self.update {
-            UpdateStatus::Idle => (None, None),
+        let status: Option<String> = match &self.update {
+            UpdateStatus::Idle => None,
             UpdateStatus::Checking => {
-                (Some(tr("Recherche d'une nouvelle version…", "Looking for a new version…").into()), None)
+                Some(tr("Recherche d'une nouvelle version…", "Looking for a new version…").into())
             }
-            UpdateStatus::Done(result) => {
-                let url = match result {
-                    Check::Available { url, .. } => Some(url.clone()),
-                    _ => None,
-                };
-                (Some(result.message(update::VERSION)), url)
-            }
-        };
-        let label = if checking {
-            tr("Vérification…", "Checking…")
-        } else {
-            tr("Vérifier les mises à jour", "Check for updates")
-        };
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                button("prefs-update", Btn::Secondary, Some(Icon::Retry), label)
-                    .on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx))),
-            )
-            .children(download.map(|url| {
-                button("prefs-download", Btn::Primary, None, tr("Télécharger", "Download"))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-            }));
-        card().child(row(
-            concat!("Lantern ", env!("CARGO_PKG_VERSION")),
-            Some(
-                status
-                    .as_deref()
-                    .unwrap_or(tr("Lecteur Jellyfin · lecture par libmpv", "Jellyfin player · playback by libmpv")),
+            UpdateStatus::Done(result) => Some(result.message(update::VERSION)),
+            UpdateStatus::Installing(progress) => Some(progress.message()),
+            UpdateStatus::Failed(error, _) => Some(error.clone()),
+            UpdateStatus::Installed(_, Some(error)) => Some(error.clone()),
+            UpdateStatus::Installed(_, None) => Some(
+                tr(
+                    "Mise à jour installée : redémarre Lantern pour l'utiliser.",
+                    "Update installed: restart Lantern to use it.",
+                )
+                .into(),
             ),
-            controls,
-            true,
-        ))
+        };
+        let controls = div().flex().flex_none().items_center().gap(px(10.));
+        let controls = match &self.update {
+            UpdateStatus::Installing(_) => controls,
+            UpdateStatus::Installed(..) => controls.child(
+                button("prefs-restart", Btn::Primary, None, tr("Redémarrer", "Restart"))
+                    .on_click(cx.listener(|this, _, _, cx| this.restart_updated(cx))),
+            ),
+            UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::Done(_) | UpdateStatus::Failed(..) => {
+                let label = if matches!(self.update, UpdateStatus::Checking) {
+                    tr("Vérification…", "Checking…")
+                } else {
+                    tr("Vérifier les mises à jour", "Check for updates")
+                };
+                let (url, installable) = match &self.update {
+                    UpdateStatus::Done(Check::Available { url, package, .. })
+                    | UpdateStatus::Failed(_, Check::Available { url, package, .. }) => {
+                        (Some(url.clone()), package.is_some())
+                    }
+                    _ => (None, false),
+                };
+                controls
+                    .child(
+                        button("prefs-update", Btn::Secondary, Some(Icon::Retry), label)
+                            .on_click(cx.listener(|this, _, _, cx| this.check_update(true, cx))),
+                    )
+                    .children(url.map(|url| {
+                        // (the page of the release: only a fallback when Lantern can install it)
+                        let (kind, label) = if installable {
+                            (Btn::Secondary, tr("Voir sur GitHub", "View on GitHub"))
+                        } else {
+                            (Btn::Primary, tr("Télécharger", "Download"))
+                        };
+                        button("prefs-download", kind, None, label).on_click(move |_, _, cx| cx.open_url(&url))
+                    }))
+                    .when(installable, |d| {
+                        d.child(
+                            button(
+                                "prefs-install",
+                                Btn::Primary,
+                                None,
+                                tr("Installer la mise à jour", "Install update"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
+                        )
+                    })
+            }
+        };
+        let bar = match &self.update {
+            UpdateStatus::Installing(p) => Some(p.fraction()),
+            _ => None,
+        };
+        card()
+            .child(row(
+                concat!("Lantern ", env!("CARGO_PKG_VERSION")),
+                Some(
+                    status
+                        .as_deref()
+                        .unwrap_or(tr("Lecteur Jellyfin · lecture par libmpv", "Jellyfin player · playback by libmpv")),
+                ),
+                controls,
+                true,
+            ))
+            .children(bar.map(|f| div().px(px(22.)).pb(px(16.)).child(progress(f, c(LINE)))))
     }
 
     /// Keyboard shortcuts by category: a click on one waits for its new key.
