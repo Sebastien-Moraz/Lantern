@@ -11,7 +11,11 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20Android%20TV-1f2937?style=flat-square)](#download)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-4b5563?style=flat-square)](LICENSE)
 
-[Download](#download) · [Features](#features) · [Server Plugin](#jellyfin-server-plugin-lanternserver) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source)
+[Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [Server Plugin](#jellyfin-server-plugin-lanternserver) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+
+<br />
+
+<img src="assets/screenshots/desktop-home.png" alt="Lantern Desktop — Home" width="100%" />
 
 </div>
 
@@ -32,9 +36,34 @@ Prebuilt binaries are available on [**GitHub Releases**](https://github.com/Seba
 | Platform | Package | Notes |
 |---|---|---|
 | **Linux (x86_64)** | `.AppImage` or `.tar.gz` | Requires a Wayland session |
-| **Windows (x86_64)** | `.zip` | Extract the folder and run `lantern.exe` |
+| **Windows (x86_64)** | `.exe` installer or `.zip` | Run the Inno Setup installer, or extract the portable `.zip` and run `lantern.exe` |
 | **Android TV / Google TV** | `.apk` | Sideload via `adb` or a file manager |
 | **Jellyfin Plugin** | Plugin repository | One-click install from the Jellyfin dashboard ([see below](#jellyfin-server-plugin-lanternserver)) |
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/desktop-detail.png" alt="Lantern Desktop — Detail page" />
+      <br /><sub><b>Desktop</b> — Detail page &amp; technical info</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/desktop-player.png" alt="Lantern Desktop — Video player" />
+      <br /><sub><b>Desktop</b> — Built-in <code>libmpv</code> player</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/tv-home.png" alt="Lantern Android TV — Home" />
+      <br /><sub><b>Android TV</b> — Remote-first Home</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/tv-detail.png" alt="Lantern Android TV — Detail page" />
+      <br /><sub><b>Android TV</b> — Detail page &amp; technical info</sub>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
@@ -164,7 +193,7 @@ Without this step, the APK works normally but audio is decoded on the device. HD
 
 #### APK Signing (public releases)
 
-By default, `assembleRelease` signs with the local debug key. To sign distributable APKs with a stable release key across updates, create a keystore outside the repository and configure `android/keystore.properties` (git-ignored):
+Release builds (`assembleRelease`) require a release keystore and fail if none is configured, so distributable APKs are never silently signed with a machine-local debug key. To sign APKs with a stable release key across updates, create a keystore outside the repository and configure `android/keystore.properties` (git-ignored):
 
 ```properties
 storeFile=/path/to/lantern-release.jks
@@ -174,6 +203,8 @@ keyPassword=...
 ```
 
 Or set the environment variables `LANTERN_KEYSTORE_FILE`, `LANTERN_KEYSTORE_PASSWORD`, `LANTERN_KEY_ALIAS`, and `LANTERN_KEY_PASSWORD`.
+
+For private local sideload builds without a release keystore, opt in to the local debug key explicitly with `-PallowDebugSigning` (e.g. `./gradlew assembleRelease -PallowDebugSigning`); an APK signed with a debug key can only be updated by the machine that built it.
 
 </details>
 
@@ -218,7 +249,13 @@ scripts/build-plugin.sh                         # server plugin (.NET: builds an
 | `packaging/`, `scripts/` | Packaging (AppImage, Flatpak, Windows) and build scripts |
 | `patches/` | Minimal patch to GPUI's Direct3D 11 renderer (see [patches/README.md](patches/README.md)) |
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the architecture overview, build and test commands, security invariants, brand assets, and release pipeline.
+
 ## Credits & License
+
+- **Screenshots**: Artwork and video frames from [Blender Open Movies](https://studio.blender.org/films/) (*Sintel*, *Spring*, *Sprite Fright*, *Charge*, *Wing It!*, *Caminandes*, *Cosmos Laundromat*, *Agent 327*, *Singularity*), © Blender Foundation / Blender Studio, licensed under CC BY / CC BY-SA.
 
 - **Shaders**: Anime4K (bloc97), FSRCNNX, and KrigBilateral (igv) — see [shaders/LICENCES.md](shaders/LICENCES.md).
 - **Audio**: KEMAR head measurements (W. G. Gardner & K. D. Martin, MIT Media Lab) — see [assets/audio/README.md](assets/audio/README.md).
