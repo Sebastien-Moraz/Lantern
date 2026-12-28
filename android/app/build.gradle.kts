@@ -41,8 +41,8 @@ android {
         applicationId = "app.lantern.tv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.5.1"
+        versionCode = 7
+        versionName = "0.5.2"
         buildConfigField("boolean", "HAS_CUSTOM_FFMPEG", "$hasCustomFfmpeg")
     }
 
