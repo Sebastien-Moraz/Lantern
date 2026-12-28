@@ -44,6 +44,11 @@ xattr = { path = "patches/xattr" }
 blade-graphics = { path = "patches/blade-graphics" }
 gpui = { path = "patches/gpui" }
 
+# Keep full debug symbols for Lantern itself, skip them for third-party crates
+# to shrink target/ by ~3-4x in dev and test builds
+[profile.dev.package."*"]
+debug = false
+
 # Smaller binary => fewer code pages in memory
 [profile.release]
 opt-level = 3

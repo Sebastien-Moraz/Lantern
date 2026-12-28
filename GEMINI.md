@@ -29,3 +29,12 @@ In T3 Code, follow the `t3-orchestration` skill to choose who does a task.
 - `~/.local/state/lantern/` holds access tokens: never print, copy or commit them.
 - No token, local address or e-mail in a commit.
 - Commit messages are in English: a short title, then what changed and why.
+
+## Builds & worktrees
+
+- In a separate worktree, share the main checkout's Rust `target/` directory by
+  setting `CARGO_TARGET_DIR="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/target"`
+  for `cargo` commands (and include this in every Rust worktree brief).
+- As soon as a temporary `t3/*` worktree branch is integrated into `master` (or
+  discarded), remove its worktree (`git worktree remove --force <path>`) and
+  delete the branch (`git branch -D <branch>`).
