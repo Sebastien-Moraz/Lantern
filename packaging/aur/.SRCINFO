@@ -1,0 +1,27 @@
+pkgbase = lantern-jellyfin-bin
+	pkgdesc = Video player for Jellyfin and local files
+	pkgver = 0.6.0
+	pkgrel = 1
+	url = https://github.com/Sebastien-Moraz/Lantern
+	arch = x86_64
+	license = LicenseRef-PolyForm-Noncommercial-1.0.0
+	depends = glibc>=2.39
+	depends = libgcc
+	depends = mpv
+	depends = wayland
+	depends = libxkbcommon
+	depends = libglvnd
+	depends = vulkan-icd-loader
+	depends = hicolor-icon-theme
+	optdepends = nvidia-utils: GPU usage on NVIDIA cards
+	provides = lantern-jellyfin
+	conflicts = lantern-jellyfin
+	conflicts = lantern
+	options = !strip
+	options = !debug
+	source = Lantern-0.6.0-linux-x86_64.tar.gz::https://github.com/Sebastien-Moraz/Lantern/releases/download/v0.6.0/Lantern-0.6.0-linux-x86_64.tar.gz
+	source = lantern-0.6.0.metainfo.xml::https://raw.githubusercontent.com/Sebastien-Moraz/Lantern/v0.6.0/packaging/flatpak/app.lantern.Lantern.metainfo.xml
+	sha256sums = bbbad13db3958b29587ec77b045ef006cbcd101236fe50a3fb8953b11e7cb0ea
+	sha256sums = 3463e5ec9e05d638b89145a853fb20201d496265f06d1d077fcca77dc6f4863d
+
+pkgname = lantern-jellyfin-bin

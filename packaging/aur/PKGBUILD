@@ -1,0 +1,33 @@
+# Maintainer: Sebastien Moraz <https://github.com/Sebastien-Moraz>
+
+pkgname=lantern-jellyfin-bin
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Video player for Jellyfin and local files'
+arch=('x86_64')
+url='https://github.com/Sebastien-Moraz/Lantern'
+license=('LicenseRef-PolyForm-Noncommercial-1.0.0')
+depends=('glibc>=2.39' 'libgcc' 'mpv' 'wayland' 'libxkbcommon' 'libglvnd' 'vulkan-icd-loader' 'hicolor-icon-theme')
+optdepends=('nvidia-utils: GPU usage on NVIDIA cards')
+provides=('lantern-jellyfin')
+conflicts=('lantern-jellyfin' 'lantern')
+options=('!strip' '!debug')
+source=("Lantern-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver/Lantern-$pkgver-linux-x86_64.tar.gz"
+        "lantern-$pkgver.metainfo.xml::https://raw.githubusercontent.com/Sebastien-Moraz/Lantern/v$pkgver/packaging/flatpak/app.lantern.Lantern.metainfo.xml")
+sha256sums=('bbbad13db3958b29587ec77b045ef006cbcd101236fe50a3fb8953b11e7cb0ea'
+            '3463e5ec9e05d638b89145a853fb20201d496265f06d1d077fcca77dc6f4863d')
+
+prepare() {
+  # The metainfo is the Flatpak's: here the launcher is named lantern.desktop
+  sed -i 's|>app\.lantern\.Lantern\.desktop<|>lantern.desktop<|' "lantern-$pkgver.metainfo.xml"
+}
+
+package() {
+  cd "lantern-$pkgver-linux-x86_64"
+  install -Dm755 lantern "$pkgdir/usr/bin/lantern"
+  install -Dm644 lantern.desktop "$pkgdir/usr/share/applications/lantern.desktop"
+  install -Dm644 lantern.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/lantern.svg"
+  install -Dm644 "$srcdir/lantern-$pkgver.metainfo.xml" "$pkgdir/usr/share/metainfo/app.lantern.Lantern.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
