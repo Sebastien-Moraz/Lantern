@@ -97,6 +97,15 @@ impl Browser {
         if self.client.is_none() {
             return Vec::new();
         }
+        if !item.can_download {
+            // (a failed one can still be forgotten)
+            let forget = active.map(|_| {
+                button("download-cancel", Btn::Ghost, Some(Icon::Close), tr("Annuler", "Cancel"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_download(&key, cx)))
+                    .into_any_element()
+            });
+            return forget.into_iter().collect();
+        }
         let label = if active.is_some() {
             tr("Téléchargement échoué · Réessayer", "Download failed · Retry")
         } else {
@@ -213,7 +222,7 @@ impl Browser {
             .gap_2()
             .pr_2()
             .child(self.title_row(self.picture(&a.item, super::Shape::Poster), &a.item, false, details))
-            .when(failed && self.client.is_some(), |d| {
+            .when(failed && a.item.can_download && self.client.is_some(), |d| {
                 d.child(
                     icon_button(id("retry"), Icon::Retry, false)
                         .on_click(cx.listener(move |this, _, _, cx| this.start_download(&item, &source, cx))),

@@ -96,9 +96,9 @@ impl Server {
             let mut asked = lock(&self.asked);
             let at = start.map_or(String::new(), |s| format!("@{s}"));
             asked.push(format!("{target}{at} {}", String::from_utf8_lossy(&body)));
-            asked.iter().filter(|a| a.contains("/stream?")).count()
+            asked.iter().filter(|a| a.contains("/Download")).count()
         };
-        if target.contains("/stream?") {
+        if target.ends_with("/Download") {
             return self.send_film(stream, start, films);
         }
         let item = format!(
@@ -154,7 +154,7 @@ fn wait_until(what: impl Fn() -> bool) {
 }
 
 fn film_item() -> Item {
-    Item { id: "film".into(), name: "Film".into(), ..Default::default() }
+    Item { id: "film".into(), name: "Film".into(), can_download: true, ..Default::default() }
 }
 
 /// Entry of the list, with its files, without any server.
@@ -213,20 +213,24 @@ fn a_download_goes_on_where_the_connection_was_cut() {
     offline.start(&client, &film_item(), "v1");
     wait_until(|| !offline.busy());
     assert_eq!(std::fs::read(folder.0.join("film.mkv")).unwrap(), film());
-    let asked = server.asked("/stream?");
+    // the permission-checked endpoint, range included
+    let asked = server.asked("/Download");
     assert_eq!(asked.len(), 2);
+    assert!(asked.iter().all(|a| a.starts_with("GET /Items/v1/Download")), "{asked:?}");
     assert!(asked[1].contains("@100000"), "{asked:?}");
 }
 
 #[test]
 fn two_versions_have_their_own_files() {
     let folder = Folder::new("versions");
-    let (_, client) = Server::default().start();
+    let (server, client) = Server::default().start();
     let offline = Offline::open(folder.0.clone());
     offline.start(&client, &film_item(), "v1");
     wait_until(|| !offline.busy());
     offline.start(&client, &film_item(), "v2");
     wait_until(|| !offline.busy());
+    // each version is downloaded as the item it is for the server
+    assert_eq!(server.asked("GET /Items/v2/Download").len(), 1);
     let file = |v| offline.find(client.session(), "film", Some(v)).unwrap().file_path;
     assert_eq!((file("v1"), file("v2")), (folder.0.join("film.mkv"), folder.0.join("film-2.mp4")));
 }
@@ -268,21 +272,33 @@ fn a_cancelled_thread_deletes_what_it_wrote() {
     };
     assert!(offline.download(&client, &active, "film").is_err());
     assert!(folder.files().is_empty(), "{:?}", folder.files());
-    assert!(server.asked("/stream?").is_empty());
+    assert!(server.asked("/Download").is_empty());
 }
 
 #[test]
 fn a_failed_download_leaves_no_file_and_can_be_forgotten() {
     let folder = Folder::new("failed");
-    let (_, client) = Server { refuse: true, ..Default::default() }.start();
+    let (server, client) = Server { refuse: true, ..Default::default() }.start();
     let offline = Offline::open(folder.0.clone());
     offline.start(&client, &film_item(), "v1");
     wait_until(|| !offline.busy());
     let failed = &offline.active(client.session())[0];
     assert!(failed.error().unwrap().contains("403"));
+    // refused for good: not asked again
+    assert_eq!(server.asked("/Download").len(), 1);
     assert!(folder.files().is_empty(), "{:?}", folder.files());
     offline.cancel(&failed.key);
     assert!(offline.active(client.session()).is_empty());
+}
+
+#[test]
+fn nothing_is_downloaded_without_the_permission() {
+    let folder = Folder::new("not-allowed");
+    let (server, client) = Server::default().start();
+    let offline = Offline::open(folder.0.clone());
+    offline.start(&client, &Item { can_download: false, ..film_item() }, "v1");
+    assert!(!offline.busy() && offline.active(client.session()).is_empty());
+    assert!(server.asked("").is_empty());
 }
 
 #[test]

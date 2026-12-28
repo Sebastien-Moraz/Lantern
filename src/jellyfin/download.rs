@@ -38,18 +38,18 @@ fn content_range(header: &str) -> Option<(u64, u64)> {
 }
 
 impl Client {
-    /// Downloads the original file of a version into `out` (empty) and returns its size. Goes on
-    /// where it was after a cut. `progress` is told the bytes received and the total, `stop`
+    /// Downloads the original file of a version into `out` (empty) and returns its size. The
+    /// server refuses a user who is not allowed to download. A version is an item of its own for
+    /// the server, with the id of its source. Goes on where it was after a cut. `progress` is told the bytes received and the total, `stop`
     /// gives up. Blocking, for as long as it takes.
     pub fn download(
         &self,
-        item_id: &str,
         source_id: &str,
         out: &mut std::fs::File,
         progress: &dyn Fn(u64, Option<u64>),
         stop: &AtomicBool,
     ) -> Result<u64> {
-        let url = self.url(&format!("/Videos/{item_id}/stream?static=true&mediaSourceId={source_id}"));
+        let url = self.url(&format!("/Items/{source_id}/Download"));
         let (mut done, mut total, mut failures) = (0, None, 0);
         loop {
             let before = done;

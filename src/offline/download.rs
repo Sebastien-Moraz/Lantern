@@ -82,8 +82,11 @@ impl Drop for Written {
 impl Offline {
     // ------------------------------------------------------------ downloading
 
-    /// Downloads the version `source_id` of `item` in the background.
+    /// Downloads the version `source_id` of `item` in the background, if the user is allowed to.
     pub fn start(&self, client: &Client, item: &Item, source_id: &str) {
+        if !item.can_download {
+            return;
+        }
         let key = Key::new(client.session(), &item.id, source_id);
         let size = item.media_sources.iter().find(|s| s.id == source_id).and_then(|s| s.size);
         let active = Arc::new(Active {
@@ -244,7 +247,7 @@ impl Offline {
                 active.total.store(t, Ordering::Relaxed);
             }
         };
-        size_bytes += client.download(item_id, source_id, &mut file, &progress, &active.cancel)?;
+        size_bytes += client.download(source_id, &mut file, &progress, &active.cancel)?;
         file.sync_all().map_err(|e| trf!("écriture impossible : {e}", "could not write: {e}"))?;
         drop(file);
 

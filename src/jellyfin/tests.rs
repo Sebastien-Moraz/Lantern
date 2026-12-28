@@ -36,6 +36,16 @@ fn request_line<R>(body: &'static str, call: impl FnOnce(&Client) -> Result<R>) 
 }
 
 #[test]
+fn the_download_permission_is_read_and_denied_when_absent() {
+    let allowed = |json: &str| serde_json::from_str::<Item>(json).unwrap().can_download;
+    assert!(allowed(r#"{"CanDownload":true}"#));
+    assert!(!allowed(r#"{"CanDownload":false}"#));
+    assert!(!allowed("{}"));
+    let (item, target) = asked(r#"{"CanDownload":true}"#, |c| c.item("film"));
+    assert!(item.can_download && target.contains("CanDownload"), "{target}");
+}
+
+#[test]
 fn favorites_are_set_and_removed() {
     let (line, _) = request_line("{}", |c| c.set_favorite("i", true));
     assert_eq!(line, "POST /UserFavoriteItems/i?userId=user1 HTTP/1.1");

@@ -323,6 +323,9 @@ pub struct Item {
     /// Total number of items (episodes of a series).
     pub recursive_item_count: Option<u32>,
     pub is_folder: bool,
+    /// May this user download the title? Only in the full record (`Client::item`): the server
+    /// takes its download permission into account.
+    pub can_download: bool,
     /// Image type → tag (version of the image, for the cache).
     pub image_tags: HashMap<String, String>,
     /// Blurred previews: image type → tag → BlurHash (see `blurhash`).
