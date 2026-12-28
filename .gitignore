@@ -1,3 +1,7 @@
 /target
 graphify-out/
 /Lantern — lecteur Jellyfin pour Linux.*
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore

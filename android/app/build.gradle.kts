@@ -1,8 +1,27 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
 }
+
+// Optional release keystore: loaded from android/keystore.properties (ignored by git) or
+// environment variables (LANTERN_KEYSTORE_FILE, LANTERN_KEYSTORE_PASSWORD,
+// LANTERN_KEY_ALIAS, LANTERN_KEY_PASSWORD). Falls back to the local debug key when absent.
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use(::load)
+}
+fun signingValue(prop: String, env: String): String? =
+    keystoreProps.getProperty(prop)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(env)?.takeIf { it.isNotBlank() }
+
+val releaseKeystoreFile = signingValue("storeFile", "LANTERN_KEYSTORE_FILE")?.let { file(it) }
+val hasReleaseSigning = releaseKeystoreFile?.isFile == true &&
+    signingValue("storePassword", "LANTERN_KEYSTORE_PASSWORD") != null &&
+    signingValue("keyAlias", "LANTERN_KEY_ALIAS") != null &&
+    signingValue("keyPassword", "LANTERN_KEY_PASSWORD") != null
 
 // libavformat and libavfilter rebuilt by scripts/build-android-ffmpeg.sh: Dolby / DTS
 // passthrough and the audio filters. Optional, and all or nothing: every architecture the
@@ -27,13 +46,29 @@ android {
         buildConfigField("boolean", "HAS_CUSTOM_FFMPEG", "$hasCustomFfmpeg")
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = signingValue("storePassword", "LANTERN_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "LANTERN_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "LANTERN_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
         }
         release {
-            // sideloaded app: signed with the debug key, no store upload
-            signingConfig = signingConfigs.getByName("debug")
+            // Uses the release keystore when configured (keystore.properties or env vars),
+            // falling back to the local debug key for private sideload builds.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             // R8: without it the interface code runs unoptimised, and stutters on a TV box
             isMinifyEnabled = true
             isShrinkResources = true
