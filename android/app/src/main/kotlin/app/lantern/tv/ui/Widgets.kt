@@ -55,6 +55,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -65,6 +66,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -91,6 +93,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -105,6 +108,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
@@ -209,11 +213,16 @@ fun Txt(
 
 /**
  * Remembers which control of `screen` has the focus (`key`), and gives it back when
- * the screen is shown again. `default`: takes the focus when nothing had it.
+ * the screen is shown again. `default`: takes the focus when nothing had it. `row`: the row
+ * it is in, which gives it the focus back too (see `entersOn`).
  */
 @Composable
-fun Modifier.screenFocus(screen: Screen, key: String, default: Boolean = false, version: Any? = null): Modifier {
+fun Modifier.screenFocus(screen: Screen, key: String, default: Boolean = false, version: Any? = null, row: String? = null): Modifier {
     val requester = remember { FocusRequester() }
+    DisposableEffect(screen, key) {
+        screen.controls[key] = requester
+        onDispose { if (screen.controls[key] === requester) screen.controls.remove(key) }
+    }
     // (`version`: the screen's data, the focus is given again when it is reloaded)
     LaunchedEffect(key, version, screen.returns) {
         // (a screen kept under the player does not take the focus from it)
@@ -229,7 +238,10 @@ fun Modifier.screenFocus(screen: Screen, key: String, default: Boolean = false, 
         // shown again: the system first gives the focus to the first control of the
         // screen, which must not replace the one to give it back to
         if (key == screen.focusKey) screen.restoring = false
-        if (!screen.restoring || screen.focusKey == null) screen.focusKey = key
+        if (!screen.restoring || screen.focusKey == null) {
+            screen.focusKey = key
+            if (row != null) screen.lastInRow[row] = key
+        }
     }
 }
 
@@ -425,6 +437,7 @@ fun Field(
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(8.dp)
     val focus = LocalFocusManager.current
+    val view = LocalView.current
     // (the text with its cursor; `value` may also be changed from outside)
     var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
     LaunchedEffect(value) {
@@ -459,7 +472,9 @@ fun Field(
                     Key.DirectionRight if field.selection.min == field.text.length -> FocusDirection.Right
                     else -> return@onPreviewKeyEvent false
                 }
-                if (it.type == KeyEventType.KeyDown) focus.moveFocus(direction)
+                if (it.type == KeyEventType.KeyDown && focus.moveFocus(direction)) {
+                    view.playMoveSound(direction, it.nativeKeyEvent.repeatCount > 0)
+                }
                 true
             },
         decorationBox = { inner ->
@@ -760,18 +775,24 @@ fun MetaLine(parts: List<String>, modifier: Modifier = Modifier, rating: Float? 
  * Scrolling that moves only as far as needed to show the focused element, keeping `top`
  * free before it and `bottom` after it (left and right in a row). (Android TV's own keeps
  * it a third into the list, which scrolls the page titles away as soon as a page opens, and
- * makes a row of cards jump by several cards at once.)
+ * makes a row of cards jump by several cards at once.) `header`: the list whose first item is
+ * the header of the page, shown from its top when a control in it is focused.
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun MinimalScroll(top: Dp = 96.dp, bottom: Dp = 32.dp, content: @Composable () -> Unit) {
+fun MinimalScroll(top: Dp = 96.dp, bottom: Dp = 32.dp, header: LazyListState? = null, content: @Composable () -> Unit) {
     val density = LocalDensity.current
     val before = with(density) { top.toPx() }
     val after = with(density) { bottom.toPx() }
-    val spec = remember(before, after) {
+    val spec = remember(before, after, header) {
         object : BringIntoViewSpec {
             override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
                 val end = offset + size
+                // (item 0 on screen: its offset is what the page hides of it)
+                val first = header?.let { Snapshot.withoutReadObservation { it.layoutInfo.visibleItemsInfo.firstOrNull() } }
+                if (first != null && first.index == 0 && end - first.offset <= first.size) {
+                    return headerScroll(end - first.offset, -first.offset.toFloat(), containerSize, after)
+                }
                 return when {
                     offset < before -> offset - before
                     end > containerSize - after -> minOf(end - containerSize + after, offset - before)

@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
 import app.lantern.tv.jellyfin.AesGcmTokenCipher
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
@@ -89,6 +90,12 @@ sealed class Screen {
 
     /** Times the screen came back from under the player, kept alive meanwhile (see `Root`). */
     var returns by mutableIntStateOf(0)
+
+    /** Controls laid out, by key (see `screenFocus`): the way to give them the focus. */
+    val controls = HashMap<String, FocusRequester>()
+
+    /** Last card focused in each row, where the focus comes back to. */
+    val lastInRow = HashMap<String, String>()
 }
 
 class HomeScreen : Screen() {

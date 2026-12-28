@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
@@ -241,7 +240,7 @@ fun Home(screen: HomeScreen) {
 
     Box(Modifier.fillMaxSize()) {
         Backdrop(described?.first)
-        Column(Modifier.fillMaxSize().padding(start = RAIL_W).focusRestorer()) {
+        Column(Modifier.fillMaxSize().padding(start = RAIL_W)) {
             Hero(described, Modifier.padding(top = 30.dp).height(226.dp))
             if (data.rows.isEmpty()) {
                 Notice(tr("Rien à afficher pour l'instant : choisis une bibliothèque à gauche.", "Nothing to show yet: choose a library on the left."))
@@ -255,7 +254,7 @@ fun Home(screen: HomeScreen) {
                 }
             }
             CompositionLocalProvider(LocalBringIntoViewSpec provides pinned) {
-                LazyColumn(state = screen.list, contentPadding = PaddingValues(bottom = 400.dp), modifier = Modifier.fillMaxSize()) {
+                LazyColumn(state = screen.list, contentPadding = PaddingValues(bottom = 400.dp), modifier = Modifier.fillMaxSize().returnsFromNav(screen)) {
                     itemsIndexed(data.rows, key = { _, r -> r.key }) { index, row ->
                         // across: the row moves only once the card reaches an edge
                         MinimalScroll(top = PAGE_X, bottom = EDGE) {
@@ -378,13 +377,15 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
 private fun CardRow(screen: HomeScreen, focusTurn: Int, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
     Column(Modifier.padding(bottom = 20.dp)) {
         SectionTitle(rowTitle(row), Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
+        val state = screen.rows.getOrPut(row.key) { LazyListState() }
         LazyRow(
-            state = screen.rows.getOrPut(row.key) { LazyListState() },
+            state = state,
+            modifier = Modifier.entersOn(screen) { screen.entryOf(row.key, state) },
             contentPadding = PaddingValues(start = PAGE_X, end = EDGE),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             itemsIndexed(row.items, key = { _, it -> it.id }) { index, item ->
-                val focus = Modifier.screenFocus(screen, "${row.key}|${item.id}", default = default && index == 0, version = focusTurn)
+                val focus = Modifier.screenFocus(screen, "${row.key}|${item.id}", default = default && index == 0, version = focusTurn, row = row.key)
                 if (row.landscape) {
                     // started: "38 % · reste 24 min", otherwise "S01E06 · Titre" or the year
                     val title = if (item.kind == "Episode") item.seriesName ?: item.name else item.name

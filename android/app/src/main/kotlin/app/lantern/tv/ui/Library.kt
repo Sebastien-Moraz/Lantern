@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -41,7 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +64,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -153,10 +155,15 @@ internal fun PosterGrid(
     val rowGap = with(LocalDensity.current) { 20.dp.toPx() }
     // one scroll at a time: an older one would take the focus back to its own target
     val scroll = remember { LatestJob() }
+    val view = LocalView.current
 
-    fun moveTo(target: Int, down: Boolean) {
-        val now = requesters[target]
-        if (now != null && runCatching { now.requestFocus() }.getOrDefault(false)) {
+    fun moveTo(target: Int, direction: FocusDirection, repeated: Boolean) {
+        fun focus(): Boolean {
+            val moved = requesters[target]?.let { r -> runCatching { r.requestFocus() }.getOrDefault(false) } ?: false
+            if (moved) view.playMoveSound(direction, repeated)
+            return moved
+        }
+        if (focus()) {
             scroll.job?.cancel()
             return
         }
@@ -164,36 +171,29 @@ internal fun PosterGrid(
         val height = state.layoutInfo.visibleItemsInfo.firstOrNull { it.key == items.getOrNull(focused)?.id }?.size?.height ?: return
         scroll.job?.cancel()
         scroll.job = scope.launch {
-            state.animateScrollBy((height + rowGap) * if (down) 1 else -1)
+            state.animateScrollBy((height + rowGap) * if (direction == FocusDirection.Down) 1 else -1)
             withFrameNanos { }
-            requesters[target]?.let { r -> runCatching { r.requestFocus() } }
+            focus()
         }
     }
 
     fun columnKey(event: KeyEvent): Boolean {
         if (event.type != KeyEventType.KeyDown || focused < 0) return false
-        val target = when (event.key) {
-            Key.DirectionDown -> {
-                val below = focused + COLUMNS
-                when {
-                    below < items.size -> below
-                    // last row shorter: its last poster
-                    focused / COLUMNS < (items.size - 1) / COLUMNS -> items.size - 1
-                    else -> return false
-                }
-            }
-            // (from the first row, up leaves for the toolbar)
-            Key.DirectionUp -> (focused - COLUMNS).takeIf { it >= 0 } ?: return false
+        val direction = when (event.key) {
+            Key.DirectionDown -> FocusDirection.Down
+            Key.DirectionUp -> FocusDirection.Up
             else -> return false
         }
-        moveTo(target, event.key == Key.DirectionDown)
+        // (from the first row, up leaves for the toolbar)
+        val target = posterBeside(focused, items.size, COLUMNS, down = direction == FocusDirection.Down) ?: return false
+        moveTo(target, direction, event.nativeKeyEvent.repeatCount > 0)
         return true
     }
 
     MinimalScroll { LazyVerticalGrid(
         columns = GridCells.Fixed(COLUMNS),
         state = state,
-        modifier = Modifier.fillMaxSize().focusRestorer().onPreviewKeyEvent { columnKey(it) },
+        modifier = Modifier.fillMaxSize().returnsFromNav(screen).onPreviewKeyEvent { columnKey(it) },
         contentPadding = PaddingValues(start = PAGE_X, end = EDGE, top = 0.dp, bottom = 40.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -209,7 +209,11 @@ internal fun PosterGrid(
                 Modifier.graphicsLayer {
                     alpha = if (dimmed) 0.4f else 1f
                     compositingStrategy = CompositingStrategy.ModulateAlpha
-                },
+                }.then(
+                    // the first row, entered from what is above the posters: on its first poster
+                    if (index in 1 until COLUMNS) Modifier.entersOn(screen) { if (focused < 0) listOf(items[0].id) else emptyList() }.focusGroup()
+                    else Modifier,
+                ),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 PosterCard(
@@ -593,13 +597,14 @@ private fun Toolbar(screen: LibraryScreen) {
     val q = screen.query
     // (the first chip takes the focus when the grid is empty: nothing else to focus)
     val first = if (screen.items.isEmpty() && screen.total == 0) {
-        Modifier.screenFocus(screen, "sort|Name", default = true)
+        Modifier.screenFocus(screen, "sort|Name", default = true, row = "toolbar")
     } else {
-        Modifier.screenFocus(screen, "sort|Name")
+        Modifier.screenFocus(screen, "sort|Name", row = "toolbar")
     }
     // (on two lines when the direction is a long one)
     FlowRow(
-        Modifier.padding(bottom = 24.dp),
+        // (from the posters: the chip left last, or the first one)
+        Modifier.padding(bottom = 24.dp).entersOn(screen) { listOfNotNull(screen.lastInRow["toolbar"], "sort|Name") }.focusGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
@@ -611,7 +616,7 @@ private fun Toolbar(screen: LibraryScreen) {
                 q.sort == sort,
                 // (random order: another click shuffles again)
                 { screen.query = q.copy(sort = sort, reversed = false, shuffle = if (sort == Sort.Random) q.shuffle + 1 else 0) },
-                if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort"),
+                if (sort == Sort.Name) first else Modifier.screenFocus(screen, "sort|$sort", row = "toolbar"),
             )
         }
         val direction = when (q.sort) {
@@ -621,13 +626,13 @@ private fun Toolbar(screen: LibraryScreen) {
             Sort.Runtime -> if (q.reversed) tr("Courts d'abord", "Shortest first") else tr("Longs d'abord", "Longest first")
             Sort.Random -> null
         }
-        if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse"), icon = Icon.Sort)
+        if (direction != null) Chip(direction, false, { screen.query = q.copy(reversed = !q.reversed) }, Modifier.screenFocus(screen, "reverse", row = "toolbar"), icon = Icon.Sort)
         Chip(
             tr("Filtres", "Filters"),
             false,
             { openFilters(screen) },
             // (`version`: takes the focus back when the panel closes)
-            Modifier.screenFocus(screen, FILTERS_KEY, version = screen.filtersOpen),
+            Modifier.screenFocus(screen, FILTERS_KEY, version = screen.filtersOpen, row = "toolbar"),
             icon = Icon.Filter,
             badge = q.activeFilterCount,
         )
@@ -646,11 +651,12 @@ private fun sortLabel(sort: Sort): String = when (sort) {
 /** Row of the people found by a search, above the titles. */
 @Composable
 private fun PeopleRow(screen: SearchScreen) {
+    val state = rememberLazyListState()
     Column(Modifier.padding(bottom = 6.dp)) {
         SectionTitle(tr("Personnes", "People"), Modifier.padding(bottom = 12.dp))
-        MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        MinimalScroll(top = 8.dp, bottom = 8.dp) { LazyRow(Modifier.entersOn(screen) { screen.entryOf("person", state) }, state, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             items(screen.people, key = { it.id }) { person ->
-                PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
+                PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}", row = "person")) { App.open(PersonScreen(person)) }
             }
         } }
     }
@@ -662,9 +668,9 @@ private fun QuotesRow(screen: SearchScreen) {
     Column(Modifier.padding(bottom = 6.dp)) {
         SectionTitle(quotesLabel(), Modifier.padding(bottom = 12.dp))
         MinimalScroll(top = 8.dp, bottom = 8.dp) {
-            LazyRow(state = screen.quoteRow, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            LazyRow(Modifier.entersOn(screen) { screen.entryOf("quote", screen.quoteRow) }, screen.quoteRow, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 items(screen.quotes, key = { it.key }) { quote ->
-                    QuoteCard(quote, screen.quoteItems[quote.itemId], Modifier.screenFocus(screen, "quote|${quote.key}")) { App.openQuote(quote) }
+                    QuoteCard(quote, screen.quoteItems[quote.itemId], Modifier.screenFocus(screen, "quote|${quote.key}", row = "quote")) { App.openQuote(quote) }
                 }
             }
         }

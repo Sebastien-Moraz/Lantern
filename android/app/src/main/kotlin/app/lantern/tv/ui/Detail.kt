@@ -14,6 +14,7 @@ import coil3.request.transformations
 import coil3.request.ImageRequest
 import coil3.compose.LocalPlatformContext
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -173,7 +175,7 @@ fun Detail(screen: DetailScreen) {
             )
         }
 
-        MinimalScroll(top = 140.dp) { LazyColumn(state = screen.page, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 48.dp)) {
+        MinimalScroll(top = 140.dp, header = screen.page) { LazyColumn(state = screen.page, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 48.dp)) {
             item(key = "header") { Header(screen, item) }
             val tech = if (item.isPlayable) item.source(screen.sourceId)?.let(::techRows).orEmpty() else emptyList()
             if (tech.isNotEmpty()) item(key = "tech") { TechInfo(screen, tech) }
@@ -188,23 +190,23 @@ fun Detail(screen: DetailScreen) {
                 }
             }
             if (screen.collections.isNotEmpty()) item(key = "collections") {
-                CardsRow(tr("Dans la collection", "In the collection")) {
+                CardsRow(screen, "collection", tr("Dans la collection", "In the collection")) {
                     items(screen.collections, key = { it.id }) { collection ->
-                        PosterCard(collection, Modifier.screenFocus(screen, "collection|${collection.id}")) { openItem(collection) }
+                        PosterCard(collection, Modifier.screenFocus(screen, "collection|${collection.id}", row = "collection")) { openItem(collection) }
                     }
                 }
             }
             if (item.cast.isNotEmpty()) item(key = "cast") {
-                CardsRow(tr("Distribution", "Cast")) {
+                CardsRow(screen, "person", tr("Distribution", "Cast")) {
                     items(item.cast, key = { it.id }) { person ->
-                        PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}")) { App.open(PersonScreen(person)) }
+                        PersonCard(person, Modifier.screenFocus(screen, "person|${person.id}", row = "person")) { App.open(PersonScreen(person)) }
                     }
                 }
             }
             if (screen.similar.isNotEmpty()) item(key = "similar") {
-                CardsRow(tr("Titres similaires", "Similar titles")) {
+                CardsRow(screen, "similar", tr("Titres similaires", "Similar titles")) {
                     items(screen.similar, key = { it.id }) { other ->
-                        PosterCard(other, Modifier.screenFocus(screen, "similar|${other.id}")) { openItem(other) }
+                        PosterCard(other, Modifier.screenFocus(screen, "similar|${other.id}", row = "similar")) { openItem(other) }
                     }
                 }
             }
@@ -314,13 +316,20 @@ private fun TechInfo(screen: DetailScreen, rows: List<TechRow>) {
     }
 }
 
-/** A title, then a row of cards that scrolls sideways. */
+/** A title, then a row of cards that scrolls sideways. `key`: the row in the keys of its cards. */
 @Composable
-private fun CardsRow(title: String, cards: LazyListScope.() -> Unit) {
+private fun CardsRow(screen: DetailScreen, key: String, title: String, cards: LazyListScope.() -> Unit) {
+    val state = rememberLazyListState()
     Column(Modifier.padding(top = 26.dp)) {
         SectionTitle(title, Modifier.padding(start = EDGE, bottom = 12.dp))
         MinimalScroll(top = EDGE, bottom = EDGE) {
-            LazyRow(contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(16.dp), content = cards)
+            LazyRow(
+                Modifier.entersOn(screen) { screen.entryOf(key, state) },
+                state,
+                contentPadding = PaddingValues(horizontal = EDGE),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                content = cards,
+            )
         }
     }
 }
@@ -428,7 +437,12 @@ private fun Actions(screen: DetailScreen, item: Item) {
         }
     }
     val context = LocalContext.current
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    FlowRow(
+        // (from below: the main button)
+        Modifier.entersOn(screen) { listOf("play", "season-played", "favorite") }.focusGroup(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         if (item.kind == "Series") {
             val next = nextEpisodeOf(screen)
             if (next != null) {
@@ -499,7 +513,11 @@ private fun Versions(screen: DetailScreen, item: Item) {
     val labels = remember(item.mediaSources) { versionLabels(item.mediaSources) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Txt("Version", size = 13.sp, color = T3, weight = FontWeight.SemiBold)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            Modifier.entersOn(screen) { listOf("version|${current?.id}") }.focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             item.mediaSources.forEachIndexed { i, source ->
                 Chip(
                     labels[i],
@@ -517,8 +535,11 @@ private fun Versions(screen: DetailScreen, item: Item) {
 @Composable
 private fun SeasonTabs(screen: DetailScreen, series: Item) {
     val scope = rememberCoroutineScope()
+    val state = rememberLazyListState()
+    // (the season shown, if its tab is on screen)
+    val entry = Modifier.entersOn(screen) { listOf("season|${screen.season}") + screen.entryOf("season", state) }
     Column(Modifier.padding(bottom = 10.dp)) {
-        MinimalScroll(top = EDGE, bottom = EDGE) { LazyRow(contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        MinimalScroll(top = EDGE, bottom = EDGE) { LazyRow(entry, state, contentPadding = PaddingValues(horizontal = EDGE), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(screen.seasons, key = { it.id }) { season ->
                 val current = season.id == screen.season
                 Focusable({
@@ -562,6 +583,9 @@ private fun EpisodeRow(screen: DetailScreen, ep: Item, current: Boolean, menuClo
         Modifier
             .padding(horizontal = EDGE - 12.dp, vertical = 3.dp)
             .fillMaxWidth()
+            // (the episode itself, except along the column of the "···" buttons)
+            .entersOn(screen) { if (screen.focusKey?.startsWith("more|") == true) emptyList() else listOf("ep|${ep.id}") }
+            .focusGroup()
             .onPreviewKeyEvent {
                 if (it.key != Key.Menu) return@onPreviewKeyEvent false
                 if (it.type == KeyEventType.KeyDown) onMenu()
