@@ -32,9 +32,9 @@ In T3 Code, follow the `t3-orchestration` skill to choose who does a task.
 
 ## Builds & worktrees
 
-- In a separate worktree, share the main checkout's Rust `target/` directory by
-  setting `CARGO_TARGET_DIR="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/target"`
-  for `cargo` commands (and include this in every Rust worktree brief).
+- In parallel Rust worktrees, run `t3-wt hydrate` before `cargo` (clones build
+  outputs via Btrfs reflink COW without Cargo lock contention or copying
+  `target/android-sdk`). Only share `CARGO_TARGET_DIR` for sequential builds.
 - As soon as a temporary `t3/*` worktree branch is integrated into `master` (or
-  discarded), remove its worktree (`git worktree remove --force <path>`) and
-  delete the branch (`git branch -D <branch>`).
+  discarded), remove it safely with `t3-wt rm <path-or-branch>` (add `--force`
+  only when intentionally discarding unmerged work).
