@@ -104,7 +104,8 @@ soit les variables d'environnement `LANTERN_KEYSTORE_FILE`, `LANTERN_KEYSTORE_PA
 ### Plugin serveur Jellyfin (`Lantern.Server`)
 
 Optionnel. Il débloque la recherche par répliques (indexation des sous-titres de la bibliothèque) et
-les événements/réactions SyncPlay (« qui a mis en pause ? », réactions rapides).
+les événements/réactions SyncPlay (« qui a mis en pause ? », réactions rapides). L'indexation ménage
+les disques : lecture limitée à 30 Mo/s et pause pendant les lectures, réglables dans la page du plugin.
 
 #### Depuis le tableau de bord Jellyfin
 

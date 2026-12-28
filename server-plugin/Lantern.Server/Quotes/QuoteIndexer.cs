@@ -29,6 +29,8 @@ public enum IndexOutcome
 public sealed class QuoteIndexer(
     QuoteIndex index,
     ISubtitleReader reader,
+    SubtitleCache cache,
+    PlaybackMonitor playback,
     IMediaSourceManager mediaSourceManager,
     IServerConfigurationManager serverConfiguration,
     ILogger<QuoteIndexer> logger)
@@ -68,15 +70,25 @@ public sealed class QuoteIndexer(
             return IndexOutcome.Unchanged;
         }
 
-        var timeout = TimeSpan.FromMinutes(Math.Clamp(settings.ExtractionTimeoutMinutes, 1, 120));
+        if (settings.PauseDuringPlayback)
+        {
+            await playback.WaitUntilIdleAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var limits = new ExtractionLimits(
+            TimeSpan.FromMinutes(Math.Clamp(settings.ExtractionTimeoutMinutes, 1, 120)),
+            Math.Max(settings.MaxReadRateMegabytes, 0) * 1_000_000L,
+            settings.PauseDuringPlayback);
+        MediaStream[] candidates = [.. tracks.Take(MaxAttempts)];
+        var embedded = new EmbeddedTracks(reader, cache, item, streams, [.. candidates.Where(track => !track.IsExternal)], limits);
         var failed = false;
-        foreach (var track in tracks.Take(MaxAttempts))
+        foreach (var track in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
             IReadOnlyList<SubtitleCue> cues;
             try
             {
-                cues = await ReadAsync(item, streams, track, timeout, cancellationToken).ConfigureAwait(false);
+                cues = await ReadAsync(item, track, embedded, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
@@ -105,9 +117,8 @@ public sealed class QuoteIndexer(
 
     private Task<IReadOnlyList<SubtitleCue>> ReadAsync(
         BaseItem item,
-        IReadOnlyList<MediaStream> streams,
         MediaStream track,
-        TimeSpan timeout,
+        EmbeddedTracks embedded,
         CancellationToken cancellationToken)
     {
         var path = track.IsExternal ? track.Path : item.Path;
@@ -117,10 +128,9 @@ public sealed class QuoteIndexer(
             throw new FileNotFoundException("file not found: " + path);
         }
 
-        // Jellyfin numbers the external tracks too: FindIndex gives the number inside the file
         return track.IsExternal
             ? reader.ReadFileAsync(path, cancellationToken)
-            : reader.ExtractAsync(path, EncodingHelper.FindIndex(streams, track), timeout, cancellationToken);
+            : embedded.ReadAsync(track, cancellationToken);
     }
 
     /// <summary>
@@ -133,4 +143,45 @@ public sealed class QuoteIndexer(
                 CultureInfo.InvariantCulture,
                 $"{track.Index}:{track.Language}:{track.Codec}:{(track.IsExternal ? track.Path + ":" + File.GetLastWriteTimeUtc(track.Path).Ticks : null)}"))
             .Prepend(string.Join(',', languages)));
+
+    /// <summary>
+    /// The embedded tracks to try for one item. The first that is not in Jellyfin's cache makes
+    /// ffmpeg extract them all, so that the video is not read again for the next ones.
+    /// </summary>
+    private sealed class EmbeddedTracks(
+        ISubtitleReader reader,
+        SubtitleCache cache,
+        BaseItem item,
+        IReadOnlyList<MediaStream> streams,
+        MediaStream[] candidates,
+        ExtractionLimits limits)
+    {
+        private Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>>? _extraction;
+
+        public async Task<IReadOnlyList<SubtitleCue>> ReadAsync(MediaStream track, CancellationToken cancellationToken)
+        {
+            var cached = await cache.ReadAsync(item, track, cancellationToken).ConfigureAwait(false);
+            if (cached.Count > 0)
+            {
+                return cached;
+            }
+
+            // Kept even when it fails: a video that is too slow or damaged is not read again
+            _extraction ??= ExtractAsync(candidates, cancellationToken);
+            try
+            {
+                var tracks = await _extraction.ConfigureAwait(false);
+                return tracks[Array.IndexOf(candidates, track)];
+            }
+            catch (TracksRefusedException) when (candidates.Length > 1)
+            {
+                // ffmpeg stops at once when it does not support one of the tracks: find the good ones
+                return (await ExtractAsync([track], cancellationToken).ConfigureAwait(false))[0];
+            }
+        }
+
+        // Jellyfin numbers the external tracks too: FindIndex gives the number inside the file
+        private Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(IReadOnlyList<MediaStream> tracks, CancellationToken cancellationToken) =>
+            reader.ExtractAsync(item.Path, [.. tracks.Select(track => EncodingHelper.FindIndex(streams, track))], limits, cancellationToken);
+    }
 }

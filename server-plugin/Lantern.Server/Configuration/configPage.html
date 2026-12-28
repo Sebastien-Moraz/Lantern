@@ -3,7 +3,7 @@
 <head><title>Lantern</title></head>
 <body>
 <div id="LanternConfigPage" data-role="page" class="page type-interior pluginConfigurationPage"
-     data-require="emby-input,emby-button">
+     data-require="emby-input,emby-button,emby-checkbox">
     <div data-role="content">
         <div class="content-primary">
             <form id="LanternConfigForm">
@@ -18,7 +18,18 @@
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="LanternTimeout" min="1" max="120" required
                            label="Extraction timeout (minutes per file)" />
-                    <div class="fieldDescription">Embedded subtitles require ffmpeg to read the whole file.</div>
+                    <div class="fieldDescription">Embedded subtitles require ffmpeg to read the whole file. Pauses do not count.</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="LanternReadRate" min="0" max="10000" required
+                           label="Maximum read rate (MB/s)" />
+                    <div class="fieldDescription">Keeps the disks available while indexing. 0 for no limit. Linux servers only.</div>
+                </div>
+                <div class="checkboxContainer">
+                    <label>
+                        <input is="emby-checkbox" type="checkbox" id="LanternPausePlayback" />
+                        <span>Pause indexing while someone is playing something</span>
+                    </label>
                 </div>
                 <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
             </form>
@@ -33,6 +44,8 @@
                 ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                     page.querySelector('#LanternLanguages').value = config.PreferredLanguages;
                     page.querySelector('#LanternTimeout').value = config.ExtractionTimeoutMinutes;
+                    page.querySelector('#LanternReadRate').value = config.MaxReadRateMegabytes;
+                    page.querySelector('#LanternPausePlayback').checked = config.PauseDuringPlayback;
                     Dashboard.hideLoadingMsg();
                 });
             });
@@ -42,6 +55,8 @@
                 ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                     config.PreferredLanguages = page.querySelector('#LanternLanguages').value;
                     config.ExtractionTimeoutMinutes = parseInt(page.querySelector('#LanternTimeout').value, 10);
+                    config.MaxReadRateMegabytes = parseInt(page.querySelector('#LanternReadRate').value, 10);
+                    config.PauseDuringPlayback = page.querySelector('#LanternPausePlayback').checked;
                     ApiClient.updatePluginConfiguration(pluginId, config).then(Dashboard.processPluginConfigurationUpdateResult);
                 });
             });

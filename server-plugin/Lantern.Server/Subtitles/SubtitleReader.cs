@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using System.Globalization;
 using MediaBrowser.Controller.MediaEncoding;
+using Microsoft.Extensions.Logging;
 
 namespace Lantern.Server.Subtitles;
 
@@ -9,11 +9,22 @@ public interface ISubtitleReader
     /// <summary>Reads a subtitle file next to the video.</summary>
     Task<IReadOnlyList<SubtitleCue>> ReadFileAsync(string path, CancellationToken cancellationToken);
 
-    /// <summary>Extracts an embedded track with ffmpeg.</summary>
-    Task<IReadOnlyList<SubtitleCue>> ExtractAsync(string mediaPath, int streamIndex, TimeSpan timeout, CancellationToken cancellationToken);
+    /// <summary>
+    /// Extracts embedded tracks with ffmpeg, which reads the whole file: once, however many tracks.
+    /// The result has one list of lines per requested track, in the same order.
+    /// </summary>
+    /// <exception cref="TracksRefusedException">ffmpeg cannot read one of the tracks.</exception>
+    Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(
+        string mediaPath,
+        IReadOnlyList<int> streamIndexes,
+        ExtractionLimits limits,
+        CancellationToken cancellationToken);
 }
 
-public sealed class SubtitleReader(IMediaEncoder mediaEncoder) : ISubtitleReader
+/// <summary>ffmpeg gave up without a single line. One bad track is enough: the others may be fine.</summary>
+public sealed class TracksRefusedException(string message) : Exception(message);
+
+public sealed class SubtitleReader(IMediaEncoder mediaEncoder, PlaybackMonitor playback, ILogger<SubtitleReader> logger) : ISubtitleReader
 {
     private const long MaxFileSize = 32 * 1024 * 1024;
 
@@ -28,60 +39,62 @@ public sealed class SubtitleReader(IMediaEncoder mediaEncoder) : ISubtitleReader
         return SubtitleParser.Parse(SubtitleParser.Decode(bytes), Path.GetExtension(path));
     }
 
-    public async Task<IReadOnlyList<SubtitleCue>> ExtractAsync(
+    public async Task<IReadOnlyList<IReadOnlyList<SubtitleCue>>> ExtractAsync(
         string mediaPath,
-        int streamIndex,
-        TimeSpan timeout,
+        IReadOnlyList<int> streamIndexes,
+        ExtractionLimits limits,
         CancellationToken cancellationToken)
     {
-        using var process = new Process();
-        process.StartInfo = new ProcessStartInfo(mediaEncoder.EncoderPath)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        // "file:" so that a colon in the name is not taken for a protocol
-        string[] arguments =
-        [
-            "-nostdin", "-v", "error", "-i", "file:" + mediaPath,
-            "-map", "0:" + streamIndex.ToString(CultureInfo.InvariantCulture), "-f", "srt", "-",
-        ];
-        foreach (var argument in arguments)
-        {
-            process.StartInfo.ArgumentList.Add(argument);
-        }
-
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
-        process.Start();
+        // Files and not pipes: ffmpeg writes several outputs at once
+        var folder = Directory.CreateTempSubdirectory("lantern-subtitles-");
         try
         {
-            // Both pipes are read together: ffmpeg would block on a full one
-            var output = process.StandardOutput.ReadToEndAsync(limit.Token);
-            var errors = process.StandardError.ReadToEndAsync(limit.Token);
-            await Task.WhenAll(output, errors).ConfigureAwait(false);
-            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
-            if (process.ExitCode != 0)
+            string[] outputs = [.. streamIndexes.Select((_, i) => Path.Combine(folder.FullName, i.ToString(CultureInfo.InvariantCulture) + ".srt"))];
+            var (exitCode, errors) = await BackgroundProcess.RunAsync(
+                mediaEncoder.EncoderPath, Arguments(mediaPath, streamIndexes, outputs), limits, playback, logger, cancellationToken).ConfigureAwait(false);
+            if (exitCode != 0)
             {
-                var message = (await errors.ConfigureAwait(false)).Trim();
-                throw new InvalidDataException($"ffmpeg exited with code {process.ExitCode}: {message[..Math.Min(message.Length, 500)]}");
+                var message = errors.Trim();
+                message = $"ffmpeg exited with code {exitCode}: {message[..Math.Min(message.Length, 500)]}";
+                throw outputs.Any(output => new FileInfo(output) is { Exists: true, Length: > 0 })
+                    ? new InvalidDataException(message)
+                    : new TracksRefusedException(message);
             }
 
-            return SubtitleParser.Parse(await output.ConfigureAwait(false), ".srt");
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException($"ffmpeg did not finish within {timeout.TotalMinutes:0.#} minutes");
+            var tracks = new List<IReadOnlyList<SubtitleCue>>();
+            foreach (var output in outputs)
+            {
+                tracks.Add(SubtitleParser.Parse(await File.ReadAllTextAsync(output, cancellationToken).ConfigureAwait(false), ".srt"));
+            }
+
+            return tracks;
         }
         finally
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
+            DeleteFolder(folder);
+        }
+    }
+
+    internal static IReadOnlyList<string> Arguments(string mediaPath, IReadOnlyList<int> streamIndexes, IReadOnlyList<string> outputs) =>
+    [
+        // "file:" so that a colon in the name is not taken for a protocol
+        "-nostdin", "-y", "-v", "error", "-i", "file:" + mediaPath,
+        .. streamIndexes.Zip(outputs).SelectMany(track => (string[])
+        [
+            "-map", "0:" + track.First.ToString(CultureInfo.InvariantCulture), "-f", "srt", "file:" + track.Second,
+        ]),
+    ];
+
+    private void DeleteFolder(DirectoryInfo folder)
+    {
+        try
+        {
+            folder.Delete(recursive: true);
+        }
+        catch (IOException e)
+        {
+            // Possible on Windows just after ffmpeg was killed
+            logger.LogWarning("Could not delete {Path}: {Message}", folder.FullName, e.Message);
         }
     }
 }

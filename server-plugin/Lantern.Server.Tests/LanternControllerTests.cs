@@ -92,7 +92,7 @@ public sealed class LanternControllerTests : IDisposable
 
     [Fact]
     public void ReportsCapabilities() => Assert.Equal(
-        """{"version":"1.0.0","quotes":true,"syncPlay":true,"indexedItems":0,"indexedLines":0}""",
+        """{"version":"1.1.0","quotes":true,"syncPlay":true,"indexedItems":0,"indexedLines":0}""",
         Json(_controller.GetCapabilities()));
 
     [Fact]

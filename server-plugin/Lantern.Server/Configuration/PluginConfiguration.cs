@@ -11,7 +11,17 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public string PreferredLanguages { get; set; } = "fre,eng";
 
     /// <summary>
-    /// How long ffmpeg may take to extract one embedded track: it has to read the whole file.
+    /// How long ffmpeg may take to extract the embedded tracks of a file: it has to read all of it.
+    /// The time it is suspended, by the two settings below, does not count.
     /// </summary>
     public int ExtractionTimeoutMinutes { get; set; } = 10;
+
+    /// <summary>
+    /// Average rate at which ffmpeg may read the videos, in megabytes per second. 0: no limit.
+    /// Only enforced on Linux.
+    /// </summary>
+    public int MaxReadRateMegabytes { get; set; } = 30;
+
+    /// <summary>Whether indexing waits while someone is playing something on the server.</summary>
+    public bool PauseDuringPlayback { get; set; } = true;
 }
