@@ -8,6 +8,12 @@
 # The Android SDK is downloaded once into target/android-sdk/ (nothing is installed
 # system-wide). Running this script accepts the Android SDK licences.
 # Requirements: a JDK (17 or later), curl, unzip.
+#
+# The APK is signed with the release keystore (android/keystore.properties or the
+# LANTERN_KEYSTORE_* variables, see android/app/build.gradle.kts). Without one, the debug
+# key has to be asked for:
+#   scripts/build-android.sh -PallowDebugSigning
+# (the arguments are handed to Gradle)
 set -euo pipefail
 
 CMDLINE_TOOLS=16111833
@@ -54,7 +60,7 @@ fi
 
 cd "$root/android"
 echo "sdk.dir=$sdk" > local.properties
-./gradlew :app:assembleRelease
+./gradlew :app:assembleRelease "$@"
 cp app/build/outputs/apk/release/app-release.apk "$dist/Lantern-tv.apk"
 echo "Done: $dist/Lantern-tv.apk"
 ls -la "$dist"

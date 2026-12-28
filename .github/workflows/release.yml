@@ -159,13 +159,14 @@ jobs:
           for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             [ -n "${!name}" ] || missing+=("$name")
           done
-          # Gradle silently falls back to the debug key if any of the four is missing
+          # Gradle refuses to build a release without the four, unless told to use the debug key
           if [ "${#missing[@]}" -gt 0 ]; then
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "::error::Missing repository secrets: ${missing[*]}. Refusing to publish an APK signed with a debug key."
               exit 1
             fi
             echo "::warning::Missing repository secrets: ${missing[*]}. The APK is signed with a temporary debug key."
+            echo "SIGNING_FLAG=-PallowDebugSigning" >> "$GITHUB_ENV"
             exit 0
           fi
           (umask 077 && printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore")
@@ -177,7 +178,7 @@ jobs:
           LANTERN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           LANTERN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          ./scripts/build-android.sh
+          ./scripts/build-android.sh ${SIGNING_FLAG:+"$SIGNING_FLAG"}
           mkdir -p dist
           cp target/android-dist/Lantern-tv.apk dist/Lantern-tv.apk
 

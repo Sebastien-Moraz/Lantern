@@ -8,7 +8,9 @@ plugins {
 
 // Optional release keystore: loaded from android/keystore.properties (ignored by git) or
 // environment variables (LANTERN_KEYSTORE_FILE, LANTERN_KEYSTORE_PASSWORD,
-// LANTERN_KEY_ALIAS, LANTERN_KEY_PASSWORD). Falls back to the local debug key when absent.
+// LANTERN_KEY_ALIAS, LANTERN_KEY_PASSWORD). Without it a release is not built, unless the local
+// debug key is asked for with -PallowDebugSigning (private sideload builds): an APK signed with
+// that key can only be updated by the machine that built it.
 val keystoreProps = Properties().apply {
     val file = rootProject.file("keystore.properties")
     if (file.isFile) file.inputStream().use(::load)
@@ -22,6 +24,20 @@ val hasReleaseSigning = releaseKeystoreFile?.isFile == true &&
     signingValue("storePassword", "LANTERN_KEYSTORE_PASSWORD") != null &&
     signingValue("keyAlias", "LANTERN_KEY_ALIAS") != null &&
     signingValue("keyPassword", "LANTERN_KEY_PASSWORD") != null
+val allowDebugSigning = providers.gradleProperty("allowDebugSigning").orNull.let { it != null && it != "false" }
+
+// (only when a release is packaged: the unit tests and the debug build need no keystore)
+if (!hasReleaseSigning && !allowDebugSigning) {
+    gradle.taskGraph.whenReady {
+        if (listOf("packageRelease", "signReleaseBundle").any { hasTask("${project.path}:$it") }) {
+            throw GradleException(
+                "No usable release keystore: configure android/keystore.properties or the LANTERN_KEYSTORE_FILE, " +
+                    "LANTERN_KEYSTORE_PASSWORD, LANTERN_KEY_ALIAS and LANTERN_KEY_PASSWORD variables, " +
+                    "or pass -PallowDebugSigning to sign with the local debug key.",
+            )
+        }
+    }
+}
 
 // libavformat and libavfilter rebuilt by scripts/build-android-ffmpeg.sh: Dolby / DTS
 // passthrough and the audio filters. Optional, and all or nothing: every architecture the
@@ -63,7 +79,7 @@ android {
         }
         release {
             // Uses the release keystore when configured (keystore.properties or env vars),
-            // falling back to the local debug key for private sideload builds.
+            // or the local debug key if -PallowDebugSigning asks for it (checked above).
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
