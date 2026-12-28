@@ -15,8 +15,10 @@
 set -euo pipefail
 
 LLVM_MINGW=20261104
+LLVM_MINGW_SHA256=919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
 LLVM_MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
 MPV_DEV=mpv-dev-x86_64-20261111-git-bcde6b93cc
+MPV_DEV_SHA256=273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452
 MPV_DEV_URL="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/$MPV_DEV.7z"
 WIN_SDK=10.0.26100.9457
 WIN_SDK_URL="https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$WIN_SDK/microsoft.windows.sdk.cpp.$WIN_SDK.nupkg"
@@ -31,12 +33,14 @@ mkdir -p "$sdk"
 if [[ ! -x "$sdk/llvm-mingw/bin/x86_64-w64-mingw32-clang" ]]; then
     echo "Downloading llvm-mingw $LLVM_MINGW…"
     curl --proto '=https' --tlsv1.2 -fL -o "$sdk/llvm-mingw.tar.xz" "$LLVM_MINGW_URL"
+    echo "$LLVM_MINGW_SHA256  $sdk/llvm-mingw.tar.xz" | sha256sum -c --quiet
     mkdir -p "$sdk/llvm-mingw"
     tar -xJf "$sdk/llvm-mingw.tar.xz" -C "$sdk/llvm-mingw" --strip-components=1
 fi
 if [[ ! -f "$sdk/mpv/libmpv.dll.a" ]]; then
     echo "Downloading libmpv for Windows…"
     curl --proto '=https' --tlsv1.2 -fL -o "$sdk/mpv-dev.7z" "$MPV_DEV_URL"
+    echo "$MPV_DEV_SHA256  $sdk/mpv-dev.7z" | sha256sum -c --quiet
     7z x -y -o"$sdk/mpv" "$sdk/mpv-dev.7z" >/dev/null
 fi
 if [[ ! -f "$sdk/fxc/fxc.exe" ]]; then

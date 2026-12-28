@@ -11,6 +11,7 @@
 set -euo pipefail
 
 CMDLINE_TOOLS=16111833
+CMDLINE_TOOLS_SHA256=0877a1d048fe4a24efe2eff536ca4223f7adeb58648bb81909d33c446918cfa8
 root=$(cd "$(dirname "$0")/.." && pwd)
 sdk="$root/target/android-sdk"
 dist="$root/target/android-dist"
@@ -18,8 +19,9 @@ mkdir -p "$sdk" "$dist"
 
 if [ ! -x "$sdk/cmdline-tools/latest/bin/sdkmanager" ]; then
     echo "Downloading the Android command-line tools…"
-    curl -fL -o "$sdk/cmdline-tools.zip" \
+    curl --proto '=https' --tlsv1.2 -fL -o "$sdk/cmdline-tools.zip" \
         "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip"
+    echo "$CMDLINE_TOOLS_SHA256  $sdk/cmdline-tools.zip" | sha256sum -c --quiet
     rm -rf "$sdk/cmdline-tools"
     mkdir -p "$sdk/cmdline-tools"
     unzip -q "$sdk/cmdline-tools.zip" -d "$sdk/cmdline-tools"

@@ -12,6 +12,7 @@
 set -euo pipefail
 
 APPIMAGETOOL=1.9.1
+APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL/appimagetool-x86_64.AppImage"
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,7 +29,8 @@ cargo build --release
 if [ ! -x "$tool" ]; then
     echo "Downloading appimagetool $APPIMAGETOOL…"
     mkdir -p "$root/target"
-    curl -fL -o "$tool.part" "$APPIMAGETOOL_URL"
+    curl --proto '=https' --tlsv1.2 -fL -o "$tool.part" "$APPIMAGETOOL_URL"
+    echo "$APPIMAGETOOL_SHA256  $tool.part" | sha256sum -c --quiet
     chmod +x "$tool.part"
     mv "$tool.part" "$tool"
 fi
