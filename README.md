@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20Android%20TV-1f2937?style=flat-square)](#download)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-4b5563?style=flat-square)](LICENSE)
 
-[Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [Server Plugin](#jellyfin-server-plugin-lanternserver) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
+[Documentation](docs/README.md) · [Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [Server Plugin](#jellyfin-server-plugin-lanternserver) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source) · [Contributing](CONTRIBUTING.md)
 
 <br />
 
@@ -26,7 +26,7 @@ Lantern consists of two native applications powered by the same playback engine 
 | Component | Platforms | Stack | Highlights |
 |---|---|---|---|
 | **Lantern Desktop** | Linux (Wayland), Windows | Rust · GPUI · `libmpv` | Direct play & transcoding, local files, offline downloads, GPU shaders |
-| **Lantern TV** | Android TV, Google TV | Kotlin · Jetpack Compose · `libmpv` | Remote-first UI, HDMI passthrough, audio filters |
+| **Lantern TV** | Android TV, Google TV | Kotlin · Jetpack Compose · `libmpv` | Remote-first UI, audio filters & HDMI passthrough *(custom FFmpeg build)* |
 | **Lantern.Server** *(optional)* | Jellyfin Server 12.4+ | C# · .NET 10 | Subtitle quote search, SyncPlay group events & quick reactions |
 
 ## Download
@@ -39,6 +39,10 @@ Prebuilt binaries are available on [**GitHub Releases**](https://github.com/Seba
 | **Windows (x86_64)** | `.exe` installer or `.zip` | Run the Inno Setup installer, or extract the portable `.zip` and run `lantern.exe` |
 | **Android TV / Google TV** | `.apk` | Sideload via `adb` or a file manager |
 | **Jellyfin Plugin** | Plugin repository | One-click install from the Jellyfin dashboard ([see below](#jellyfin-server-plugin-lanternserver)) |
+
+## Documentation
+
+[**Documentation index**](docs/README.md): [Getting started](docs/getting-started.md) · [Desktop](docs/desktop.md) · [Android TV](docs/android-tv.md) · [Server plugin](docs/server-plugin.md) · [Troubleshooting](docs/troubleshooting.md)
 
 ## Screenshots
 
@@ -79,7 +83,7 @@ Prebuilt binaries are available on [**GitHub Releases**](https://github.com/Seba
 ### Playback, Audio & SyncPlay
 - **Direct play or transcoding**: play the original file untouched, or transcode on the server when a lower quality is selected.
 - **Audio & subtitles**: track selection (English, French, Japanese, Spanish, German, Italian, Portuguese, Korean, original; server-side image subtitle burn-in during transcoding).
-- **Sound controls**: dialogue boost, night mode, loudness normalization, HDMI passthrough, playback speed, and volume.
+- **Sound controls**: dialogue boost, night mode, loudness normalization, HDMI passthrough, playback speed, and volume *(on Android TV, HDMI passthrough and FFmpeg audio filters require building the APK with `scripts/build-android-ffmpeg.sh`; prebuilt GitHub Release APKs decode audio on-device)*.
 - **Viewing comfort**: seekbar thumbnails and chapters, intro skip, and *Next Episode* countdown overlay.
 - **SyncPlay**: watch together in synchronized groups across devices (with group events and quick reactions when `Lantern.Server` is installed).
 - **Remote control**: control playback from Jellyfin Web or the mobile app (play, pause, seek, stop, next episode).
@@ -231,7 +235,7 @@ scripts/build-plugin.sh                         # server plugin (.NET: builds an
 | Platform | Accounts & Preferences | Image Cache | Offline Downloads |
 |---|---|---|---|
 | **Linux** | `~/.local/state/lantern/` | `~/.cache/lantern/` | `~/.local/share/lantern/offline/` |
-| **Windows** | `%APPDATA%\Lantern` | `%LOCALAPPDATA%\Lantern` | `%LOCALAPPDATA%\Lantern` |
+| **Windows** | `%APPDATA%\Lantern` | `%LOCALAPPDATA%\Lantern` | `%APPDATA%\Lantern\offline` |
 
 > [!WARNING]
 > `jellyfin.json` and `accounts.json` store your access tokens: never share or commit them.
