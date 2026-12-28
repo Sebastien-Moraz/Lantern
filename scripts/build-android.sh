@@ -47,6 +47,12 @@ for abi in arm64-v8a armeabi-v7a; do
         [ -f "$ffmpeg/$abi/$lib" ] || custom=no
     done
 done
+libmpv=$(sed -n 's/^val libmpvVersion = "\(.*\)"/\1/p' "$root/android/app/build.gradle.kts")
+built_for=$(cat "$root/target/android-ffmpeg/libmpv-version" 2>/dev/null || true)
+if [ "$custom" = yes ] && [ "$built_for" != "$libmpv" ]; then
+    echo "Warning: the custom ffmpeg was not built for libmpv $libmpv, run scripts/build-android-ffmpeg.sh again" >&2
+    custom=no
+fi
 if [ "$custom" = yes ]; then
     echo "Custom ffmpeg: bundled (Dolby / DTS passthrough, audio filters), from $ffmpeg"
     # ffmpeg converts between its filters with "aresample": without it none of them starts

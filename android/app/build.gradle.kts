@@ -39,13 +39,19 @@ if (!hasReleaseSigning && !allowDebugSigning) {
     }
 }
 
+// (the ffmpeg libraries below are built for this version: see scripts/build-android-ffmpeg.sh)
+val libmpvVersion = "1.1.0"
+
 // libavformat and libavfilter rebuilt by scripts/build-android-ffmpeg.sh: Dolby / DTS
 // passthrough and the audio filters. Optional, and all or nothing: every architecture the
 // APK is meant for must have both, otherwise the app would count on something its libmpv
-// lacks (mpv then waits forever for the sound).
+// lacks (mpv then waits forever for the sound). Those built for another libmpv are left out:
+// their ffmpeg is not the same, and the app would crash.
 val customFfmpeg = rootProject.file("../target/android-ffmpeg/jniLibs")
-val hasCustomFfmpeg = (listOf("arm64-v8a", "armeabi-v7a") + if (project.hasProperty("emulator")) listOf("x86_64") else emptyList())
-    .all { abi -> listOf("libavformat.so", "libavfilter.so").all { customFfmpeg.resolve("$abi/$it").isFile } }
+val customFfmpegStamp = rootProject.file("../target/android-ffmpeg/libmpv-version")
+val hasCustomFfmpeg = customFfmpegStamp.isFile && customFfmpegStamp.readText().trim() == libmpvVersion &&
+    (listOf("arm64-v8a", "armeabi-v7a") + if (project.hasProperty("emulator")) listOf("x86_64") else emptyList())
+        .all { abi -> listOf("libavformat.so", "libavfilter.so").all { customFfmpeg.resolve("$abi/$it").isFile } }
 
 android {
     namespace = "app.lantern.tv"
@@ -138,7 +144,7 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
-    implementation("dev.jdtech.mpv:libmpv:1.0.0")
+    implementation("dev.jdtech.mpv:libmpv:$libmpvVersion")
     // installs the baseline profile (src/main/baseline-prof.txt) on a sideloaded app
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 

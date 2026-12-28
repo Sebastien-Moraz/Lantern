@@ -11,22 +11,44 @@
 # build of the app.
 #
 # The Android NDK and the sources (ffmpeg, Mbed TLS) are downloaded once into target/.
-# Requirements: make, nasm, pkg-config, curl, tar, and scripts/build-android.sh run
+# Requirements: make, nasm, pkg-config, curl, tar, unzip, python3, and scripts/build-android.sh run
 # once (Android SDK).
 set -euo pipefail
 
-# (versions of dev.jdtech.mpv:libmpv 1.0.0, see its buildscripts/include/depinfo.sh)
-NDK=29.0.14206865
-FFMPEG=8.1
-MBEDTLS=3.6.6
+# (versions of dev.jdtech.mpv:libmpv 1.1.0, see its buildscripts/include/depinfo.sh)
+NDK=30.0.16248370
+FFMPEG=9.0.2
+FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+MBEDTLS=3.6.7
+MBEDTLS_SHA256=a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6
 API=26
-LIBMPV=1.0.0
+LIBMPV=1.1.0
+LIBMPV_SHA256=20fd972e70d8e73bf8900d911f3ae0eeae354606baeb0fe58caa1a6380e196aa
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 sdk="$root/target/android-sdk"
 work="$root/target/android-ffmpeg"
 out="$work/jniLibs"
+# which libmpv the libraries in $out were built for (also read by android/app/build.gradle.kts
+# and scripts/build-android.sh): next to another version they would crash the app
+stamp="$work/libmpv-version"
 mkdir -p "$work/src"
+if [ "$(cat "$stamp" 2>/dev/null)" != "$LIBMPV" ]; then
+    rm -rf "$out" "$stamp"
+fi
+
+# fetch <url> <sha256> <file>: downloads the file unless it is there, and checks it either way
+fetch() {
+    if [ ! -f "$3" ]; then
+        curl --proto '=https' --tlsv1.2 -fL -o "$3.part" "$1"
+        mv "$3.part" "$3"
+    fi
+    if ! echo "$2  $3" | sha256sum -c --quiet; then
+        rm -f "$3"
+        echo "Wrong SHA-256, file deleted: $1" >&2
+        exit 1
+    fi
+}
 
 if [ ! -d "$sdk/ndk/$NDK" ]; then
     echo "Downloading the Android NDK…"
@@ -39,20 +61,18 @@ export PATH="$toolchain/bin:$PATH"
 cd "$work/src"
 if [ ! -d "ffmpeg-$FFMPEG" ]; then
     echo "Downloading ffmpeg $FFMPEG…"
-    curl -fL -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz"
-    tar xf ffmpeg.tar.xz
+    fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" "$FFMPEG_SHA256" "ffmpeg-$FFMPEG.tar.xz"
+    tar xf "ffmpeg-$FFMPEG.tar.xz"
 fi
 if [ ! -d "mbedtls-$MBEDTLS" ]; then
     echo "Downloading Mbed TLS $MBEDTLS…"
-    curl -fL -o mbedtls.tar.bz2 \
-        "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS/mbedtls-$MBEDTLS.tar.bz2"
-    tar xf mbedtls.tar.bz2
+    fetch "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS/mbedtls-$MBEDTLS.tar.bz2" \
+        "$MBEDTLS_SHA256" "mbedtls-$MBEDTLS.tar.bz2"
+    tar xf "mbedtls-$MBEDTLS.tar.bz2"
 fi
 # the published libraries: the rebuilt ones are checked against them
 aar="$work/src/libmpv-$LIBMPV.aar"
-if [ ! -f "$aar" ]; then
-    curl -fL -o "$aar" "https://repo1.maven.org/maven2/dev/jdtech/mpv/libmpv/$LIBMPV/libmpv-$LIBMPV.aar"
-fi
+fetch "https://repo1.maven.org/maven2/dev/jdtech/mpv/libmpv/$LIBMPV/libmpv-$LIBMPV.aar" "$LIBMPV_SHA256" "$aar"
 rm -rf "$work/published" && mkdir -p "$work/published" && unzip -q "$aar" 'jni/*' -d "$work/published"
 
 build() {
@@ -70,6 +90,9 @@ build() {
 
     # Mbed TLS (HTTPS), as a static library linked into libavformat
     cp -r "$work/src/mbedtls-$MBEDTLS" "$build/mbedtls"
+    # as in the published build: /dev/random, read since 3.6.6, blocks on the old kernels
+    # of some TV boxes (the TLS handshake could then take minutes)
+    (cd "$build/mbedtls" && ./scripts/config.py set MBEDTLS_PLATFORM_DEV_RANDOM '"/dev/urandom"')
     make -C "$build/mbedtls" -j"$(nproc)" CC="$cc" AR=llvm-ar no_test >"$build/mbedtls.log" 2>&1
     make -C "$build/mbedtls" DESTDIR="$prefix" install >>"$build/mbedtls.log" 2>&1
 
@@ -117,5 +140,6 @@ build arm64-v8a aarch64 armv8-a "aarch64-linux-android$API-clang" ""
 build armeabi-v7a arm armv7-a "armv7a-linux-androideabi$API-clang" "-mfpu=neon -mcpu=cortex-a8"
 build x86_64 x86_64 generic "x86_64-linux-android$API-clang" ""
 
+echo "$LIBMPV" > "$stamp"
 echo "Done: $out"
 ls -la "$out"/*

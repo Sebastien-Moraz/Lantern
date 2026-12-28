@@ -175,6 +175,9 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
 
     private fun create() {
         lib = MPVLib.create(context) ?: error("no libmpv")
+        // libmpv copies mpv's messages to the system log whatever "msg-level" says, from the
+        // verbose level on: they contain the stream address, hence the Jellyfin token
+        lib.requestLogMessages(if (app.lantern.tv.BuildConfig.DEBUG) "warn" else "no")
         // the font of the subtitles: Android has no font lookup mpv can use
         val font = File(context.filesDir, "subfont.ttf")
         if (!font.exists()) {
@@ -209,15 +212,21 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
             // (ping of 500 ms on the network, until the box lost its access point)
             "cache-secs" to "45",
             "network-timeout" to "30",
+            // HTTPS servers must prove who they are: the token is in the address
+            "tls-verify" to "yes",
             "sub-scale-with-window" to "yes",
             "input-default-bindings" to "no",
             "osd-level" to "0",
-            // mpv's messages go to the system log, and they contain the stream address,
-            // hence the Jellyfin token: silent outside of test builds
+            // (silent outside of test builds, as above)
             "msg-level" to if (app.lantern.tv.BuildConfig.DEBUG) "all=warn" else "all=no",
         )) {
             lib.setOptionString(k, v)
         }
+        // mpv has its own TLS, which knows no authority on Android. (without the file, HTTPS is
+        // refused; plain HTTP goes on)
+        runCatching { caBundle(context) }
+            .onSuccess { lib.setOptionString("tls-ca-file", it.path) }
+            .onFailure { Log.e(TAG, "trusted certificates could not be exported: no HTTPS playback", it) }
         lib.init()
         lib.addObserver(this)
         // (as whole seconds: one event per second instead of one per frame)
@@ -310,9 +319,13 @@ class Mpv(private val context: Context) : MPVLib.EventObserver {
                 }
             }
             MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> fileNews { restarts++ }
-            // ended before it was opened: unreadable file, server unreachable…
-            MPVLib.MpvEvent.MPV_EVENT_END_FILE -> loads.ended()?.let { load -> ui { confirmFailure(load, 20) } }
         }
+    }
+
+    /** (libmpv no longer announces the end of a file through `event`) */
+    override fun eventEndFile(reason: Int, error: Int) {
+        // ended before it was opened: unreadable file, server unreachable…
+        loads.ended()?.let { load -> ui { confirmFailure(load, 20) } }
     }
 
     /**
