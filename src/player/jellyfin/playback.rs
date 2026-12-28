@@ -192,6 +192,7 @@ impl Player {
             transcoded: stream.transcoded,
             transcoded_audio: stream.audio,
             burned: stream.burned,
+            _relay: stream.relay.take(),
             sub_urls: stream.subtitles.iter().cloned().collect(),
             requested_subs: Default::default(),
             sub_by_hand: false,

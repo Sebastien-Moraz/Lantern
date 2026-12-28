@@ -3,11 +3,9 @@
 //! resume, and playback reporting sent to the server (start, progress, stop).
 //!
 //! Quality change (or audio track change on a transcoded stream): Jellyfin's standard HLS
-//! stream is reopened **right away, at the current position**. It is the only method
-//! measured as frame-exact: a shortened segment list opens faster but drifts by several
-//! seconds (the server restarts from the next keyframe without correcting its
-//! timestamps). The remaining delay (≈ 2 to 5 s) is the time the server needs to start
-//! transcoding; the last frame stays on screen meanwhile.
+//! stream is reopened **right away, at the current position**. The server only converts from
+//! there (see `jellyfin::hls`): the remaining delay is the time it needs to start; the last
+//! frame stays on screen meanwhile.
 
 mod playback;
 mod reporting;
@@ -21,6 +19,7 @@ use super::trickplay::Trickplay;
 use super::up_next::{self, UpNext};
 use super::*;
 use crate::i18n::tr;
+use crate::jellyfin::hls::Relay;
 use crate::jellyfin::tracks::{self, Carry};
 use crate::jellyfin::{
     Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
@@ -32,6 +31,9 @@ use crate::offline::{Download, Offline, subtitle_format};
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// 2 s HLS segments (3 s by default): the server delivers the first one sooner.
 const SEGMENT_LENGTH: &str = "&SegmentLength=2";
+
+/// Up to this position (seconds), playback starts from the beginning.
+const START_FROM: f64 = 1.;
 
 /// Play method reported for a file of this computer.
 const DIRECT_PLAY: &str = "DirectPlay";
@@ -203,6 +205,8 @@ impl Wanted {
 /// What mpv must be given to play the item.
 struct Stream {
     url: String,
+    /// Serves `url`, for a transcoded stream opened further than its beginning.
+    relay: Option<Relay>,
     /// External subtitles: Jellyfin index → URL.
     subtitles: Vec<(i32, String)>,
     play_session_id: String,
@@ -257,6 +261,8 @@ pub(super) struct JellyfinPlayback {
     transcoded_audio: Option<i32>,
     /// Image subtitle drawn into the transcoded picture by the server (Jellyfin index).
     burned: Option<i32>,
+    /// Serves the stream to mpv: kept as long as it plays.
+    _relay: Option<Relay>,
     /// Subtitles delivered separately: Jellyfin index → URL.
     sub_urls: HashMap<i32, String>,
     /// Those already requested from mpv (so they are not added twice).
@@ -356,9 +362,17 @@ fn prepare(
             .filter_map(|s| Some((s.index, client.absolute_url(s.delivery_url.as_deref()?))))
             .collect();
         let url = client.absolute_url(t.transcoding_url.as_deref().unwrap_or_default()) + SEGMENT_LENGTH;
+        // (without it, the stream opens all the same, later)
+        // FFmpeg would go through this proxy to reach the relay, on this very computer
+        let proxied = std::env::var_os("http_proxy").is_some_and(|p| !p.is_empty());
+        let relay = (start > START_FROM && !proxied)
+            .then(|| Relay::new(client, &url, &session, start, source.container.as_deref()).ok())
+            .flatten();
+        let url = relay.as_ref().map_or(url, Relay::url);
         let audio = audio.or_else(|| streams(source, "Audio").first().map(|s| s.index));
         return Ok(Stream {
             url,
+            relay,
             subtitles,
             play_session_id: session,
             transcoded: Some(q),
@@ -376,6 +390,7 @@ fn prepare(
         let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
         return Ok(Stream {
             url: path(&d.file_path),
+            relay: None,
             subtitles: d.subtitles.iter().map(|(index, _, p)| (*index, path(p))).collect(),
             play_session_id: session,
             transcoded: None,
@@ -399,6 +414,7 @@ fn prepare(
         .collect();
     Ok(Stream {
         url: client.stream_url(&item.id, &source.id, &session),
+        relay: None,
         subtitles,
         play_session_id: session,
         transcoded: None,
@@ -427,7 +443,7 @@ fn load_into(m: &Mpv, item: &Item, stream: &Stream, start: f64, paused: bool) ->
         format!("force-media-title={}", quoted(&display_title(item))),
         format!("pause={}", if paused { "yes" } else { "no" }),
     ];
-    if start > 1. {
+    if start > START_FROM {
         opts.push(format!("start={start:.2}"));
     }
     m.load_with(&stream.url, &opts.join(","))
@@ -685,6 +701,7 @@ mod tests {
             transcoded,
             transcoded_audio: transcoded.map(|_| 1),
             burned,
+            _relay: None,
             sub_urls: HashMap::new(),
             requested_subs: Default::default(),
             post_load: PostLoad { loaded_gen: 0, done: true, audio: Some(1), sub },

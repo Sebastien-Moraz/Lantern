@@ -324,7 +324,7 @@ impl Player {
                 if nothing_playing {
                     this.preparing = false;
                 }
-                let stream = match r {
+                let mut stream = match r {
                     Ok(s) => s,
                     Err(e) => {
                         m.set_freeze(false);
@@ -355,6 +355,7 @@ impl Player {
                 j.transcoded = stream.transcoded;
                 j.transcoded_audio = stream.audio;
                 j.burned = stream.burned;
+                j._relay = stream.relay.take();
                 j.sub_urls = stream.subtitles.iter().cloned().collect();
                 j.requested_subs = Default::default();
                 j.post_load =

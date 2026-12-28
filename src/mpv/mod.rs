@@ -30,6 +30,8 @@ mod events;
 mod ffi;
 #[cfg(target_os = "linux")]
 mod gl;
+#[cfg(test)]
+pub(crate) mod headless;
 mod render;
 #[cfg(target_os = "linux")]
 pub mod subsurface;

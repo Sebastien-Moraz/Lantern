@@ -11,6 +11,7 @@ pub mod blurhash;
 mod catalogue;
 pub mod discovery;
 mod download;
+pub mod hls;
 mod http;
 pub mod images;
 mod library;
