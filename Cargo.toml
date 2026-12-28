@@ -51,6 +51,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dx
 # archive of an update (update.rs)
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# Windows: the interface must be drawn above the video window (see patches/README.md)
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "patches/gpui_renderer_d3d11" }
+
 # Keep full debug symbols for Lantern itself, skip them for third-party crates
 # to shrink target/ by ~3-4x in dev and test builds
 [profile.dev.package."*"]

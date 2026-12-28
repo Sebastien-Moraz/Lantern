@@ -3,8 +3,9 @@
 //! We create a child window of the GPUI window and hand it to mpv (`wid` option): mpv
 //! draws into it itself with Direct3D 11, so decoded frames never leave the GPU and HDR
 //! goes straight to the screen. GPUI draws its interface with DirectComposition, which
-//! Windows composes *above* the child windows: where the interface is transparent, the
-//! video shows through. This is the counterpart of the Wayland subsurface on Linux.
+//! Windows composes *above* the child windows (`topmost`, set by our patch of GPUI's
+//! renderer, see patches/README.md): where the interface is transparent, the video shows
+//! through. This is the counterpart of the Wayland subsurface on Linux.
 //!
 //! The child window is disabled (`WS_DISABLED`): mouse events go to the GPUI window.
 

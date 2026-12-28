@@ -197,6 +197,7 @@ le cache d'images dans `~/.cache/lantern/` et les téléchargements hors-ligne d
 | `server-plugin/` | Plugin serveur Jellyfin (`Lantern.Server`, C# / .NET) |
 | `shaders/` | Shaders intégrés au programme |
 | `packaging/`, `scripts/` | Empaquetage (AppImage, Flatpak, Windows) et scripts de compilation |
+| `patches/` | Copie modifiée du moteur de rendu Direct3D 11 de GPUI (voir [patches/README.md](patches/README.md)) |
 
 ## Crédits
 

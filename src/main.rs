@@ -252,12 +252,9 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
-                // Wayland: transparent where the video subsurface shows through
-                window_background: if cfg!(target_os = "linux") {
-                    WindowBackgroundAppearance::Transparent
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
+                // transparent where the video under the interface shows through (Wayland
+                // subsurface, Windows child window); `Opaque` would paint it white on Windows
+                window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(560.), px(360.))),
                 app_id: Some(install::APP_ID.into()),
                 ..Default::default()
@@ -270,4 +267,22 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Cargo only warns when a `[patch]` no longer applies (GPUI upgrade): on Windows, the
+    /// video would then hide the player's interface.
+    #[test]
+    fn the_windows_renderer_draws_above_the_video() {
+        let lock = include_str!("../Cargo.lock").replace("\r\n", "\n");
+        let packages: Vec<_> =
+            lock.split("[[package]]\n").filter(|p| p.starts_with("name = \"gpui_renderer_d3d11\"\n")).collect();
+        assert_eq!(packages.len(), 1);
+        assert!(!packages[0].contains("source = "), "the patched renderer is not used");
+
+        let renderer = include_str!("../patches/gpui_renderer_d3d11/src/directx_renderer.rs");
+        assert!(renderer.contains("CreateTargetForHwnd(hwnd, true)"));
+        assert!(!renderer.contains("CreateTargetForHwnd(hwnd, false)"));
+    }
 }

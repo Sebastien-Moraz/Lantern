@@ -64,7 +64,7 @@ cd "$root"
 # GPUI's build.rs only runs fxc.exe on a Windows host: compile the shaders here, with
 # the same modules, entry points, profiles and flags, and hand it the .cso files.
 manifest=$(cargo metadata --format-version 1 --locked --filter-platform "$TARGET" |
-    grep -o '"manifest_path":"[^"]*/gpui_renderer_d3d11-[^"/]*/Cargo.toml"' | cut -d'"' -f4)
+    grep -o '"manifest_path":"[^"]*/gpui_renderer_d3d11[^"/]*/Cargo.toml"' | cut -d'"' -f4)
 hlsl="$(dirname "$manifest")/src/shaders.hlsl"
 # A new GPUI version or compiler gets its own cache directory.
 key=$( (echo "$WIN_SDK"; cat "$hlsl" "$(dirname "$manifest")/build.rs") | sha256sum | cut -c1-16)
