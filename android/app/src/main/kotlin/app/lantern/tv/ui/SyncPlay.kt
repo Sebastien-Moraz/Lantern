@@ -37,6 +37,7 @@ import app.lantern.tv.SyncPlayScreen
 import app.lantern.tv.attempt
 import app.lantern.tv.jellyfin.SyncPlayGroup
 import app.lantern.tv.jellyfin.SyncPlayRequest
+import app.lantern.tv.jellyfin.socketNeeded
 import app.lantern.tv.tr
 import kotlinx.coroutines.delay
 
@@ -97,7 +98,14 @@ fun SyncPlayPage(screen: SyncPlayScreen) {
         }
         screen.entering = null
     }
-    val enter = { request: SyncPlayRequest -> if (screen.entering == null) screen.entering = request }
+    val enter = { request: SyncPlayRequest ->
+        if (App.live?.connected != true) {
+            refusal = socketNeeded()
+            screen.error = refusal
+        } else if (screen.entering == null) {
+            screen.entering = request
+        }
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(

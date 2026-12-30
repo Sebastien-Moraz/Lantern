@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import app.lantern.tv.tr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,6 +107,18 @@ private val events = MutableSharedFlow<LiveEvent>(extraBufferCapacity = 32)
 
 /** Events of the connection in use, emitted on the main thread. */
 val liveEvents = events.asSharedFlow()
+
+/**
+ * Why a SyncPlay group cannot be entered: its news and commands only come through the WebSocket.
+ * Away from home, a reverse proxy that does not pass it on is the usual cause: everything else
+ * then works.
+ */
+internal fun socketNeeded(): String = tr(
+    "SyncPlay a besoin d'une connexion WebSocket (/socket) au serveur Jellyfin, et elle n'est pas établie. " +
+        "Réessaie dans un instant. Si le serveur est distant, vérifie que son reverse proxy transmet les WebSockets.",
+    "SyncPlay needs a live WebSocket connection (/socket) to the Jellyfin server, and it is not established. " +
+        "Try again in a moment. If the server is remote, check that its reverse proxy forwards WebSockets.",
+)
 
 /** `onCommand`: called on the main thread with the commands of other clients. */
 class Live(private val client: Client, private val onCommand: (RemoteCommand) -> Unit) {

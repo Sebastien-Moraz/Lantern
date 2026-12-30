@@ -179,10 +179,12 @@ private fun Root() {
                 else -> {}
             }
         }
+        App.live = live
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
             live.stop()
+            App.live = null
         }
     }
     // A burst of news (a library scan) gives one reload.

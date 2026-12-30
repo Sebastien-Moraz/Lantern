@@ -118,7 +118,9 @@ Track choice follows your settings, as on [desktop](desktop.md#audio-and-subtitl
 2. **Create a group** or **Join** an open one.
 3. Start a movie or episode: it starts for everyone.
 
-The speed stays at normal while you follow a group. **Leave the group** from the SyncPlay page or the player. With the [plugin](server-plugin.md#syncplay-events-and-reactions) you also see who did what, and can send reactions (😂 😮 ❤️ 🔥).
+Everyone watches at normal speed: Lantern only changes it slightly (up to 5%, pitch kept) while it catches up with the group. **Leave the group** from the SyncPlay page or the player. With the [plugin](server-plugin.md#syncplay-events-and-reactions) you also see who did what, and can send reactions (😂 😮 ❤️ 🔥).
+
+**Remote server (HTTPS):** SyncPlay needs a live WebSocket connection to Jellyfin's `/socket` address. If Lantern reports that it is not established while everything else works, configure your reverse proxy to forward WebSocket upgrades (with nginx: `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers).
 
 ## Remote control from other devices
 

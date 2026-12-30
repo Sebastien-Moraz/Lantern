@@ -22,11 +22,14 @@ pub fn is_forbidden(e: &str) -> bool {
     HTTP_ERROR.any(|text| e.contains(&format!("{text} 403")))
 }
 
+/// Longest exchange with the server, unless the request has its own limit.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Client {
     pub fn new(session: Session) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
             .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
             .build()
@@ -93,7 +96,19 @@ impl Client {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T> {
+        self.get_json_within(TIMEOUT, limit, path, query)
+    }
+
+    /// `timeout`: for the whole exchange.
+    pub(super) fn get_json_within<T: serde::de::DeserializeOwned>(
+        &self,
+        timeout: Duration,
+        limit: u64,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
         let mut req = self.0.agent.get(self.url(path)).header("Authorization", self.auth_header());
+        req = req.config().timeout_global(Some(timeout)).build();
         for (k, v) in query {
             req = req.query(*k, *v);
         }
@@ -119,7 +134,13 @@ impl Client {
 
     /// POST with no response expected.
     pub(super) fn post(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
+        self.post_within(TIMEOUT, path, body)
+    }
+
+    /// `timeout`: for the whole exchange.
+    pub(super) fn post_within(&self, timeout: Duration, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
         let req = self.0.agent.post(self.url(path)).header("Authorization", self.auth_header());
+        let req = req.config().timeout_global(Some(timeout)).build();
         let mut resp = match body {
             Some(b) => req.send_json(b),
             None => req.send_empty(),

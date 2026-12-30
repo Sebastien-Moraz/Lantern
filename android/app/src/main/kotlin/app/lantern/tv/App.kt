@@ -19,6 +19,7 @@ import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.JSON
 import app.lantern.tv.jellyfin.JellyfinException
+import app.lantern.tv.jellyfin.Live
 import app.lantern.tv.jellyfin.PendingStop
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.Quality
@@ -577,6 +578,9 @@ object App {
     }
 
     // ------------------------------------------------------------ SyncPlay
+
+    /** The server's news, while signed in (set by `Root`). A group is only followed when it is connected. */
+    var live by mutableStateOf<Live?>(null)
 
     /** The SyncPlay group joined, if any. */
     var sync by mutableStateOf<SyncPlay?>(null)

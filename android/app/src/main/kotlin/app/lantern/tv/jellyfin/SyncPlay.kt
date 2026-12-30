@@ -229,6 +229,12 @@ fun clockSample(sent: Long, received: Long, server: UtcTime): ClockSample? {
 data class SyncPlan(val delay: Long, val position: Double?)
 
 /**
+ * Furthest moment a command may name, in ms. The server takes the slowest member into account:
+ * a few seconds on a poor connection. Beyond, the clocks disagree.
+ */
+internal const val MAX_LEAD = 15_000L
+
+/**
  * `now`: the server's clock, in ms. A playback that started a moment ago (late message) is
  * caught up with; a pause or a seek has one position, whatever the delay.
  */
@@ -236,8 +242,8 @@ fun syncPlan(command: SyncPlayCommand, now: Long): SyncPlan {
     val ahead = (parseUtc(command.at) ?: now) - now
     val position = command.positionTicks?.let { it / TICKS_PER_SEC }
     return SyncPlan(
-        // (more than a few seconds ahead: the clocks disagree, better now than never)
-        delay = if (ahead in 0..10_000) ahead else 0,
+        // (too far ahead: better now than never)
+        delay = if (ahead in 0..MAX_LEAD) ahead else 0,
         position = if (command.command == SyncPlayAction.Unpause && ahead < 0) position?.minus(ahead / 1000.0) else position,
     )
 }
@@ -253,19 +259,68 @@ sealed interface Correction {
     data object Seek : Correction
 }
 
+/** Drift left alone on a nearby server, in seconds. */
+const val DEADBAND = 0.12
+
+/**
+ * Drift left alone when an exchange with the server takes `rtt` ms. The two ways may not take
+ * the same time, which the clock's measure cannot see: it is wrong by up to half of `rtt`, and
+ * a drift within that error is not to be corrected.
+ */
+fun deadband(rtt: Long): Double = (0.10 + rtt.coerceAtLeast(0) / 1000.0 * 0.5).coerceIn(DEADBAND, 0.35)
+
 /**
  * What keeps the player with its group; `drift`: seconds it is behind (negative: ahead).
  * `speed`: the current one, so that a correction goes on until the drift is gone.
+ * `deadband`: see the function; what ends a correction follows it.
  */
-fun correction(drift: Double, speed: Double): Correction = when {
-    abs(drift) > 2 -> Correction.Seek
-    abs(drift) > (if (speed != 1.0) 0.03 else 0.12) -> {
+fun correction(drift: Double, speed: Double, deadband: Double = DEADBAND): Correction =
+    if (abs(drift) > 2) Correction.Seek else Correction.Speed(catchUpSpeed(drift / (deadband / DEADBAND), speed))
+
+/** `drift`: brought back to the scale of a nearby server. */
+private fun catchUpSpeed(drift: Double, speed: Double): Double = when {
+    abs(drift) > (if (speed != 1.0) 0.03 else DEADBAND) -> {
         // (5 % is not heard: the pitch is kept). In whole hundredths, and a correction under way
         // stays as it is for one hundredth more or less: each change of speed disturbs the sound.
         val wanted = (100 + (drift * 25).coerceIn(-5.0, 5.0).roundToInt()) / 100.0
-        Correction.Speed(if (speed != 1.0 && abs(wanted - speed) < 0.015) speed else wanted)
+        if (speed != 1.0 && abs(wanted - speed) < 0.015) speed else wanted
     }
-    else -> Correction.Speed(1.0)
+    else -> 1.0
+}
+
+/** What the group is to be told about a wait for the network. */
+enum class StallNews {
+    /** The wait lasts: the group stops for this player. */
+    Began,
+
+    /** The wait the group was told of is over. */
+    Ended,
+}
+
+/**
+ * A network wait shorter than this does not stop the group: the player catches up. (longer
+ * than the usual hiccups of a remote connection) In ms.
+ */
+internal const val STALL = 2_500L
+
+/** Waits for the network, and whether the group was told of the current one. Times in ms. */
+class Stall {
+    private var since: Long? = null
+    private var told = false
+
+    fun reset() {
+        since = null
+        told = false
+    }
+
+    /** `waiting`: mpv waits for the network now. Short waits do not add up. */
+    fun observe(waiting: Boolean, now: Long): StallNews? {
+        if (!waiting) return (if (told) StallNews.Ended else null).also { reset() }
+        val began = since ?: now.also { since = it }
+        if (told || now - began < STALL) return null
+        told = true
+        return StallNews.Began
+    }
 }
 
 /**

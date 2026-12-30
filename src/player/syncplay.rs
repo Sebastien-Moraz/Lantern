@@ -10,32 +10,70 @@ use std::sync::mpsc::Sender;
 use super::*;
 use crate::i18n::tr;
 use crate::jellyfin::syncplay::{
-    Correction, EchoGuard, Feed, Link, Notice, Reaction, Report, Request, SocialKind, SocialLink, SocialRequest,
-    SyncPlaySocialEvent, Timeline, correction, format_utc, plan, same_id, to_ticks,
+    Correction, DEADBAND, EchoGuard, Feed, Link, Notice, Reaction, Report, Request, SocialKind, SocialLink,
+    SocialRequest, SyncPlaySocialEvent, Timeline, correction, format_utc, plan, same_id, to_ticks,
 };
 use crate::jellyfin::{
     Client, Item, SyncPlayAction, SyncPlayCommand, SyncPlayGroup, SyncPlayGroupUpdate, SyncPlayQueue,
     SyncPlayUpdateType, TICKS_PER_SEC,
 };
 
-/// A network wait shorter than this does not stop the group: the player catches up.
-const STALL: Duration = Duration::from_secs(1);
+/// A network wait shorter than this does not stop the group: the player catches up. (longer than
+/// the usual hiccups of a remote connection)
+const STALL: Duration = Duration::from_millis(2500);
 /// Seeks made to catch up with the group are at least this far apart.
 const SEEK_EVERY: Duration = Duration::from_secs(8);
 /// A seek not seen to finish (end of the file…) no longer holds the group.
 const SEEK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time given to the server to launch a title asked for the group.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time given to the server to launch a title asked for the group (a remote one may be slow).
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn launch_expired(asked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(asked) > LAUNCH_TIMEOUT
+}
+
+/// Waits for the network, and whether the group was told of the current one.
+#[derive(Debug, Default)]
+struct Stall {
+    since: Option<Instant>,
+    told: bool,
+}
+
+/// What the group is to be told.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StallNews {
+    /// The wait lasts: the group stops for this player.
+    Began,
+    /// The wait the group was told of is over.
+    Ended,
+}
+
+impl Stall {
+    /// `waiting`: mpv waits for the network now. Short waits do not add up.
+    fn observe(&mut self, waiting: bool, now: Instant) -> Option<StallNews> {
+        if !waiting {
+            return std::mem::take(self).told.then_some(StallNews::Ended);
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.told || now.saturating_duration_since(since) < STALL {
+            return None;
+        }
+        self.told = true;
+        Some(StallNews::Began)
+    }
+}
 
 /// Speed that makes up for `drift` (seconds behind the group, negative: ahead), `speed` being
 /// the current one. In steps, held until the drift is well below what started them: each
 /// change costs a call to mpv, which adapts its sound to it. (5 % is not heard)
-fn catch_up_speed(drift: f64, speed: f64) -> f64 {
+/// `deadband`: drift that starts it; the other thresholds follow in proportion.
+fn catch_up_speed(drift: f64, speed: f64, deadband: f64) -> f64 {
+    let drift = drift / (deadband / DEADBAND);
     let late = drift.abs();
     let current = if (speed - 1.) * drift > 0. { (speed - 1.).abs() } else { 0. };
     let step = if late > 0.4 || current > 0.03 && late > 0.15 {
         0.05
-    } else if late > 0.12 || current > 0. && late > 0.03 {
+    } else if late > DEADBAND || current > 0. && late > 0.03 {
         0.02
     } else {
         return 1.;
@@ -109,8 +147,7 @@ pub(super) struct SyncPlay {
     waiting: Option<Waiting>,
     /// Where the group is, while it plays.
     timeline: Option<Timeline>,
-    /// Waiting for the network since; `true` once the group was told.
-    stalled: Option<(Instant, bool)>,
+    stall: Stall,
     /// Last position asked for: pressing the key again before the group is there goes further.
     asked_seek: Option<(f64, Instant)>,
     caught_up: Instant,
@@ -142,7 +179,7 @@ impl SyncPlay {
             guard: EchoGuard::default(),
             waiting: None,
             timeline: None,
-            stalled: None,
+            stall: Stall::default(),
             asked_seek: None,
             caught_up: Instant::now(),
             speed: 1.,
@@ -174,7 +211,7 @@ impl SyncPlay {
         self.follow = Follow::No;
         self.waiting = None;
         self.timeline = None;
-        self.stalled = None;
+        self.stall = Stall::default();
         self.asked_seek = None;
         self.speed = 1.;
         self.command += 1;
@@ -304,7 +341,7 @@ impl Player {
         s.follow = Follow::Yes;
         s.feed.restarted();
         s.timeline = None;
-        s.stalled = None;
+        s.stall = Stall::default();
         s.guard.expect(true, Instant::now());
         s.waiting = Some(Waiting { restart_gen, since: Instant::now(), opening: true });
         self.st.paused = true;
@@ -320,7 +357,7 @@ impl Player {
         let Some(s) = self.sync.as_mut().filter(|s| s.follow == Follow::Yes) else { return };
         s.link.send(Request::Buffering(s.report(pos, !paused)));
         s.timeline = None;
-        s.stalled = None;
+        s.stall = Stall::default();
         s.waiting = Some(Waiting { restart_gen, since: Instant::now(), opening: true });
     }
 
@@ -551,7 +588,7 @@ impl Player {
                 self.pause_for_group(true, cx);
                 if let Some(s) = &mut self.sync {
                     s.asked_seek = None;
-                    s.stalled = None;
+                    s.stall = Stall::default();
                     s.waiting = Some(Waiting { restart_gen: state.restart_gen, since: Instant::now(), opening: false });
                 }
                 self.seek_for_group(position, cx);
@@ -605,7 +642,7 @@ impl Player {
             }
             message = Some(trf!("SyncPlay : {e}", "SyncPlay: {e}"));
         }
-        if s.launched.as_ref().is_some_and(|(.., at)| at.elapsed() > LAUNCH_TIMEOUT) {
+        if s.launched.as_ref().is_some_and(|(.., at)| launch_expired(*at, Instant::now())) {
             s.launched = None;
             if let Some(j) = &mut self.jellyfin {
                 j.unfreeze_position();
@@ -655,16 +692,14 @@ impl Player {
         }
 
         if state.paused_for_cache && !state.paused {
-            let (since, told) = *s.stalled.get_or_insert((now, false));
-            if !told && since.elapsed() >= STALL {
-                s.stalled = Some((since, true));
+            if s.stall.observe(true, now) == Some(StallNews::Began) {
                 // (the group stops where it is: the server tells when it goes on)
                 s.timeline = None;
                 s.link.send(Request::Buffering(s.report(state.pos, true)));
             }
             return;
         }
-        if let Some((_, true)) = s.stalled.take() {
+        if s.stall.observe(false, now) == Some(StallNews::Ended) {
             s.link.send(Request::Ready(s.report(state.pos, !state.paused)));
         }
 
@@ -674,10 +709,10 @@ impl Player {
         if clock < t.at + 500 || (state.duration > 0. && target > state.duration - 2.) {
             return;
         }
-        let drift = target - state.pos;
-        match correction(drift, s.speed) {
+        let (drift, deadband) = (target - state.pos, s.link.deadband());
+        match correction(drift, s.speed, deadband) {
             Correction::Speed(_) => {
-                let speed = catch_up_speed(drift, s.speed);
+                let speed = catch_up_speed(drift, s.speed, deadband);
                 if speed != s.speed {
                     s.speed = speed;
                     m.set_f64("speed", speed);
@@ -692,23 +727,24 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jellyfin::syncplay::deadband;
 
     #[test]
     fn catching_up_goes_by_steps_that_are_held() {
         // starts beyond 0.12 s, and faster when far
-        assert_eq!(catch_up_speed(0.1, 1.), 1.);
-        assert_eq!(catch_up_speed(0.2, 1.), 1.02);
-        assert_eq!(catch_up_speed(-0.2, 1.), 0.98);
-        assert_eq!(catch_up_speed(1., 1.), 1.05);
-        assert_eq!(catch_up_speed(-1., 1.), 0.95);
+        assert_eq!(catch_up_speed(0.1, 1., DEADBAND), 1.);
+        assert_eq!(catch_up_speed(0.2, 1., DEADBAND), 1.02);
+        assert_eq!(catch_up_speed(-0.2, 1., DEADBAND), 0.98);
+        assert_eq!(catch_up_speed(1., 1., DEADBAND), 1.05);
+        assert_eq!(catch_up_speed(-1., 1., DEADBAND), 0.95);
         // held below what started it
-        assert_eq!(catch_up_speed(0.3, 1.05), 1.05);
-        assert_eq!(catch_up_speed(0.1, 1.05), 1.02);
-        assert_eq!(catch_up_speed(0.05, 1.02), 1.02);
-        assert_eq!(catch_up_speed(0.02, 1.02), 1.);
+        assert_eq!(catch_up_speed(0.3, 1.05, DEADBAND), 1.05);
+        assert_eq!(catch_up_speed(0.1, 1.05, DEADBAND), 1.02);
+        assert_eq!(catch_up_speed(0.05, 1.02, DEADBAND), 1.02);
+        assert_eq!(catch_up_speed(0.02, 1.02, DEADBAND), 1.);
         // past the group: not dragged on in the wrong direction
-        assert_eq!(catch_up_speed(-0.05, 1.02), 1.);
-        assert_eq!(catch_up_speed(-0.2, 1.02), 0.98);
+        assert_eq!(catch_up_speed(-0.05, 1.02, DEADBAND), 1.);
+        assert_eq!(catch_up_speed(-0.2, 1.02, DEADBAND), 0.98);
     }
 
     #[test]
@@ -717,13 +753,67 @@ mod tests {
         for i in 0..400 {
             // (the position is measured to a frame or so)
             let measured = drift + if i % 2 == 0 { 0.02 } else { -0.02 };
-            let next = catch_up_speed(measured, speed);
+            let next = catch_up_speed(measured, speed, DEADBAND);
             changes += (next != speed) as u32;
             speed = next;
             drift -= (speed - 1.) * 0.15;
         }
         assert_eq!((speed, changes), (1., 3)); // 1.05, 1.02, 1
         assert!(drift.abs() < 0.12);
+    }
+
+    #[test]
+    fn a_distant_server_does_not_make_the_speed_flutter() {
+        for rtt in [80, 150, 300] {
+            let band = deadband(rtt);
+            // the clock is wrong by all it can be, and the measures move around it
+            let error = rtt as f64 / 2000.;
+            for i in 0..400 {
+                let measured = error + if i % 2 == 0 { 0.03 } else { -0.03 };
+                assert_eq!(catch_up_speed(measured, 1., band), 1., "{rtt}");
+            }
+            // a real drift is still made up for, in few steps
+            let (mut drift, mut speed, mut changes) = (1.5f64, 1f64, 0);
+            for i in 0..800 {
+                let measured = drift + if i % 2 == 0 { 0.02 } else { -0.02 };
+                let next = catch_up_speed(measured, speed, band);
+                changes += (next != speed) as u32;
+                speed = next;
+                drift -= (speed - 1.) * 0.15;
+            }
+            assert_eq!((speed, changes), (1., 3), "{rtt}");
+            assert!(drift.abs() < band / 2., "{rtt}: {drift}");
+        }
+    }
+
+    #[test]
+    fn only_a_wait_that_lasts_stops_the_group() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut stall = Stall::default();
+        // hiccups of a remote connection: they do not add up
+        for i in 0..5 {
+            let began = t + ms(i * 2500);
+            assert_eq!(stall.observe(true, began), None);
+            assert_eq!(stall.observe(true, began + ms(2300)), None);
+            assert_eq!(stall.observe(false, began + ms(2400)), None);
+        }
+        // a real one: told once, then over once
+        let t = t + ms(20_000);
+        assert_eq!(stall.observe(true, t), None);
+        assert_eq!(stall.observe(true, t + STALL), Some(StallNews::Began));
+        assert_eq!(stall.observe(true, t + ms(9000)), None);
+        assert_eq!(stall.observe(false, t + ms(9100)), Some(StallNews::Ended));
+        assert_eq!(stall.observe(false, t + ms(9200)), None);
+    }
+
+    #[test]
+    fn a_slow_launch_is_given_time() {
+        let t = Instant::now();
+        for secs in [0, 11, 25, 30] {
+            assert!(!launch_expired(t, t + Duration::from_secs(secs)), "{secs}");
+        }
+        assert!(launch_expired(t, t + Duration::from_secs(31)));
     }
 
     #[test]

@@ -154,17 +154,17 @@ impl Client {
 
     /// Groups open on the server.
     pub fn sync_play_groups(&self) -> Result<Vec<SyncPlayGroup>> {
-        self.get_json("/SyncPlay/List", &[])
+        self.get_json_within(syncplay::REQUEST_TIMEOUT, 10 << 20, "/SyncPlay/List", &[])
     }
 
     /// Sends a request about the group this session is in (or is to join, create).
     pub fn sync_play(&self, request: &syncplay::Request) -> Result<()> {
-        self.post(request.path(), request.body().as_ref())
+        self.post_within(syncplay::REQUEST_TIMEOUT, request.path(), request.body().as_ref())
     }
 
     /// The server's clock (see `syncplay::clock_sample`).
     pub fn utc_time(&self) -> Result<UtcTime> {
-        self.get_json("/GetUtcTime", &[])
+        self.get_json_within(syncplay::CLOCK_TIMEOUT, 64 << 10, "/GetUtcTime", &[])
     }
 
     pub fn new_play_session_id() -> String {

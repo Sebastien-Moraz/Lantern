@@ -201,6 +201,9 @@ class GroupSocial {
     }
 }
 
+/** Time given to the server to launch a title asked for the group (a remote one may be slow), in ms. */
+internal const val LAUNCH_TIMEOUT = 30_000L
+
 /** Used on the main thread only. */
 class SyncPlay(private val client: Client, group: SyncPlayGroup, private val scope: CoroutineScope) {
     var group by mutableStateOf(group)
@@ -248,6 +251,10 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
     /** The server's clock, in ms since 1970. */
     val now: Long get() = SystemClock.elapsedRealtime() + clockOffset
 
+    /** Travel time to the server and back, in ms (0: not measured yet). */
+    var rtt = 0L
+        private set
+
     /** The title asked for from here is on its way to the group. */
     val launching: Boolean get() = launch != null
 
@@ -278,6 +285,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
             samples += sample
             val best = samples.minBy { it.delay }
             clockOffset = best.offset
+            rtt = best.delay
             if (samples.size == SAMPLES) {
                 // (how far ahead the server gives its commands depends on it)
                 // Not in the queue of the commands: a slow answer would hold them back.
@@ -355,7 +363,7 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
             val from = start ?: if (!App.prefs.resume) 0.0 else runCatching { client.playerItem(itemId).resumeSecs }.getOrDefault(0.0)
             if (launch !== asked || App.sync !== this@SyncPlay) return@launch
             ask(SyncPlayRequest.SetNewQueue(itemId, toTicks(from)))
-            delay(10_000)
+            delay(LAUNCH_TIMEOUT)
             if (launch === asked && App.sync === this@SyncPlay) {
                 launch = null
                 App.say(tr("Le groupe n'a pas pu lancer cette vidéo", "The group could not start this video"))
@@ -432,6 +440,6 @@ class SyncPlay(private val client: Client, group: SyncPlayGroup, private val sco
         const val SAMPLES = 4
 
         /** For the measures of the clock, in ms. */
-        const val CLOCK_TIMEOUT = 5_000L
+        const val CLOCK_TIMEOUT = 6_000L
     }
 }

@@ -32,6 +32,12 @@ pub fn same_id(a: &str, b: &str) -> bool {
 
 // ------------------------------------------------------------ requests
 
+/// The requests of a group are sent one after the other: a stalled one must not hold the next
+/// ones for as long as an ordinary request may take.
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// The same for a measure of the clock, which can be done again later.
+pub(super) const CLOCK_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// State of this player, for `Ready` and `Buffering`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -191,6 +197,20 @@ pub fn clock_sample(sent: i64, received: i64, server: &UtcTime) -> Option<ClockS
     })
 }
 
+/// Asks the server for its time. `twice`: the connection may have been closed since the last
+/// measure, and opening it again (TCP, TLS) would count as travel time, one way only, which
+/// shifts the offset; the second request finds it open.
+fn measure(client: &Client, twice: bool) -> Option<ClockSample> {
+    let once = || {
+        let sent = local_ms();
+        let answer = client.utc_time().ok()?;
+        clock_sample(sent, local_ms(), &answer)
+    };
+    let first = once()?;
+    let second = if twice { once() } else { None };
+    Some(second.filter(|s| s.delay < first.delay).unwrap_or(first))
+}
+
 fn local_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
@@ -206,6 +226,10 @@ pub struct Plan {
     pub position: Option<f64>,
 }
 
+/// Furthest moment a command may name, in ms. The server takes the slowest member into account:
+/// a few seconds on a poor connection. Beyond, the clocks disagree.
+const MAX_LEAD: i64 = 15_000;
+
 /// `now`: the server's clock, in ms. A playback that started a moment ago (late message) is
 /// caught up with; a pause or a seek has one position, whatever the delay.
 pub fn plan(command: &SyncPlayCommand, now: i64) -> Plan {
@@ -214,8 +238,8 @@ pub fn plan(command: &SyncPlayCommand, now: i64) -> Plan {
     if command.command == SyncPlayAction::Unpause && ahead < 0 {
         position = position.map(|p| p - ahead as f64 / 1000.);
     }
-    // (more than a few seconds ahead: the clocks disagree, better now than never)
-    let delay = if (0..=10_000).contains(&ahead) { ahead as u64 } else { 0 };
+    // (too far ahead: better now than never)
+    let delay = if (0..=MAX_LEAD).contains(&ahead) { ahead as u64 } else { 0 };
     Plan { delay: Duration::from_millis(delay), position }
 }
 
@@ -239,13 +263,26 @@ pub enum Correction {
     Seek,
 }
 
+/// Drift left alone on a nearby server, in seconds.
+pub const DEADBAND: f64 = 0.12;
+
+/// Drift left alone when an exchange with the server takes `rtt` ms. The two ways may not take
+/// the same time, which the clock's measure cannot see: it is wrong by up to half of `rtt`, and
+/// a drift within that error is not to be corrected.
+pub fn deadband(rtt: i64) -> f64 {
+    (0.10 + rtt.max(0) as f64 / 1000. * 0.5).clamp(DEADBAND, 0.35)
+}
+
 /// What keeps the player with its group; `drift`: seconds it is behind (negative: ahead).
 /// `speed`: the current one, so that a correction goes on until the drift is gone.
-pub fn correction(drift: f64, speed: f64) -> Correction {
+/// `deadband`: see the function; what ends a correction follows it.
+pub fn correction(drift: f64, speed: f64, deadband: f64) -> Correction {
     let correcting = (speed - 1.).abs() > 1e-3;
     if drift.abs() > 2. {
-        Correction::Seek
-    } else if drift.abs() > if correcting { 0.03 } else { 0.12 } {
+        return Correction::Seek;
+    }
+    let drift = drift / (deadband / DEADBAND);
+    if drift.abs() > if correcting { 0.03 } else { DEADBAND } {
         // (5 % is not heard: the pitch is kept)
         Correction::Speed(1. + (drift / 4.).clamp(-0.05, 0.05))
     } else {
@@ -295,6 +332,8 @@ pub struct Link {
     requests: Sender<Request>,
     errors: Receiver<(Request, String)>,
     offset: Arc<AtomicI64>,
+    /// Travel time to the server and back, in ms (0: not measured yet).
+    rtt: Arc<AtomicI64>,
 }
 
 /// The clock is measured several times in a row at first, then now and then.
@@ -306,7 +345,8 @@ impl Link {
         let (requests, waiting) = channel::<Request>();
         let (failed, errors) = channel();
         let offset = Arc::new(AtomicI64::new(0));
-        let shared = offset.clone();
+        let rtt = Arc::new(AtomicI64::new(0));
+        let shared = (offset.clone(), rtt.clone());
         let _ = std::thread::Builder::new().name("syncplay".into()).spawn(move || {
             let mut samples: Vec<ClockSample> = Vec::new();
             let mut next = Instant::now();
@@ -321,9 +361,7 @@ impl Link {
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
                 }
-                let sent = local_ms();
-                let answer = client.utc_time();
-                let sample = answer.ok().and_then(|t| clock_sample(sent, local_ms(), &t));
+                let sample = measure(&client, samples.len() == FIRST_SAMPLES);
                 next = Instant::now()
                     + if samples.len() + 1 < FIRST_SAMPLES { Duration::from_millis(50) } else { SAMPLE_EVERY };
                 let Some(sample) = sample else {
@@ -335,14 +373,15 @@ impl Link {
                 }
                 samples.push(sample);
                 let best = samples.iter().min_by_key(|s| s.delay).copied().unwrap_or(sample);
-                shared.store(best.offset, Ordering::Relaxed);
+                shared.0.store(best.offset, Ordering::Relaxed);
+                shared.1.store(best.delay, Ordering::Relaxed);
                 if samples.len() == FIRST_SAMPLES {
                     // (how far ahead the server gives its commands depends on it)
                     let _ = client.sync_play(&Request::Ping((best.delay / 2) as u64));
                 }
             }
         });
-        Link { requests, errors, offset }
+        Link { requests, errors, offset, rtt }
     }
 
     pub fn send(&self, request: Request) {
@@ -357,6 +396,11 @@ impl Link {
     /// The server's clock, in ms since 1970.
     pub fn now(&self) -> i64 {
         local_ms() + self.offset.load(Ordering::Relaxed)
+    }
+
+    /// Drift left alone, given the distance to the server.
+    pub fn deadband(&self) -> f64 {
+        deadband(self.rtt.load(Ordering::Relaxed))
     }
 }
 
@@ -968,6 +1012,11 @@ mod tests {
         for action in [SyncPlayAction::Pause, SyncPlayAction::Seek] {
             assert_eq!(plan(&command(action, NOW - 1500, 60.), NOW).position, Some(60.));
         }
+        // a slow member: the server leaves everyone more time, within reason
+        let lead = |ms| plan(&command(SyncPlayAction::Unpause, NOW + ms, 1.), NOW).delay;
+        assert_eq!(lead(12_000), Duration::from_secs(12));
+        assert_eq!(lead(MAX_LEAD), Duration::from_secs(15));
+        assert_eq!(lead(MAX_LEAD + 1), Duration::ZERO);
         // clocks that disagree, no position
         assert_eq!(plan(&command(SyncPlayAction::Pause, NOW + 3_600_000, 1.), NOW).delay, Duration::ZERO);
         let none = SyncPlayCommand { position_ticks: None, ..command(SyncPlayAction::Unpause, NOW - 10, 0.) };
@@ -983,13 +1032,88 @@ mod tests {
 
     #[test]
     fn a_small_drift_changes_the_speed_and_a_large_one_seeks() {
-        assert_eq!(correction(0.1, 1.), Correction::Speed(1.));
-        assert_eq!(correction(0.1, 1.05), Correction::Speed(1.025)); // goes on once started
-        assert_eq!(correction(0.02, 1.05), Correction::Speed(1.));
-        assert_eq!(correction(1., 1.), Correction::Speed(1.05));
-        assert_eq!(correction(-1., 1.), Correction::Speed(0.95));
-        assert_eq!(correction(3., 1.), Correction::Seek);
-        assert_eq!(correction(-3., 1.), Correction::Seek);
+        assert_eq!(correction(0.1, 1., DEADBAND), Correction::Speed(1.));
+        assert_eq!(correction(0.1, 1.05, DEADBAND), Correction::Speed(1.025)); // goes on once started
+        assert_eq!(correction(0.02, 1.05, DEADBAND), Correction::Speed(1.));
+        assert_eq!(correction(1., 1., DEADBAND), Correction::Speed(1.05));
+        assert_eq!(correction(-1., 1., DEADBAND), Correction::Speed(0.95));
+        assert_eq!(correction(3., 1., DEADBAND), Correction::Seek);
+        assert_eq!(correction(-3., 1., DEADBAND), Correction::Seek);
+    }
+
+    #[test]
+    fn the_deadband_follows_the_distance_to_the_server() {
+        for (rtt, expected) in [(-5, 0.12), (0, 0.12), (40, 0.12), (80, 0.14), (200, 0.2), (300, 0.25), (5000, 0.35)] {
+            assert!((deadband(rtt) - expected).abs() < 1e-9, "{rtt}");
+        }
+        let far = deadband(300);
+        assert_eq!(correction(0.24, 1., far), Correction::Speed(1.));
+        assert_ne!(correction(0.26, 1., far), Correction::Speed(1.));
+        // ends in proportion, still seeks from the same distance
+        assert_ne!(correction(0.07, 1.02, far), Correction::Speed(1.));
+        assert_eq!(correction(0.06, 1.02, far), Correction::Speed(1.));
+        assert_eq!(correction(2.1, 1., far), Correction::Seek);
+    }
+
+    #[test]
+    fn the_error_of_an_asymmetric_connection_is_not_corrected() {
+        const SENT: i64 = 1_000_000;
+        // (there, back) in ms: the server's clock is the same as this one
+        for (there, back) in [(10, 70), (70, 10), (20, 180), (180, 20), (0, 300), (300, 0), (150, 150)] {
+            let reception = format_utc(SENT + there);
+            let server = UtcTime { request_reception_time: reception.clone(), response_transmission_time: reception };
+            let sample = clock_sample(SENT, SENT + there + back, &server).unwrap();
+            assert_eq!(sample, ClockSample { offset: (there - back) / 2, delay: there + back });
+            // a player exactly with its group seems to be off by the error of the clock
+            let seen = sample.offset as f64 / 1000.;
+            for jitter in [-0.02, 0., 0.02] {
+                assert_eq!(correction(seen + jitter, 1., deadband(sample.delay)), Correction::Speed(1.));
+            }
+        }
+    }
+
+    /// Pretend server far away: opening a connection to it takes `OPENING`.
+    #[test]
+    fn opening_the_connection_does_not_count_in_the_clock() {
+        use std::io::{BufRead, BufReader, Write};
+        const OPENING: Duration = Duration::from_millis(400);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = server.accept().unwrap().0;
+            std::thread::sleep(OPENING);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                if line == "\r\n" {
+                    let now = format_utc(local_ms());
+                    let body = json!({ "RequestReceptionTime": now, "ResponseTransmissionTime": now }).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+                line.clear();
+            }
+        });
+        let client = Client::new(crate::jellyfin::Session { server: address, ..Default::default() });
+        let sample = measure(&client, true).unwrap();
+        assert!(sample.delay < 200 && sample.offset.abs() < 100, "{sample:?}");
+    }
+
+    #[test]
+    fn a_stalled_request_gives_up_soon() {
+        // (accepts the connections, never answers)
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let session = crate::jellyfin::Session {
+            server: format!("http://{}", server.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let client = Client::new(session);
+        let (limit, began) = (Duration::from_millis(200), Instant::now());
+        assert!(client.post_within(limit, "/SyncPlay/Pause", None).is_err());
+        assert!(client.get_json_within::<UtcTime>(limit, 1 << 10, "/GetUtcTime", &[]).is_err());
+        assert!(began.elapsed() >= limit * 2 && began.elapsed() < Duration::from_secs(5));
+        for timeout in [REQUEST_TIMEOUT, CLOCK_TIMEOUT] {
+            assert!((6..=8).contains(&timeout.as_secs()));
+        }
     }
 
     #[test]

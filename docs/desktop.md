@@ -201,9 +201,11 @@ Watch together with other people on the same server.
 2. **Create a group**, or **Join** one of the open groups.
 3. Start a movie or episode from the catalog: it starts for everyone.
 
-Play, pause and seek are shared by the group, and the speed stays at 1×. **Leave the group** from the SyncPlay page or the player's gear menu. Your account must be allowed to use SyncPlay.
+Play, pause and seek are shared by the group. Everyone watches at normal speed: Lantern only changes it slightly (up to 5%, pitch kept) while it catches up with the group. **Leave the group** from the SyncPlay page or the player's gear menu. Your account must be allowed to use SyncPlay.
 
 With the [server plugin](server-plugin.md#syncplay-events-and-reactions), you also see who paused, resumed or seeked, and can send quick reactions (😂 😮 ❤️ 🔥).
+
+**Remote server (HTTPS):** SyncPlay needs a live WebSocket connection to Jellyfin's `/socket` address. If Lantern reports that it is not established while everything else works, configure your reverse proxy to forward WebSocket upgrades (with nginx: `proxy_http_version 1.1` and the `Upgrade` and `Connection` headers).
 
 ## Remote control
 

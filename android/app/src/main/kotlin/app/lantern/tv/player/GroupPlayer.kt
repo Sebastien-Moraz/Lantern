@@ -10,12 +10,15 @@ import app.lantern.tv.SyncPlay
 import app.lantern.tv.jellyfin.Correction
 import app.lantern.tv.jellyfin.EchoGuard
 import app.lantern.tv.jellyfin.SocialKind
+import app.lantern.tv.jellyfin.Stall
+import app.lantern.tv.jellyfin.StallNews
 import app.lantern.tv.jellyfin.SyncPlayAction
 import app.lantern.tv.jellyfin.SyncPlayCommand
 import app.lantern.tv.jellyfin.SyncPlayReport
 import app.lantern.tv.jellyfin.SyncPlayRequest
 import app.lantern.tv.jellyfin.Timeline
 import app.lantern.tv.jellyfin.correction
+import app.lantern.tv.jellyfin.deadband
 import app.lantern.tv.jellyfin.formatUtc
 import app.lantern.tv.jellyfin.sameId
 import app.lantern.tv.jellyfin.syncPlan
@@ -27,9 +30,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-
-/** A network wait shorter than this does not stop the group: the player catches up. */
-private const val STALL = 1_000L
 
 /** Seeks made to catch up with the group are at least this far apart. */
 private const val SEEK_EVERY = 8_000L
@@ -57,9 +57,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
     /** Where the group is, while it plays. */
     private var timeline: Timeline? = null
 
-    /** Waiting for the network since, and whether the group was told. */
-    private var stalledAt: Long? = null
-    private var stallTold = false
+    private val stall = Stall()
     private var caughtUpAt = 0L
     private var correctedAt = 0L
 
@@ -93,7 +91,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
     fun opening(again: Boolean) {
         if (again && waiting == null) sync.ask(SyncPlayRequest.Buffering(report(mpv.pos, !mpv.paused)))
         timeline = null
-        stalledAt = null
+        stall.reset()
         guard.expect(true, SystemClock.elapsedRealtime())
         waiting = Waiting(mpv.restarts, opening = true)
     }
@@ -155,7 +153,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
             when (c.command) {
                 SyncPlayAction.Seek -> {
                     pause(true)
-                    stalledAt = null
+                    stall.reset()
                     waiting = Waiting(mpv.restarts, opening = false)
                     seek(position)
                 }
@@ -209,18 +207,14 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
             return
         }
         if (mpv.buffering && !mpv.paused) {
-            val since = stalledAt ?: now.also { stalledAt = it }
-            if (!stallTold && now - since >= STALL) {
-                stallTold = true
+            if (stall.observe(true, now) == StallNews.Began) {
                 // (the group stops where it is: the server tells when it goes on)
                 timeline = null
                 sync.ask(SyncPlayRequest.Buffering(report(mpv.pos, true)))
             }
             return
         }
-        stalledAt = null
-        if (stallTold) {
-            stallTold = false
+        if (stall.observe(false, now) == StallNews.Ended) {
             sync.ask(SyncPlayRequest.Ready(report(mpv.exactPos(), !mpv.paused)))
             return
         }
@@ -232,7 +226,7 @@ class GroupPlayer(private val sync: SyncPlay, private val entry: String, private
         val pos = mpv.exactPos()
         if (timeline !== t || waiting != null || mpv.paused || !following) return
         val target = t.positionAt(sync.now)
-        when (val c = correction(target - pos, mpv.speed)) {
+        when (val c = correction(target - pos, mpv.speed, deadband(sync.rtt))) {
             // (a compressed track sent to the amplifier cannot be sped up)
             is Correction.Speed -> if (!mpv.sentAsIs) mpv.setSpeed(c.value)
             Correction.Seek -> if (now - caughtUpAt > SEEK_EVERY) seek(target)

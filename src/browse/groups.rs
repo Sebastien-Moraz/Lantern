@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The group's news and commands only come through the WebSocket. Away from home, a reverse
+/// proxy that does not pass it on is the usual cause: everything else then works.
+fn socket_needed() -> &'static str {
+    tr(
+        "SyncPlay a besoin d'une connexion WebSocket (/socket) au serveur Jellyfin, et elle n'est pas établie. \
+         Réessaie dans un instant. Si le serveur est distant, vérifie que son reverse proxy transmet les WebSockets.",
+        "SyncPlay needs a live WebSocket connection (/socket) to the Jellyfin server, and it is not established. \
+         Try again in a moment. If the server is remote, check that its reverse proxy forwards WebSockets.",
+    )
+}
+
 impl Browser {
     /// Groups open on the server.
     pub(super) fn load_groups(&mut self, cx: &mut Context<Self>) {
@@ -41,13 +52,7 @@ impl Browser {
             return;
         }
         if !self.live.as_ref().is_some_and(|l| l.connected()) {
-            self.groups.error = Some(
-                tr(
-                    "La connexion en direct avec le serveur n'est pas établie. Réessaie.",
-                    "The live connection to the server is not established. Try again.",
-                )
-                .into(),
-            );
+            self.groups.error = Some(socket_needed().into());
             cx.notify();
             return;
         }
@@ -110,6 +115,21 @@ impl Browser {
         }
         if self.groups.asked_at.is_none_or(|t| t.elapsed() >= EVERY) {
             self.load_groups(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{UiLang, tests::with_lang};
+
+    #[test]
+    fn a_missing_socket_is_explained() {
+        for lang in [UiLang::French, UiLang::English] {
+            let text = with_lang(lang, socket_needed);
+            assert!(["/socket", "WebSocket", "reverse proxy"].iter().all(|w| text.contains(w)), "{text}");
+            assert!(!text.contains("  "), "{text}");
         }
     }
 }

@@ -42,6 +42,11 @@ class SyncPlayTest {
         for (action in listOf(SyncPlayAction.Pause, SyncPlayAction.Seek)) {
             assertEquals(SyncPlan(0, 60.0), syncPlan(command(action, now - 1500, 60.0), now))
         }
+        // a slow member: the server leaves everyone more time, within reason
+        fun lead(ms: Long) = syncPlan(command(SyncPlayAction.Unpause, now + ms, 1.0), now).delay
+        assertEquals(12_000L, lead(12_000))
+        assertEquals(MAX_LEAD, lead(MAX_LEAD))
+        assertEquals(0L, lead(MAX_LEAD + 1))
         // clocks that disagree, no position
         assertEquals(0L, syncPlan(command(SyncPlayAction.Pause, now + 3_600_000, 1.0), now).delay)
         assertNull(syncPlan(command(SyncPlayAction.Unpause, now - 10, 0.0).copy(positionTicks = null), now).position)
@@ -77,6 +82,68 @@ class SyncPlayTest {
         assertEquals(Correction.Speed(1.01), correction(0.04, 1.03))
         // past the group: the other way
         assertEquals(Correction.Speed(0.99), correction(-0.04, 1.01))
+    }
+
+    @Test
+    fun `the deadband follows the distance to the server`() {
+        for ((rtt, expected) in listOf(-5L to 0.12, 0L to 0.12, 40L to 0.12, 80L to 0.14, 200L to 0.2, 300L to 0.25, 5000L to 0.35)) {
+            assertEquals("$rtt", expected, deadband(rtt), 1e-9)
+        }
+        val far = deadband(300)
+        assertEquals(Correction.Speed(1.0), correction(0.24, 1.0, far))
+        assertEquals(Correction.Speed(1.03), correction(0.26, 1.0, far))
+        // ends in proportion, still seeks from the same distance
+        assertEquals(Correction.Speed(1.01), correction(0.07, 1.01, far))
+        assertEquals(Correction.Speed(1.0), correction(0.06, 1.01, far))
+        assertEquals(Correction.Seek, correction(2.1, 1.0, far))
+    }
+
+    @Test
+    fun `the error of an asymmetric connection is not corrected`() {
+        val sent = 1_000_000L
+        // (there, back) in ms: the server's clock is the same as this one
+        for ((there, back) in listOf(10L to 70L, 70L to 10L, 20L to 180L, 180L to 20L, 0L to 300L, 300L to 0L, 150L to 150L)) {
+            val reception = formatUtc(sent + there)
+            val sample = clockSample(sent, sent + there + back, UtcTime(reception, reception))!!
+            assertEquals(ClockSample(offset = (there - back) / 2, delay = there + back), sample)
+            // a player exactly with its group seems to be off by the error of the clock
+            for (jitter in listOf(-0.02, 0.0, 0.02)) {
+                assertEquals(Correction.Speed(1.0), correction(sample.offset / 1000.0 + jitter, 1.0, deadband(sample.delay)))
+            }
+        }
+    }
+
+    @Test
+    fun `only a wait that lasts stops the group`() {
+        val stall = Stall()
+        // hiccups of a remote connection: they do not add up
+        for (began in 0L..10_000L step 2_500) {
+            assertNull(stall.observe(true, began))
+            assertNull(stall.observe(true, began + 2_300))
+            assertNull(stall.observe(false, began + 2_400))
+        }
+        // a real one: told once, then over once
+        assertNull(stall.observe(true, 20_000))
+        assertEquals(StallNews.Began, stall.observe(true, 20_000 + STALL))
+        assertNull(stall.observe(true, 29_000))
+        assertEquals(StallNews.Ended, stall.observe(false, 29_100))
+        assertNull(stall.observe(false, 29_200))
+        // forgotten with a seek or another file
+        stall.observe(true, 30_000)
+        stall.observe(true, 33_000)
+        stall.reset()
+        assertNull(stall.observe(false, 33_100))
+    }
+
+    @Test
+    fun `a remote server is given time to launch, not to hold the requests`() {
+        assertEquals(30_000L, app.lantern.tv.LAUNCH_TIMEOUT)
+        assertTrue(SYNC_PLAY_TIMEOUT in 6..8)
+    }
+
+    @Test
+    fun `a missing socket is explained`() {
+        for (word in listOf("/socket", "WebSocket", "reverse proxy")) assertTrue(word, word in socketNeeded())
     }
 
     @Test

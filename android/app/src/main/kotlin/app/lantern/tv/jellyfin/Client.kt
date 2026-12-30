@@ -61,6 +61,9 @@ private const val PLAYER_FIELDS = "MediaSources,Trickplay,Chapters"
 private const val CALL_TIMEOUT = 15L
 private const val LONG_CALL_TIMEOUT = 90L
 
+/** The requests of a SyncPlay group are sent one after the other: a stalled one must not hold the next ones. */
+internal const val SYNC_PLAY_TIMEOUT = 8L
+
 /** Requests sent at the same time to the server (5 by default: the home page alone sends more). */
 private const val MAX_REQUESTS = 12
 
@@ -920,11 +923,11 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
     }
 
     /** SyncPlay groups open on the server. */
-    suspend fun syncPlayGroups(): List<SyncPlayGroup> = get("/SyncPlay/List")
+    suspend fun syncPlayGroups(): List<SyncPlayGroup> = decode(call("GET", "/SyncPlay/List", timeout = SYNC_PLAY_TIMEOUT))
 
     /** Sends a request about the group this session is in (or is to join, create). */
     suspend fun syncPlay(request: SyncPlayRequest) {
-        call("POST", request.path, body = request.body?.toString())
+        call("POST", request.path, body = request.body?.toString(), timeout = SYNC_PLAY_TIMEOUT)
     }
 
     /** The server's clock (see `clockSample`). */
