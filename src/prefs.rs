@@ -207,6 +207,103 @@ impl StartPage {
     }
 }
 
+/// Curve bringing HDR video down to an SDR screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum ToneMapping {
+    #[default]
+    Auto,
+    Vibrant,
+    Faithful,
+    Clip,
+    /// Left to mpv, peak settings included.
+    Off,
+}
+
+impl ToneMapping {
+    pub const ALL: [ToneMapping; 5] =
+        [ToneMapping::Auto, ToneMapping::Vibrant, ToneMapping::Faithful, ToneMapping::Clip, ToneMapping::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToneMapping::Auto => tr("Automatique", "Automatic"),
+            ToneMapping::Vibrant => tr("Éclatant", "Vibrant"),
+            ToneMapping::Faithful => tr("Fidèle", "Faithful"),
+            ToneMapping::Clip => tr("Écrêtage", "Clip"),
+            ToneMapping::Off => tr("Désactivé", "Off"),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ToneMapping::Auto => tr("Courbe spline, équilibrée", "Spline curve, balanced"),
+            ToneMapping::Vibrant => tr("Courbe BT.2390, image plus vive", "BT.2390 curve, punchier picture"),
+            ToneMapping::Faithful => {
+                tr("Courbe Hable, garde les détails clairs et sombres", "Hable curve, keeps bright and dark details")
+            }
+            ToneMapping::Clip => tr("Coupe ce qui dépasse l'écran", "Cuts off what the screen cannot show"),
+            ToneMapping::Off => tr("Réglages par défaut de mpv", "mpv's default settings"),
+        }
+    }
+
+    /// mpv's `tone-mapping` values, best first: an older mpv does not know them all.
+    pub fn mpv_curves(self) -> &'static [&'static str] {
+        match self {
+            ToneMapping::Auto => &["spline", "bt.2446a", "hable"],
+            ToneMapping::Vibrant => &["bt.2390", "hable"],
+            ToneMapping::Faithful => &["hable"],
+            ToneMapping::Clip => &["clip"],
+            ToneMapping::Off => &["auto"],
+        }
+    }
+}
+
+/// Peak brightness of the screen aimed at, in nits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum TargetPeak {
+    #[default]
+    Auto,
+    Nits100,
+    Nits203,
+    Nits300,
+}
+
+impl TargetPeak {
+    pub const ALL: [TargetPeak; 4] = [TargetPeak::Auto, TargetPeak::Nits100, TargetPeak::Nits203, TargetPeak::Nits300];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetPeak::Auto => tr("Automatique", "Automatic"),
+            TargetPeak::Nits100 => "100 nits",
+            TargetPeak::Nits203 => "203 nits",
+            TargetPeak::Nits300 => "300 nits",
+        }
+    }
+
+    /// mpv's `target-peak` value.
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            TargetPeak::Auto => "auto",
+            TargetPeak::Nits100 => "100",
+            TargetPeak::Nits203 => "203",
+            TargetPeak::Nits300 => "300",
+        }
+    }
+}
+
+/// The HDR → SDR settings together, as given to mpv.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hdr {
+    pub tone_mapping: ToneMapping,
+    pub target_peak: TargetPeak,
+    pub compute_peak: bool,
+}
+
+impl Default for Hdr {
+    fn default() -> Self {
+        Prefs::default().hdr()
+    }
+}
+
 /// Accent colors on offer (the first one is the default).
 pub const ACCENTS: [u32; 7] = [0x3FD0F2, 0xE50914, 0xFF7A3D, 0xC8F03C, 0xA78BFA, 0xFF6FB5, 0xF3F5F7];
 
@@ -246,6 +343,17 @@ pub struct Prefs {
     pub sound: crate::audio::Sound,
     /// Keyboard shortcuts changed by the user (see `keys`).
     pub shortcuts: crate::keys::Overrides,
+    /// HDR → SDR conversion (changed from the player's menu).
+    pub tone_mapping: ToneMapping,
+    pub hdr_target_peak: TargetPeak,
+    /// Measure the brightness of each scene, rather than trust the file's.
+    pub hdr_compute_peak: bool,
+}
+
+impl Prefs {
+    pub fn hdr(&self) -> Hdr {
+        Hdr { tone_mapping: self.tone_mapping, target_peak: self.hdr_target_peak, compute_peak: self.hdr_compute_peak }
+    }
 }
 
 impl Default for Prefs {
@@ -267,6 +375,9 @@ impl Default for Prefs {
             show_chapters: false,
             sound: Default::default(),
             shortcuts: Default::default(),
+            tone_mapping: ToneMapping::Auto,
+            hdr_target_peak: TargetPeak::Auto,
+            hdr_compute_peak: true,
         }
     }
 }
@@ -321,6 +432,14 @@ pub fn sound() -> crate::audio::Sound {
     match PREFS.read().unwrap().as_ref() {
         Some(p) => p.sound,
         None => get().sound,
+    }
+}
+
+/// The HDR → SDR settings alone (read at every tick of the player).
+pub fn hdr() -> Hdr {
+    match PREFS.read().unwrap().as_ref() {
+        Some(p) => p.hdr(),
+        None => get().hdr(),
     }
 }
 
@@ -448,6 +567,24 @@ mod tests {
         }
         // a part left out has its default value
         assert_eq!(read(r#"{"subtitles": {"lang": "Korean"}}"#).subtitles.mode, SubMode::Auto);
+    }
+
+    #[test]
+    fn hdr_settings_have_defaults_and_survive_a_round_trip() {
+        // a file written before these settings existed
+        let old = read(r#"{"speed": 1.5}"#);
+        assert_eq!(
+            old.hdr(),
+            Hdr { tone_mapping: ToneMapping::Auto, target_peak: TargetPeak::Auto, compute_peak: true }
+        );
+        for tone_mapping in ToneMapping::ALL {
+            for hdr_target_peak in TargetPeak::ALL {
+                for hdr_compute_peak in [true, false] {
+                    let p = Prefs { tone_mapping, hdr_target_peak, hdr_compute_peak, ..Default::default() };
+                    assert_eq!(read(&serde_json::to_string(&p).unwrap()), p);
+                }
+            }
+        }
     }
 
     #[test]

@@ -45,6 +45,7 @@ use render::render_loop;
 
 use crate::i18n::tr;
 use crate::jellyfin::{Chapter, TICKS_PER_SEC};
+use crate::prefs::{Hdr, ToneMapping};
 
 #[cfg(target_os = "linux")]
 use subsurface::VideoSurface;
@@ -133,6 +134,34 @@ fn set_string_list(handle: Handle, name: &str, values: &[String]) -> Result<(), 
     check(r, name)
 }
 
+/// Gives mpv the HDR → SDR settings through `set`. Never fails: what this mpv does not
+/// know is logged and left as it is.
+fn apply_hdr(hdr: Hdr, mut set: impl FnMut(&str, &str) -> Result<(), String>) {
+    let off = hdr.tone_mapping == ToneMapping::Off;
+    let mut refused = None;
+    let applied = hdr.tone_mapping.mpv_curves().iter().any(|curve| match set("tone-mapping", curve) {
+        Ok(()) => true,
+        Err(e) => {
+            refused = Some(e);
+            false
+        }
+    });
+    if !applied && let Some(e) = refused {
+        eprintln!("mpv: option ignored — {e}");
+    }
+    let peak = if off { "auto" } else { hdr.target_peak.mpv_value() };
+    let compute = match (off, hdr.compute_peak) {
+        (true, _) => "auto",
+        (false, true) => "yes",
+        (false, false) => "no",
+    };
+    for (name, value) in [("target-peak", peak), ("hdr-compute-peak", compute)] {
+        if let Err(e) = set(name, value) {
+            eprintln!("mpv: option ignored — {e}");
+        }
+    }
+}
+
 /// Render thread measurements (for the statistics panel).
 #[derive(Default, Clone, Copy)]
 pub struct RenderStats {
@@ -203,6 +232,8 @@ struct Shared {
     scrub: Mutex<Scrub>,
     /// Shader chain mpv has: loading it again would compile it again for nothing.
     shaders: Mutex<Vec<String>>,
+    /// HDR → SDR settings mpv has.
+    hdr: Mutex<Hdr>,
     /// `limit_back_cache` is running.
     limiting_cache: AtomicBool,
     /// Stops the event thread.
@@ -237,7 +268,11 @@ impl Mpv {
     ///
     /// `window`: window of the interface, under which the video is displayed in direct
     /// mode (Wayland subsurface, or child window on Windows). To be called on its thread.
-    pub fn new(notify: impl Fn(Change) + Send + Sync + 'static, window: Option<ParentWindow>) -> Result<Self, String> {
+    pub fn new(
+        notify: impl Fn(Change) + Send + Sync + 'static,
+        window: Option<ParentWindow>,
+        hdr: Hdr,
+    ) -> Result<Self, String> {
         let raw = unsafe { mpv_create() };
         if raw.is_null() {
             return Err(tr("mpv_create a échoué", "mpv_create failed").into());
@@ -310,6 +345,8 @@ impl Mpv {
                 eprintln!("mpv: option ignored — {e}");
             }
         }
+        // (after the profile, which sets some of them)
+        apply_hdr(hdr, opt);
         // Windows, direct mode: mpv draws by itself (Direct3D 11) into a child window placed
         // under the interface, instead of handing us frames. PLAYER_RENDER=sw: software.
         #[cfg(windows)]
@@ -402,6 +439,7 @@ impl Mpv {
             asked_seek: Mutex::new(None),
             scrub: Default::default(),
             shaders: Default::default(),
+            hdr: Mutex::new(hdr),
             limiting_cache: AtomicBool::new(false),
             events_stop: AtomicBool::new(false),
             notify: Box::new(notify),
@@ -735,6 +773,16 @@ impl Mpv {
         }
     }
 
+    /// Changes the HDR → SDR conversion, during playback too. Does nothing if mpv already
+    /// has these settings.
+    pub fn set_tone_mapping(&self, hdr: Hdr) {
+        let mut current = self.shared.hdr.lock().unwrap();
+        if *current != hdr {
+            apply_hdr(hdr, |name, value| self.try_set_string(name, value));
+            *current = hdr;
+        }
+    }
+
     /// Current player state (without calling mpv).
     pub fn state(&self) -> PlayerState {
         self.shared.player.lock().unwrap().clone()
@@ -950,7 +998,7 @@ mod tests {
     #[test]
     fn a_server_with_an_untrusted_certificate_is_refused() {
         let (url, requests) = untrusted_https_server();
-        let mpv = Mpv::new(|_| {}, None).unwrap();
+        let mpv = Mpv::new(|_| {}, None, Hdr::default()).unwrap();
         mpv.set_string("ao", "null");
         // state once the file is open or refused (no `load`: the sound needs no rendering)
         let open = || {
@@ -976,6 +1024,60 @@ mod tests {
         let opened = open();
         assert_eq!((opened.file_gen, opened.error_gen), (1, 1), "{}", opened.error);
         assert!(requests.load(Ordering::SeqCst) > 0);
+    }
+
+    /// What `apply_hdr` sets on an mpv that refuses the values `unknown`.
+    fn hdr_options(hdr: Hdr, unknown: &[&str]) -> Vec<(String, String)> {
+        let mut set = Vec::new();
+        apply_hdr(hdr, |name, value| {
+            if unknown.contains(&name) || unknown.contains(&value) {
+                return Err(name.into());
+            }
+            set.push((name.into(), value.into()));
+            Ok(())
+        });
+        set
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn hdr_settings_become_mpv_options() {
+        use crate::prefs::TargetPeak;
+        let expected = |curve, peak, compute| {
+            pairs(&[("tone-mapping", curve), ("target-peak", peak), ("hdr-compute-peak", compute)])
+        };
+        assert_eq!(hdr_options(Hdr::default(), &[]), expected("spline", "auto", "yes"));
+        for (tone_mapping, curve) in
+            [(ToneMapping::Vibrant, "bt.2390"), (ToneMapping::Faithful, "hable"), (ToneMapping::Clip, "clip")]
+        {
+            let hdr = Hdr { tone_mapping, target_peak: TargetPeak::Nits203, compute_peak: false };
+            assert_eq!(hdr_options(hdr, &[]), expected(curve, "203", "no"));
+        }
+        let off = Hdr { tone_mapping: ToneMapping::Off, target_peak: TargetPeak::Nits100, compute_peak: true };
+        assert_eq!(hdr_options(off, &[]), expected("auto", "auto", "auto"));
+    }
+
+    #[test]
+    fn an_older_mpv_gets_the_next_curve_and_the_other_options() {
+        let curve = |unknown| hdr_options(Hdr::default(), unknown)[0].1.clone();
+        assert_eq!(curve(&["spline"]), "bt.2446a");
+        assert_eq!(curve(&["spline", "bt.2446a"]), "hable");
+        let left = hdr_options(Hdr::default(), &["tone-mapping", "hdr-compute-peak"]);
+        assert_eq!(left, pairs(&[("target-peak", "auto")]));
+    }
+
+    #[test]
+    fn hdr_settings_change_on_a_running_mpv() {
+        let mpv = Mpv::new(|_| {}, None, Hdr::default()).unwrap();
+        for tone_mapping in ToneMapping::ALL {
+            let hdr = Hdr { tone_mapping, ..Hdr::default() };
+            mpv.set_tone_mapping(hdr);
+            let set = mpv.get_string("tone-mapping").unwrap();
+            assert!(tone_mapping.mpv_curves().contains(&set.as_str()), "{tone_mapping:?}: {set}");
+        }
     }
 
     #[test]

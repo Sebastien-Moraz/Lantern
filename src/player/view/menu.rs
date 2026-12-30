@@ -1,9 +1,10 @@
-//! Settings menu: quality (Jellyfin), statistics, keyboard shortcuts, shaders, speed,
-//! sound processing, audio tracks, subtitles and chapters.
+//! Settings menu: quality (Jellyfin), statistics, keyboard shortcuts, shaders, HDR → SDR,
+//! speed, sound processing, audio tracks, subtitles and chapters.
 
 use super::*;
 use crate::i18n::tr;
 use crate::keys::Shortcut;
+use crate::prefs::{TargetPeak, ToneMapping};
 
 impl Player {
     /// Closes the menu, if it is open. It goes away from under the mouse without a word: the
@@ -142,7 +143,7 @@ impl Player {
                     row("m-group", Icon::Users, "SyncPlay", value, Menu::Group, cx)
                 });
                 // order from the mockup: group (if any), quality, chapters, audio, subtitles, speed,
-                // shaders, statistics, shortcuts, then starting over
+                // shaders, HDR → SDR, statistics, shortcuts, then starting over
                 group_row
                     .into_iter()
                     .chain(quality_row)
@@ -174,6 +175,14 @@ impl Player {
                         ),
                         row("m-speed", Icon::Speed, tr("Vitesse", "Speed"), fmt_speed(self.st.speed), Menu::Speed, cx),
                         row("m-shaders", Icon::Wand, "Shaders", self.shaders_label(), Menu::Shaders, cx),
+                        row(
+                            "m-hdr",
+                            Icon::Hd,
+                            "HDR → SDR",
+                            crate::prefs::hdr().tone_mapping.label().into(),
+                            Menu::ToneMapping,
+                            cx,
+                        ),
                         stats_row,
                         help_row,
                         restart_row,
@@ -473,6 +482,74 @@ impl Player {
                 }
                 v
             }
+            Menu::ToneMapping => {
+                let hdr = crate::prefs::hdr();
+                let mut v = vec![header(tr("Conversion HDR → SDR", "HDR → SDR tone-mapping"), cx).into_any_element()];
+                if !self.mpv.as_ref().is_some_and(|m| m.supports_shaders()) {
+                    v.push(
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_color(rgb(0xffb86b))
+                            .child(tr(
+                                "Rendu logiciel actif : ces réglages nécessitent le rendu GPU.",
+                                "Software rendering is active: these settings require GPU rendering.",
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                v.push(section(tr("COURBE", "CURVE")));
+                for (i, mode) in ToneMapping::ALL.into_iter().enumerate() {
+                    v.push(
+                        item(format!("hdr-curve-{i}").into())
+                            .on_click(cx.listener(move |this, _, _, cx| this.change_hdr(|p| p.tone_mapping = mode, cx)))
+                            .child(check(hdr.tone_mapping == mode))
+                            .child(div().flex_1().min_w_0().flex().flex_col().child(mode.label()).child(
+                                div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(mode.description()),
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                // (with the conversion left to mpv, the two settings below are not used)
+                if hdr.tone_mapping != ToneMapping::Off {
+                    v.push(section(tr("LUMINOSITÉ CIBLE", "TARGET PEAK")));
+                    for (i, peak) in TargetPeak::ALL.into_iter().enumerate() {
+                        v.push(
+                            item(format!("hdr-peak-{i}").into())
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.change_hdr(|p| p.hdr_target_peak = peak, cx)
+                                    }),
+                                )
+                                .child(check(hdr.target_peak == peak))
+                                .child(peak.label())
+                                .into_any_element(),
+                        );
+                    }
+                    v.push(section(tr("ANALYSE", "ANALYSIS")));
+                    v.push(
+                        item("hdr-compute-peak".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.change_hdr(|p| p.hdr_compute_peak = !p.hdr_compute_peak, cx)
+                            }))
+                            .child(check(hdr.compute_peak))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(tr("Luminosité par scène", "Per-scene brightness"))
+                                    .child(div().text_size(px(12.)).text_color(theme::c(theme::T3)).child(tr(
+                                        "Évite les scènes ternes ou délavées",
+                                        "Avoids dim or washed-out scenes",
+                                    ))),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                v
+            }
             Menu::Audio | Menu::Subs if self.jellyfin.is_some() => {
                 let (kind, title) = if self.menu == Menu::Audio {
                     (TrackKind::Audio, tr("Piste audio", "Audio track"))
@@ -575,10 +652,14 @@ impl Player {
             .absolute()
             .bottom(px(112.))
             .right(px(24.))
-            .w(px(if matches!(self.menu, Menu::Shaders | Menu::Sound | Menu::Chapters) { 360. } else { 328. }))
+            .w(px(if matches!(self.menu, Menu::Shaders | Menu::ToneMapping | Menu::Sound | Menu::Chapters) {
+                360.
+            } else {
+                328.
+            }))
             .max_h(px(match self.menu {
-                Menu::Shaders | Menu::Sound | Menu::Chapters => 520.,
-                Menu::Main => 514., // all its rows, chapters included
+                Menu::Shaders | Menu::ToneMapping | Menu::Sound | Menu::Chapters => 520.,
+                Menu::Main => 558., // all its rows, chapters included
                 _ => 420.,
             }))
             .overflow_y_scroll()

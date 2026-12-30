@@ -368,6 +368,15 @@ impl Player {
         cx.notify();
     }
 
+    /// Changes an HDR → SDR setting: kept for the next videos, and applied at once.
+    pub(super) fn change_hdr(&mut self, change: impl FnOnce(&mut crate::prefs::Prefs), cx: &mut Context<Self>) {
+        let hdr = crate::prefs::update(change).hdr();
+        if let Some(m) = &self.mpv {
+            m.set_tone_mapping(hdr);
+        }
+        cx.notify();
+    }
+
     /// Applies a shader chain, remembers it for this kind of video (anime or not)
     /// and announces it.
     pub(super) fn apply_shaders(&mut self, list: Vec<String>, cx: &mut Context<Self>) {

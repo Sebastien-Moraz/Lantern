@@ -130,6 +130,7 @@ enum Menu {
     Audio,
     Subs,
     Shaders,
+    ToneMapping,
     Quality,
     Sound,
     Chapters,
@@ -280,6 +281,7 @@ impl Player {
                 let _ = tx.unbounded_send(c);
             },
             parent,
+            crate::prefs::hdr(),
         ) {
             Ok(m) => (Some(Arc::new(m)), None),
             Err(e) => (None, Some(trf!("Impossible de démarrer mpv : {e}", "Could not start mpv: {e}").into())),
@@ -721,6 +723,10 @@ impl Player {
             self.tracks = m.tracks();
             st.has_video = m.has_video();
             self.settle_subtitle(&m);
+        }
+        // HDR conversion: follows the setting (changed in another window, or reset)
+        if let Some(m) = &self.mpv {
+            m.set_tone_mapping(crate::prefs::hdr());
         }
         // sound processing: follows the setting and the channels of the track being played
         let sound = (crate::prefs::sound(), ps.audio_layout);
