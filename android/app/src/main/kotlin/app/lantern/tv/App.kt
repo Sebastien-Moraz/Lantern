@@ -108,6 +108,9 @@ class HomeScreen : Screen() {
     var described by mutableStateOf<Pair<Item, HomeRow>?>(null)
     val list = LazyListState()
     val rows = HashMap<String, LazyListState>()
+
+    /** Titles one of whose marks is on its way to the server (see `HomeCardMenu`). */
+    val marking = HashSet<String>()
 }
 
 class LibraryScreen(val library: Item) : Screen() {

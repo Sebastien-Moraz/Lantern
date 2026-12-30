@@ -93,6 +93,7 @@ impl Browser {
         let target = Arc::new(item.clone());
         let hovered = target.clone();
         let titled = target.clone();
+        let marked = target.clone();
         let resume = if crate::prefs::resume() { item.resume_secs() } else { 0. };
         let group: SharedString = format!("{key}-{}", item.id).into();
         // "38 % · reste 1 h 59" if started, otherwise "S01E06 · Title" / year
@@ -116,6 +117,7 @@ impl Browser {
                     .children(cover(visible.then(|| self.picture(item, Shape::Thumb)).flatten(), 8.))
                     .child(hover_play(&group))
                     .children(image_progress(item.progress()))
+                    .when(self.stack.is_empty(), |d| d.child(self.card_menu_button(marked, key, &group, cx)))
                     // hover outline (drawn on top of the image)
                     .child(
                         div()
@@ -175,6 +177,7 @@ impl Browser {
     ) -> Stateful<Div> {
         let target = Arc::new(item.clone());
         let hovered = target.clone();
+        let marked = target.clone();
         let group: SharedString = format!("{key}-{}", item.id).into();
         let image = visible.then(|| self.picture(item, Shape::Poster)).flatten();
         let unplayed = item.user_data.as_ref().and_then(|u| u.unplayed_item_count).filter(|n| *n > 0);
@@ -221,6 +224,7 @@ impl Browser {
                     .when(unplayed.is_none() && item.played(), |d| {
                         d.child(div().absolute().top(px(8.)).right(px(8.)).child(seen_badge()))
                     })
+                    .when(self.stack.is_empty(), |d| d.child(self.card_menu_button(marked, key, &group, cx)))
                     .child(
                         div()
                             .absolute()
@@ -275,10 +279,15 @@ impl Browser {
                 // (the first one always is: it gives the row its height)
                 if n > 0 && !shown(n) {
                     div().flex_none().w(px(pitch - GAP)).into_any_element()
-                } else if thumbs {
-                    self.thumb_card(i, key, THUMB_W, shown(n), cx).into_any_element()
                 } else {
-                    self.poster_card(i, key, POSTER_W, false, shown(n), cx).into_any_element()
+                    let card = if thumbs {
+                        self.thumb_card(i, key, THUMB_W, shown(n), cx)
+                    } else {
+                        self.poster_card(i, key, POSTER_W, false, shown(n), cx)
+                    };
+                    // (on the home only)
+                    let card = if self.stack.is_empty() { self.with_card_menu(card, i, key, cx) } else { card };
+                    card.into_any_element()
                 }
             })
             .collect();

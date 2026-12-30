@@ -162,14 +162,23 @@ fun Home(screen: HomeScreen) {
     // changes when the cards may take the focus again (see `screenFocus`): not while it is in
     // the navigation, a page refreshed behind it must not take it away
     var focusTurn by remember { mutableIntStateOf(0) }
+    var cardMenu by remember { mutableStateOf<CardMenu?>(null) }
+    fun closeMenu(menu: CardMenu) {
+        // the focus goes back to the card, or to the one beside it if it is gone
+        screen.focusKey = screen.data?.let { cardAfter(menu.data, it, menu.row.key, menu.item.id) }
+        screen.restoring = true
+        cardMenu = null
+        focusTurn++
+    }
 
     fun show(data: HomeData) {
         if (data != screen.data) {
             // the focused card may be gone (item finished): the first card takes over
             val keys = data.rows.flatMap { r -> r.items.map { "${r.key}|${it.id}" } } + data.views.map { "lib|${it.id}" }
             if (screen.focusKey !in keys) screen.focusKey = null
-            screen.data = data
-            if (!navFocused) focusTurn++
+            screen.put(data)
+            // (an open menu keeps the focus, and gives it back once closed)
+            if (!navFocused && cardMenu == null) focusTurn++
         }
         screen.error = null
         App.views = data.views
@@ -179,10 +188,6 @@ fun Home(screen: HomeScreen) {
                 data.views.firstOrNull { it.id == App.prefs.lastLibraryId }?.let { App.navigate(LibraryScreen(it)) }
             }
         }
-        // (the described card follows the news: progress, watched mark)
-        screen.described = screen.described?.let { (item, row) ->
-            data.rows.firstOrNull { it.key == row.key }?.let { r -> r.items.firstOrNull { it.id == item.id }?.let { it to r } }
-        } ?: screen.described
         // (nothing described yet: the first card)
         if (screen.described == null) screen.described = data.rows.firstOrNull()?.let { r -> r.items.firstOrNull()?.let { it to r } }
     }
@@ -258,7 +263,7 @@ fun Home(screen: HomeScreen) {
                     itemsIndexed(data.rows, key = { _, r -> r.key }) { index, row ->
                         // across: the row moves only once the card reaches an edge
                         MinimalScroll(top = PAGE_X, bottom = EDGE) {
-                            CardRow(screen, focusTurn, row, default = index == 0) { item -> focused = item to row }
+                            CardRow(screen, focusTurn, row, default = index == 0, onMenu = { cardMenu = CardMenu(it, row, data) }) { item -> focused = item to row }
                         }
                     }
                 }
@@ -267,6 +272,7 @@ fun Home(screen: HomeScreen) {
         Box(Modifier.onFocusChanged { navFocused = it.hasFocus }) {
             SideNav(NavPlace.Home, nav)
         }
+        cardMenu?.let { menu -> HomeCardMenu(screen, menu, onClose = { closeMenu(menu) }) }
     }
 }
 
@@ -374,7 +380,7 @@ private fun Hero(described: Pair<Item, HomeRow>?, modifier: Modifier) {
 }
 
 @Composable
-private fun CardRow(screen: HomeScreen, focusTurn: Int, row: HomeRow, default: Boolean, onFocus: (Item) -> Unit) {
+private fun CardRow(screen: HomeScreen, focusTurn: Int, row: HomeRow, default: Boolean, onMenu: (Item) -> Unit, onFocus: (Item) -> Unit) {
     Column(Modifier.padding(bottom = 20.dp)) {
         SectionTitle(rowTitle(row), Modifier.padding(start = PAGE_X, bottom = 12.dp, top = 4.dp))
         val state = screen.rows.getOrPut(row.key) { LazyListState() }
@@ -390,9 +396,9 @@ private fun CardRow(screen: HomeScreen, focusTurn: Int, row: HomeRow, default: B
                     // started: "38 % · reste 24 min", otherwise "S01E06 · Titre" or the year
                     val title = if (item.kind == "Episode") item.seriesName ?: item.name else item.name
                     val sub = leftText(item) ?: cardSubtitle(item).ifEmpty { null }
-                    LandscapeCard(item, title, sub, focus, onFocus = { onFocus(item) }) { openItem(item, play = true) }
+                    LandscapeCard(item, title, sub, focus, onFocus = { onFocus(item) }, onMenu = { onMenu(item) }) { openItem(item, play = true) }
                 } else {
-                    PosterCard(item, focus, onFocus = { onFocus(item) }) { openItem(item) }
+                    PosterCard(item, focus, onFocus = { onFocus(item) }, onMenu = { onMenu(item) }) { openItem(item) }
                 }
             }
         }

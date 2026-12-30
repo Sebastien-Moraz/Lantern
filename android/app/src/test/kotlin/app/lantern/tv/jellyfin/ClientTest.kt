@@ -134,6 +134,16 @@ class ClientTest {
     }
 
     @Test
+    fun `the resume point is cleared without a watched mark`() = runBlocking {
+        answer("", 204)
+        client.clearResume("i")
+        val request = server.takeRequest()
+        assertEquals("POST /UserItems/i/UserData?userId=user1", "${request.method} ${request.target}")
+        assertEquals("""{"PlaybackPositionTicks":0,"Played":false}""", request.body!!.utf8())
+        assertTrue(client.memory.isEcho())
+    }
+
+    @Test
     fun `favorites are set and removed`() = runBlocking {
         for ((favorite, method) in listOf(true to "POST", false to "DELETE")) {
             answer("{}")

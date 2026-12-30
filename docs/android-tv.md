@@ -52,6 +52,8 @@ Move left from the first card to open the side navigation: **Home**, **Search**,
 
 The home page has **Continue Watching**, **Next up**, **Favorites** and **Recently added** rows. The top of the screen describes the focused card over its backdrop.
 
+Hold **OK** on a card (or press the **Menu** key) for its menu: play or resume, open its details, mark as watched or unwatched, add to or remove from favorites, and **Remove from Continue watching**, which forgets the resume point without marking the title as watched.
+
 **Libraries** show a grid of posters with:
 
 - **Sort by:** Name, Date added, Year, Rating, Runtime or Random, in either direction.

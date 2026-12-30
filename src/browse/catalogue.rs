@@ -394,8 +394,12 @@ impl Browser {
         }
     }
 
-    /// Closes the filters panel. Returns `false` if it was not open.
+    /// Closes what is open over the page: the menu of a card, or the filters panel. Returns
+    /// `false` if nothing was.
     pub fn close_filters(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.close_card_menu(cx) {
+            return true;
+        }
         let Some(Page::Library { filters_open, .. }) = self.stack.last_mut() else { return false };
         cx.notify();
         std::mem::take(filters_open)

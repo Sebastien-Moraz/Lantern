@@ -130,6 +130,7 @@ impl Browser {
 
     /// Plays the version `source` of `item` (its first one when `None`).
     pub(super) fn play_version(&mut self, item: Item, source: Option<String>, start: f64, cx: &mut Context<Self>) {
+        self.card_menu = None;
         // (what it reads is needed now: leaving the card must not stop it)
         self.warming = None;
         cx.emit(BrowseEvent::Play { item: Box::new(item), source, start });
@@ -146,6 +147,8 @@ impl Browser {
         // a downloaded title: recorded here first, the server may be out of reach
         let recorded = self.offline.record_played(&self.session, &id, played);
         self.show_offline_progress(cx);
+        let before = self.home.before(item);
+        self.home.mark_played(&id, played);
         cx.notify();
         let (offline, session) = (self.offline.clone(), self.session.clone());
         let (kept, marked) = (recorded.is_some(), id.clone());
@@ -167,10 +170,14 @@ impl Browser {
                 this.marking.remove(&marked);
                 this.news.changed_here(Instant::now());
                 // (a downloaded title keeps its mark here, sent later)
-                if let Err(e) = &r
-                    && !kept
-                {
-                    this.show_action_error(e.clone());
+                match &r {
+                    // (a refresh under way may have brought the old mark back)
+                    Ok(_) => this.home.mark_played(&marked, played),
+                    Err(_) if kept => {}
+                    Err(e) => {
+                        this.show_action_error(e.clone());
+                        this.home.restore(before);
+                    }
                 }
                 if let Ok(full) = r {
                     match this.stack.last_mut() {
@@ -200,23 +207,23 @@ impl Browser {
 
     /// Adds an item to the favorites, or removes it: shown at once, undone if the server
     /// refuses.
-    pub(super) fn set_favorite(&mut self, id: String, favorite: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_favorite(&mut self, item: &Item, favorite: bool, cx: &mut Context<Self>) {
         // one request at a time per item: two could reach the server in the wrong order
-        if !self.favoriting.insert(id.clone()) {
+        if !self.favoriting.insert(item.id.clone()) {
             return;
         }
-        self.show_favorite(&id, favorite);
+        self.show_favorite(item, favorite);
         cx.notify();
-        let item_id = id.clone();
+        let (item, item_id) = (item.clone(), item.id.clone());
         self.fetch(
             false,
             cx,
             move |c| c.set_favorite(&item_id, favorite),
             move |this, r, cx| {
-                this.favoriting.remove(&id);
+                this.favoriting.remove(&item.id);
                 this.news.changed_here(Instant::now());
                 // (also when it worked: a refresh under way may have brought the old mark back)
-                this.show_favorite(&id, if r.is_ok() { favorite } else { !favorite });
+                this.show_favorite(&item, if r.is_ok() { favorite } else { !favorite });
                 if r.is_ok() {
                     this.mark_grids_stale();
                     this.load_home_with(true, cx);
@@ -225,11 +232,12 @@ impl Browser {
         );
     }
 
-    /// Favorite mark of an item, on the pages open on it.
-    pub(super) fn show_favorite(&mut self, id: &str, favorite: bool) {
+    /// Favorite mark of an item, on the home and on the pages open on it.
+    pub(super) fn show_favorite(&mut self, marked: &Item, favorite: bool) {
+        self.home.mark_favorite(marked, favorite);
         for page in &mut self.stack {
             if let Page::Detail { item, .. } | Page::Series { series: item, .. } = page
-                && item.id == id
+                && item.id == marked.id
             {
                 item.user_data.get_or_insert_default().is_favorite = favorite;
             }

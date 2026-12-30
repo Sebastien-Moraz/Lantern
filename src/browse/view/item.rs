@@ -199,11 +199,11 @@ impl Browser {
     }
 
     fn favorite_button(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (id, favorite) = (item.id.clone(), item.favorite());
+        let (marked, favorite) = (item.clone(), item.favorite());
         let label =
             if favorite { tr("Retirer des favoris", "Remove from favorites") } else { tr("Favori", "Favorite") };
         button("favorite", Btn::Ghost, Some(Icon::Heart), label)
-            .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(id.clone(), !favorite, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(&marked, !favorite, cx)))
     }
 
     // ------------------------------------------------------------ film / episode

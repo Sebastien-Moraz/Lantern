@@ -690,6 +690,15 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
         change { call(if (played) "POST" else "DELETE", "/UserPlayedItems/$itemId", listOf("userId" to user)) }
     }
 
+    /** Forgets the resume point of a title, without marking it as watched: it leaves what is in progress. */
+    suspend fun clearResume(itemId: String) {
+        val body = buildJsonObject {
+            put("PlaybackPositionTicks", 0)
+            put("Played", false)
+        }
+        change { call("POST", "/UserItems/$itemId/UserData", listOf("userId" to user), body.toString()) }
+    }
+
     /** Adds an item to the user's favorites, or removes it. */
     suspend fun setFavorite(itemId: String, favorite: Boolean) {
         change { call(if (favorite) "POST" else "DELETE", "/UserFavoriteItems/$itemId", listOf("userId" to user)) }

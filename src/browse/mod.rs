@@ -8,6 +8,7 @@ mod catalogue;
 mod detail;
 mod groups;
 mod login;
+mod marks;
 mod navigation;
 mod offline;
 mod search;
@@ -365,6 +366,8 @@ pub struct Browser {
     images: ImageCache,
     /// Items (or picked versions) whose file has already been "warmed up" on the server (`warm`).
     warmed: HashMap<WarmKey, Instant>,
+    /// Menu open on a card of the home.
+    card_menu: Option<marks::CardMenu>,
     /// Items whose favorite mark is on its way to the server (`set_favorite`).
     favoriting: HashSet<String>,
     /// Items and seasons whose watched mark is on its way to the server.
@@ -573,6 +576,7 @@ impl Browser {
             groups: GroupsPage::default(),
             drag_over: false,
             warmed: Default::default(),
+            card_menu: None,
             favoriting: Default::default(),
             marking: Default::default(),
             action_error: None,
@@ -754,6 +758,7 @@ impl Browser {
         std::mem::take(&mut self.page_stop).store(true, Ordering::Relaxed);
         self.images.cancel_pending();
         self.action_error = None;
+        self.card_menu = None;
     }
 }
 

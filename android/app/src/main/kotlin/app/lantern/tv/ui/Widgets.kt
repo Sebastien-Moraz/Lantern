@@ -33,6 +33,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -255,6 +256,8 @@ fun Focusable(
     onFocus: () -> Unit = {},
     // (false: the content is already shaped, as card images are, see `CardImage`)
     clipContent: Boolean = true,
+    /** OK held down. */
+    onLongClick: (() -> Unit)? = null,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -273,7 +276,12 @@ fun Focusable(
             }
             .then(if (clipContent) Modifier.clip(shape) else Modifier)
             .then(if (focused) Modifier.border(2.dp, T1, shape) else Modifier)
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
+            .then(
+                remember { MutableInteractionSource() }.let { source ->
+                    if (onLongClick == null) Modifier.clickable(interactionSource = source, indication = null, onClick = onClick)
+                    else Modifier.combinedClickable(interactionSource = source, indication = null, onLongClick = onLongClick, onClick = onClick)
+                },
+            ),
         content = { content(focused) },
     )
 }
@@ -632,7 +640,14 @@ private fun wholeCard(onFocus: () -> Unit): Pair<Modifier, () -> Unit> {
     }
 }
 
-/** Portrait poster, its title and a second line (year). */
+/** The Menu key opens the menu of a card, as holding OK down on it does. */
+private fun Modifier.menuKey(onMenu: (() -> Unit)?): Modifier = if (onMenu == null) this else onPreviewKeyEvent {
+    if (it.key != Key.Menu) return@onPreviewKeyEvent false
+    if (it.type == KeyEventType.KeyDown && it.nativeKeyEvent.repeatCount == 0) onMenu()
+    true
+}
+
+/** Portrait poster, its title and a second line (year). `onMenu`: OK held down, or the Menu key. */
 @Composable
 fun PosterCard(
     item: Item,
@@ -640,6 +655,7 @@ fun PosterCard(
     width: Dp = POSTER_W,
     withKind: Boolean = false,
     onFocus: () -> Unit = {},
+    onMenu: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val (whole, focused) = wholeCard(onFocus)
@@ -649,8 +665,8 @@ fun PosterCard(
     val sub = remember(item, withKind) {
         if (series != null) listOfNotNull(item.episodeCode, item.name).joinToString(" · ") else cardSubtitle(item, withKind)
     }
-    Column(modifier.then(whole).width(width)) {
-        Focusable(onClick, Modifier.size(width, width * 1.5f), CARD_SHAPE, onFocus = focused, clipContent = false) {
+    Column(modifier.then(whole).menuKey(onMenu).width(width)) {
+        Focusable(onClick, Modifier.size(width, width * 1.5f), CARD_SHAPE, onFocus = focused, clipContent = false, onLongClick = onMenu) {
             CardImage(url)
             // no poster: the title in capitals (real posters already carry it)
             if (url == null) {
@@ -717,7 +733,7 @@ fun initials(name: String): String =
     name.split(' ').filter { it.isNotEmpty() }.let { w -> listOfNotNull(w.firstOrNull(), w.drop(1).lastOrNull()) }
         .joinToString("") { it.take(1).uppercase() }
 
-/** Landscape card (episode, item in progress): image, title, second line. */
+/** Landscape card (episode, item in progress): image, title, second line. `onMenu`: as for `PosterCard`. */
 @Composable
 fun LandscapeCard(
     item: Item,
@@ -725,12 +741,13 @@ fun LandscapeCard(
     subtitle: String?,
     modifier: Modifier = Modifier,
     onFocus: () -> Unit = {},
+    onMenu: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val (whole, focused) = wholeCard(onFocus)
     val url = remember(item) { App.client.landscapeUrl(item) }
-    Column(modifier.then(whole).width(LANDSCAPE_W)) {
-        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), CARD_SHAPE, onFocus = focused, clipContent = false) {
+    Column(modifier.then(whole).menuKey(onMenu).width(LANDSCAPE_W)) {
+        Focusable(onClick, Modifier.size(LANDSCAPE_W, LANDSCAPE_W * 9 / 16), CARD_SHAPE, onFocus = focused, clipContent = false, onLongClick = onMenu) {
             CardImage(url)
             CardBadge(item)
             CardProgress(item.progress.takeIf { item.kind != "Series" })

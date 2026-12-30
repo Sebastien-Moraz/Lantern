@@ -54,6 +54,15 @@ pub struct UserData {
     pub last_played_date: Option<String>,
 }
 
+impl UserData {
+    /// Back to the beginning, watched or not.
+    pub fn rewind(&mut self, played: bool) {
+        self.playback_position_ticks = 0;
+        self.played_percentage = None;
+        self.played = played;
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MediaStream {

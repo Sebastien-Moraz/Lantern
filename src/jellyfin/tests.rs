@@ -54,6 +54,37 @@ fn favorites_are_set_and_removed() {
 }
 
 #[test]
+fn the_resume_point_is_cleared_without_a_watched_mark() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let session = Session {
+        server: format!("http://{}", server.local_addr().unwrap()),
+        user_id: "user1".into(),
+        ..Default::default()
+    };
+    let received = std::thread::spawn(move || {
+        let mut stream = server.accept().unwrap().0;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = Vec::new();
+        // (the body is the end of the request: a single JSON object)
+        while !request.ends_with(b"}") {
+            let mut part = [0; 1024];
+            match stream.read(&mut part).unwrap() {
+                0 => break,
+                n => request.extend_from_slice(&part[..n]),
+            }
+        }
+        write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    Client::new(session).clear_resume("i").unwrap();
+    let request = received.join().unwrap();
+    assert!(request.starts_with("POST /UserItems/i/UserData?userId=user1 HTTP/1.1"), "{request}");
+    let body: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body, json!({ "PlaybackPositionTicks": 0, "Played": false }));
+}
+
+#[test]
 fn favorite_films_and_series_are_listed() {
     let body = r#"{"Items":[{"Id":"a","UserData":{"IsFavorite":true}},{"Id":"b"}]}"#;
     let (line, items) = request_line(body, |c| c.favorites(20));

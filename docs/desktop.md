@@ -39,6 +39,7 @@ The home page shows a banner for what you were watching (or what comes next), th
 
 - On the wide cards of **Continue Watching** and **Next up**, a click plays; a click on the title opens its page.
 - A click on a poster opens its page. Badges show the number of unwatched episodes, or a check for watched titles.
+- Right-click a card, or click its **···** button, to mark it as watched or unwatched, add it to or remove it from favorites, or **Remove from Continue Watching** (this forgets the resume point without marking the title as watched).
 - Changes made on other devices appear without reloading.
 
 Libraries include your Jellyfin collections and playlists. A playlist keeps its own order, without sorting or filters.

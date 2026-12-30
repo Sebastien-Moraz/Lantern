@@ -1,6 +1,7 @@
 //! Catalogue rendering ("Lantern" design): shell with sidebar navigation, and
 //! one page per file.
 
+mod card_menu;
 mod cards;
 mod home;
 mod item;
@@ -463,7 +464,11 @@ impl Render for Browser {
         )
         .absolute()
         .size_full();
-        root.child(self.sidebar(window, cx))
+        // (only the cards of the home have one)
+        let menu = if self.stack.is_empty() { self.card_menu_layer(cx) } else { None };
+        root.relative()
+            .child(self.sidebar(window, cx))
             .child(div().flex_1().min_w_0().h_full().relative().child(probe).child(page))
+            .children(menu)
     }
 }

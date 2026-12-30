@@ -189,6 +189,13 @@ impl Client {
         if played { self.post(&path, None) } else { self.delete(&path, tr("non vu", "unwatched")) }
     }
 
+    /// Forgets the resume point of a title, without marking it as watched: it leaves what is
+    /// in progress.
+    pub fn clear_resume(&self, item_id: &str) -> Result<()> {
+        let path = format!("/UserItems/{item_id}/UserData?userId={}", self.user());
+        self.post(&path, Some(&serde_json::json!({ "PlaybackPositionTicks": 0, "Played": false })))
+    }
+
     /// Adds an item to the user's favorites, or removes it.
     pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
         let path = format!("/UserFavoriteItems/{item_id}?userId={}", self.user());
