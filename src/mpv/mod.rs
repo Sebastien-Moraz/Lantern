@@ -327,6 +327,8 @@ impl Mpv {
             // cache always on (by default, only for network streams: a file
             // on a mounted network share would not benefit from it, nor from the back cache)
             ("cache", "yes"),
+            // mpv's default read buffer (128 KiB) throttles high-bitrate WAN streams over HTTPS
+            ("stream-buffer-size", "4MiB"),
             ("cache-secs", &CACHE_AHEAD_SECS.to_string()),
             ("demuxer-readahead-secs", &CACHE_AHEAD_SECS.to_string()),
             ("demuxer-max-bytes", CACHE_AHEAD_MAX),
@@ -1059,7 +1061,7 @@ mod tests {
             pairs(&[("tone-mapping", curve), ("target-peak", peak), ("hdr-compute-peak", compute)])
         };
         assert_eq!(hdr_options(Hdr::default(), true, &[]), expected("spline", "auto", "yes"));
-        assert_eq!(hdr_options(Hdr::default(), false, &[]), expected("bt.2446a", "auto", "yes"));
+        assert_eq!(hdr_options(Hdr::default(), false, &[]), expected("bt.2390", "auto", "yes"));
         for (tone_mapping, curve) in
             [(ToneMapping::Vibrant, "bt.2390"), (ToneMapping::Faithful, "hable"), (ToneMapping::Clip, "clip")]
         {
@@ -1075,7 +1077,7 @@ mod tests {
         let curve = |gpu_next, unknown| hdr_options(Hdr::default(), gpu_next, unknown)[0].1.clone();
         assert_eq!(curve(true, &["spline"]), "bt.2446a");
         assert_eq!(curve(true, &["spline", "bt.2446a"]), "hable");
-        assert_eq!(curve(false, &["bt.2446a"]), "hable");
+        assert_eq!(curve(false, &["bt.2390"]), "hable");
         let left = hdr_options(Hdr::default(), false, &["tone-mapping", "hdr-compute-peak"]);
         assert_eq!(left, pairs(&[("target-peak", "auto")]));
     }

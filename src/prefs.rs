@@ -247,11 +247,12 @@ impl ToneMapping {
 
     /// mpv's `tone-mapping` values, best first: an older mpv does not know them all.
     /// `gpu_next`: mpv renders with libplacebo, the only renderer with `spline` (the other
-    /// one, `vo=libmpv`, takes it and then draws with BT.2390).
+    /// one, `vo=libmpv`, takes `spline` and `bt.2446a` and then refuses them at render time,
+    /// so it gets BT.2390 directly).
     pub fn mpv_curves(self, gpu_next: bool) -> &'static [&'static str] {
         match self {
             ToneMapping::Auto if gpu_next => &["spline", "bt.2446a", "hable"],
-            ToneMapping::Auto => &["bt.2446a", "hable"],
+            ToneMapping::Auto => &["bt.2390", "hable"],
             ToneMapping::Vibrant => &["bt.2390", "hable"],
             ToneMapping::Faithful => &["hable"],
             ToneMapping::Clip => &["clip"],
