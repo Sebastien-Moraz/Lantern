@@ -63,6 +63,17 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.6.1" date="2026-12-30">
+      <url type="details">https://github.com/Sebastien-Moraz/Lantern/releases/tag/v0.6.1</url>
+      <description>
+        <ul>
+          <li>Configurable HDR-to-SDR tone-mapping on desktop</li>
+          <li>Home card quick actions (mark watched, favorite, clear from Continue Watching)</li>
+          <li>Lantern Handoff between desktop and Android TV</li>
+          <li>Remote SyncPlay WAN hardening and 4 MiB stream buffering</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-28">
       <url type="details">https://github.com/Sebastien-Moraz/Lantern/releases/tag/v0.6.0</url>
       <description>
