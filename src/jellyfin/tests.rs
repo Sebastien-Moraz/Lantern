@@ -61,7 +61,8 @@ fn a_playback_is_handed_off_with_all_it_needs() {
 
 #[test]
 fn the_devices_this_account_can_drive_are_asked_for() {
-    let body = r#"[{"Id":"s1","DeviceId":"tv","DeviceName":"Salon","Client":"Lantern","SupportsRemoteControl":true}]"#;
+    let body = r#"[{"Id":"s1","UserId":"user1","DeviceId":"tv","DeviceName":"Salon","Client":"Lantern","SupportsRemoteControl":true},
+        {"Id":"s2","UserId":"user2","DeviceId":"tv2","DeviceName":"Chambre","Client":"Lantern","SupportsRemoteControl":true}]"#;
     let (line, found) = request_line(body, |c| c.list_sessions());
     assert_eq!(line, "GET /Sessions?controllableByUserId=user1 HTTP/1.1");
     assert_eq!((found.len(), found[0].session_id.as_str(), found[0].is_lantern), (1, "s1", true));

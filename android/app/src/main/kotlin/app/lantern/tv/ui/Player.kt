@@ -663,7 +663,8 @@ fun Player(screen: PlayerScreen) {
                 return@launch
             }
             // (it plays all the same without its speed)
-            if (target.isLantern && speed != 1.0) runCatching { p.client.sendPlaybackRate(target.sessionId, speed) }
+            // (1× too: the other may be playing faster, or start so by default)
+            if (target.isLantern) runCatching { p.client.sendPlaybackRate(target.sessionId, speed) }
             App.say(tr("La lecture continue sur ${target.deviceName}", "Playback continues on ${target.deviceName}"))
             // (unless something else plays by now)
             if (mpv.alive && playback === p) leave()

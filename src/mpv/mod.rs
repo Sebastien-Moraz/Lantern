@@ -135,11 +135,11 @@ fn set_string_list(handle: Handle, name: &str, values: &[String]) -> Result<(), 
 }
 
 /// Gives mpv the HDR → SDR settings through `set`. Never fails: what this mpv does not
-/// know is logged and left as it is.
-fn apply_hdr(hdr: Hdr, mut set: impl FnMut(&str, &str) -> Result<(), String>) {
+/// know is logged and left as it is. `gpu_next`: see `ToneMapping::mpv_curves`.
+fn apply_hdr(hdr: Hdr, gpu_next: bool, mut set: impl FnMut(&str, &str) -> Result<(), String>) {
     let off = hdr.tone_mapping == ToneMapping::Off;
     let mut refused = None;
-    let applied = hdr.tone_mapping.mpv_curves().iter().any(|curve| match set("tone-mapping", curve) {
+    let applied = hdr.tone_mapping.mpv_curves(gpu_next).iter().any(|curve| match set("tone-mapping", curve) {
         Ok(()) => true,
         Err(e) => {
             refused = Some(e);
@@ -345,8 +345,6 @@ impl Mpv {
                 eprintln!("mpv: option ignored — {e}");
             }
         }
-        // (after the profile, which sets some of them)
-        apply_hdr(hdr, opt);
         // Windows, direct mode: mpv draws by itself (Direct3D 11) into a child window placed
         // under the interface, instead of handing us frames. PLAYER_RENDER=sw: software.
         #[cfg(windows)]
@@ -375,6 +373,12 @@ impl Mpv {
                 }
             }
         }
+        #[cfg(windows)]
+        let gpu_next = video_window.is_some();
+        #[cfg(not(windows))]
+        let gpu_next = false;
+        // (after the profile, which sets some of them)
+        apply_hdr(hdr, gpu_next, opt);
         #[cfg(windows)]
         {
             // media keys and the system's media overlay (title, play/pause, seek)
@@ -778,7 +782,12 @@ impl Mpv {
     pub fn set_tone_mapping(&self, hdr: Hdr) {
         let mut current = self.shared.hdr.lock().unwrap();
         if *current != hdr {
-            apply_hdr(hdr, |name, value| self.try_set_string(name, value));
+            // (not `direct`: on Linux, direct mode still renders with `vo=libmpv`)
+            #[cfg(windows)]
+            let gpu_next = self.shared.video_window.is_some();
+            #[cfg(not(windows))]
+            let gpu_next = false;
+            apply_hdr(hdr, gpu_next, |name, value| self.try_set_string(name, value));
             *current = hdr;
         }
     }
@@ -1027,9 +1036,9 @@ mod tests {
     }
 
     /// What `apply_hdr` sets on an mpv that refuses the values `unknown`.
-    fn hdr_options(hdr: Hdr, unknown: &[&str]) -> Vec<(String, String)> {
+    fn hdr_options(hdr: Hdr, gpu_next: bool, unknown: &[&str]) -> Vec<(String, String)> {
         let mut set = Vec::new();
-        apply_hdr(hdr, |name, value| {
+        apply_hdr(hdr, gpu_next, |name, value| {
             if unknown.contains(&name) || unknown.contains(&value) {
                 return Err(name.into());
             }
@@ -1049,23 +1058,25 @@ mod tests {
         let expected = |curve, peak, compute| {
             pairs(&[("tone-mapping", curve), ("target-peak", peak), ("hdr-compute-peak", compute)])
         };
-        assert_eq!(hdr_options(Hdr::default(), &[]), expected("spline", "auto", "yes"));
+        assert_eq!(hdr_options(Hdr::default(), true, &[]), expected("spline", "auto", "yes"));
+        assert_eq!(hdr_options(Hdr::default(), false, &[]), expected("bt.2446a", "auto", "yes"));
         for (tone_mapping, curve) in
             [(ToneMapping::Vibrant, "bt.2390"), (ToneMapping::Faithful, "hable"), (ToneMapping::Clip, "clip")]
         {
             let hdr = Hdr { tone_mapping, target_peak: TargetPeak::Nits203, compute_peak: false };
-            assert_eq!(hdr_options(hdr, &[]), expected(curve, "203", "no"));
+            assert_eq!(hdr_options(hdr, false, &[]), expected(curve, "203", "no"));
         }
         let off = Hdr { tone_mapping: ToneMapping::Off, target_peak: TargetPeak::Nits100, compute_peak: true };
-        assert_eq!(hdr_options(off, &[]), expected("auto", "auto", "auto"));
+        assert_eq!(hdr_options(off, false, &[]), expected("auto", "auto", "auto"));
     }
 
     #[test]
     fn an_older_mpv_gets_the_next_curve_and_the_other_options() {
-        let curve = |unknown| hdr_options(Hdr::default(), unknown)[0].1.clone();
-        assert_eq!(curve(&["spline"]), "bt.2446a");
-        assert_eq!(curve(&["spline", "bt.2446a"]), "hable");
-        let left = hdr_options(Hdr::default(), &["tone-mapping", "hdr-compute-peak"]);
+        let curve = |gpu_next, unknown| hdr_options(Hdr::default(), gpu_next, unknown)[0].1.clone();
+        assert_eq!(curve(true, &["spline"]), "bt.2446a");
+        assert_eq!(curve(true, &["spline", "bt.2446a"]), "hable");
+        assert_eq!(curve(false, &["bt.2446a"]), "hable");
+        let left = hdr_options(Hdr::default(), false, &["tone-mapping", "hdr-compute-peak"]);
         assert_eq!(left, pairs(&[("target-peak", "auto")]));
     }
 
@@ -1076,7 +1087,7 @@ mod tests {
             let hdr = Hdr { tone_mapping, ..Hdr::default() };
             mpv.set_tone_mapping(hdr);
             let set = mpv.get_string("tone-mapping").unwrap();
-            assert!(tone_mapping.mpv_curves().contains(&set.as_str()), "{tone_mapping:?}: {set}");
+            assert!(tone_mapping.mpv_curves(false).contains(&set.as_str()), "{tone_mapping:?}: {set}");
         }
     }
 

@@ -235,7 +235,7 @@ impl ToneMapping {
 
     pub fn description(self) -> &'static str {
         match self {
-            ToneMapping::Auto => tr("Courbe spline, équilibrée", "Spline curve, balanced"),
+            ToneMapping::Auto => tr("Courbe équilibrée", "Balanced curve"),
             ToneMapping::Vibrant => tr("Courbe BT.2390, image plus vive", "BT.2390 curve, punchier picture"),
             ToneMapping::Faithful => {
                 tr("Courbe Hable, garde les détails clairs et sombres", "Hable curve, keeps bright and dark details")
@@ -246,9 +246,12 @@ impl ToneMapping {
     }
 
     /// mpv's `tone-mapping` values, best first: an older mpv does not know them all.
-    pub fn mpv_curves(self) -> &'static [&'static str] {
+    /// `gpu_next`: mpv renders with libplacebo, the only renderer with `spline` (the other
+    /// one, `vo=libmpv`, takes it and then draws with BT.2390).
+    pub fn mpv_curves(self, gpu_next: bool) -> &'static [&'static str] {
         match self {
-            ToneMapping::Auto => &["spline", "bt.2446a", "hable"],
+            ToneMapping::Auto if gpu_next => &["spline", "bt.2446a", "hable"],
+            ToneMapping::Auto => &["bt.2446a", "hable"],
             ToneMapping::Vibrant => &["bt.2390", "hable"],
             ToneMapping::Faithful => &["hable"],
             ToneMapping::Clip => &["clip"],

@@ -12,12 +12,14 @@ class HandoffTest {
     fun `the other devices are listed with Lantern first`() {
         val sessions = JSON.decodeFromString<List<SessionInfo>>(
             """[
-            {"Id":"web","DeviceId":"d1","DeviceName":"Firefox","Client":"Jellyfin Web","SupportsRemoteControl":true},
-            {"Id":"me","DeviceId":"own","DeviceName":"TV","Client":"Lantern","SupportsRemoteControl":true},
-            {"Id":"dlna","DeviceId":"d2","DeviceName":"Old","Client":"Lantern","SupportsRemoteControl":false},
-            {"Id":"pc","DeviceId":"d3","DeviceName":"Bureau","Client":"Lantern","SupportsRemoteControl":true,"NowPlayingItem":{"Id":"x"}},
-            {"Id":"phone","DeviceId":"d4","DeviceName":null,"Client":"Jellyfin Android","SupportsRemoteControl":true},
-            {"Id":null,"DeviceId":"d5","Client":"Lantern","SupportsRemoteControl":true}]""",
+            {"Id":"web","UserId":"u1","DeviceId":"d1","DeviceName":"Firefox","Client":"Jellyfin Web","SupportsRemoteControl":true},
+            {"Id":"me","UserId":"u1","DeviceId":"own","DeviceName":"TV","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"dlna","UserId":"u1","DeviceId":"d2","DeviceName":"Old","Client":"Lantern","SupportsRemoteControl":false},
+            {"Id":"pc","UserId":"u1","DeviceId":"d3","DeviceName":"Bureau","Client":"Lantern","SupportsRemoteControl":true,"NowPlayingItem":{"Id":"x"}},
+            {"Id":"phone","UserId":"u1","DeviceId":"d4","DeviceName":null,"Client":"Jellyfin Android","SupportsRemoteControl":true},
+            {"Id":null,"UserId":"u1","DeviceId":"d5","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"other","UserId":"u2","DeviceId":"d6","DeviceName":"Chambre","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"nobody","DeviceId":"d7","Client":"Lantern","SupportsRemoteControl":true}]""",
         )
         assertEquals(
             listOf(
@@ -25,7 +27,7 @@ class HandoffTest {
                 RemoteSession("web", "Firefox", "Jellyfin Web", false),
                 RemoteSession("phone", "Jellyfin Android", "Jellyfin Android", false),
             ),
-            sessions.targets("own"),
+            sessions.targets("own", "u1"),
         )
     }
 

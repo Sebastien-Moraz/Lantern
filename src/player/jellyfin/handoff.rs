@@ -45,8 +45,8 @@ impl Player {
                 let id = &target.session_id;
                 client.send_play_command(id, &item, ticks, Some(&source), tracks.audio, tracks.subtitle)?;
                 // (it plays all the same without its speed)
+                // (1× too: the other may be playing faster, or start so by default)
                 if target.is_lantern
-                    && (speed - 1.).abs() > 1e-3
                     && let Err(e) = client.send_playback_rate(id, speed)
                 {
                     eprintln!("Jellyfin: {e}");

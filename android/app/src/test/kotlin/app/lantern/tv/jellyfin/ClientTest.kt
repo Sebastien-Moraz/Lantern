@@ -63,8 +63,9 @@ class ClientTest {
 
     @Test
     fun `the devices this account can drive are asked for`() = runBlocking {
-        answer("""[{"Id":"me","DeviceId":"device1","Client":"Lantern","SupportsRemoteControl":true},
-            {"Id":"s1","DeviceId":"pc","DeviceName":"Bureau","Client":"Lantern","SupportsRemoteControl":true}]""")
+        answer("""[{"Id":"me","UserId":"user1","DeviceId":"device1","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"s2","UserId":"user2","DeviceId":"tv2","DeviceName":"Chambre","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"s1","UserId":"user1","DeviceId":"pc","DeviceName":"Bureau","Client":"Lantern","SupportsRemoteControl":true}]""")
         assertEquals(listOf(RemoteSession("s1", "Bureau", "Lantern", true)), client.listSessions())
         val request = server.takeRequest()
         assertEquals("GET /Sessions?controllableByUserId=user1", "${request.method} ${request.target}")
@@ -88,6 +89,10 @@ class ClientTest {
         val rate = server.takeRequest()
         assertEquals("POST /Sessions/s1/Command", "${rate.method} ${rate.target}")
         assertEquals("""{"Name":"SendString","Arguments":{"String":"lantern:rate:1.5"}}""", rate.body!!.utf8())
+        // the normal speed is sent too
+        answer("", 204)
+        client.sendPlaybackRate("s1", 1.0)
+        assertEquals("""{"Name":"SendString","Arguments":{"String":"lantern:rate:1.0"}}""", server.takeRequest().body!!.utf8())
     }
 
     @Test

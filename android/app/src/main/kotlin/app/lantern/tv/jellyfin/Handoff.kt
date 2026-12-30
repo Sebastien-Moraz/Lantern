@@ -26,15 +26,19 @@ data class RemoteSession(val sessionId: String, val deviceName: String, val clie
 @Serializable
 internal data class SessionInfo(
     val id: String = "",
+    val userId: String = "",
     val deviceId: String = "",
     val deviceName: String = "",
     val client: String = "",
     val supportsRemoteControl: Boolean = false,
 )
 
-/** The sessions that can be driven from here, Lantern's first. `ownDevice`: this one. */
-internal fun List<SessionInfo>.targets(ownDevice: String): List<RemoteSession> =
-    filter { it.supportsRemoteControl && it.id.isNotEmpty() && it.deviceId != ownDevice }
+/**
+ * The sessions of `userId` that can be driven from here, Lantern's first. `ownDevice`: this one.
+ * (an administrator may drive anyone's: those of the others are left alone)
+ */
+internal fun List<SessionInfo>.targets(ownDevice: String, userId: String): List<RemoteSession> =
+    filter { it.userId == userId && it.supportsRemoteControl && it.id.isNotEmpty() && it.deviceId != ownDevice }
         .map { RemoteSession(it.id, it.deviceName.ifEmpty { it.client }, it.client, it.client.equals(CLIENT_NAME, ignoreCase = true)) }
         // (stable: the server's order is kept otherwise)
         .sortedByDescending { it.isLantern }

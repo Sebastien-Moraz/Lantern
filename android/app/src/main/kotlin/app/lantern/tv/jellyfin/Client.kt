@@ -931,9 +931,9 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
         call("POST", "/Sessions/Capabilities/Full", body = body.toString())
     }
 
-    /** The other devices this account can drive, Lantern's first. */
+    /** The other devices of this account that can be driven, Lantern's first. */
     suspend fun listSessions(): List<RemoteSession> =
-        get<List<SessionInfo>>("/Sessions", "controllableByUserId" to user).targets(session.deviceId)
+        get<List<SessionInfo>>("/Sessions", "controllableByUserId" to user).targets(session.deviceId, user)
 
     /** Makes the session `sessionId` play an item at once. `subtitleStreamIndex`: see `NO_SUBTITLE`. */
     suspend fun sendPlayCommand(

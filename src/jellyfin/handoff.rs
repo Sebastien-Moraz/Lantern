@@ -30,16 +30,19 @@ pub struct RemoteSession {
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct SessionInfo {
     id: Option<String>,
+    user_id: Option<String>,
     device_id: Option<String>,
     device_name: Option<String>,
     client: Option<String>,
     supports_remote_control: Option<bool>,
 }
 
-/// The sessions that can be driven from here, Lantern's first. `own_device`: this one.
-pub(super) fn targets(sessions: Vec<SessionInfo>, own_device: &str) -> Vec<RemoteSession> {
+/// The sessions of `user_id` that can be driven from here, Lantern's first. `own_device`: this
+/// one. (an administrator may drive anyone's: those of the others are left alone)
+pub(super) fn targets(sessions: Vec<SessionInfo>, own_device: &str, user_id: &str) -> Vec<RemoteSession> {
     let mut targets: Vec<_> = sessions
         .into_iter()
+        .filter(|s| s.user_id.as_deref() == Some(user_id))
         .filter(|s| s.supports_remote_control == Some(true) && s.device_id.as_deref() != Some(own_device))
         .filter_map(|s| {
             let client_name = s.client.unwrap_or_default();
@@ -69,10 +72,11 @@ pub(super) fn rate_body(rate: f64) -> serde_json::Value {
 }
 
 impl Client {
-    /// The other devices this account can drive, Lantern's first.
+    /// The other devices of this account that can be driven, Lantern's first.
     pub fn list_sessions(&self) -> Result<Vec<RemoteSession>> {
         let s = self.session();
-        Ok(targets(self.get_json("/Sessions", &[("controllableByUserId", &s.user_id)])?, &s.device_id))
+        let sessions = self.get_json("/Sessions", &[("controllableByUserId", &s.user_id)])?;
+        Ok(targets(sessions, &s.device_id, &s.user_id))
     }
 
     /// Makes the session `session_id` play an item at once. `subtitle_stream_index`: see
@@ -110,18 +114,20 @@ mod tests {
     #[test]
     fn the_other_devices_are_listed_with_lantern_first() {
         let sessions = r#"[
-            {"Id":"web","DeviceId":"d1","DeviceName":"Firefox","Client":"Jellyfin Web","SupportsRemoteControl":true},
-            {"Id":"me","DeviceId":"own","DeviceName":"PC","Client":"Lantern","SupportsRemoteControl":true},
-            {"Id":"dlna","DeviceId":"d2","DeviceName":"Old","Client":"Lantern","SupportsRemoteControl":false},
-            {"Id":"tv","DeviceId":"d3","DeviceName":"Salon","Client":"Lantern","SupportsRemoteControl":true,"NowPlayingItem":{"Id":"x"}},
-            {"Id":"phone","DeviceId":"d4","DeviceName":null,"Client":"Jellyfin Android","SupportsRemoteControl":true},
-            {"Id":null,"DeviceId":"d5","Client":"Lantern","SupportsRemoteControl":true}]"#;
-        let found = targets(serde_json::from_str(sessions).unwrap(), "own");
+            {"Id":"web","UserId":"u1","DeviceId":"d1","DeviceName":"Firefox","Client":"Jellyfin Web","SupportsRemoteControl":true},
+            {"Id":"me","UserId":"u1","DeviceId":"own","DeviceName":"PC","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"dlna","UserId":"u1","DeviceId":"d2","DeviceName":"Old","Client":"Lantern","SupportsRemoteControl":false},
+            {"Id":"tv","UserId":"u1","DeviceId":"d3","DeviceName":"Salon","Client":"Lantern","SupportsRemoteControl":true,"NowPlayingItem":{"Id":"x"}},
+            {"Id":"phone","UserId":"u1","DeviceId":"d4","DeviceName":null,"Client":"Jellyfin Android","SupportsRemoteControl":true},
+            {"Id":null,"UserId":"u1","DeviceId":"d5","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"other","UserId":"u2","DeviceId":"d6","DeviceName":"Chambre","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"nobody","DeviceId":"d7","Client":"Lantern","SupportsRemoteControl":true}]"#;
+        let found = targets(serde_json::from_str(sessions).unwrap(), "own", "u1");
         let shown: Vec<_> =
             found.iter().map(|t| (t.session_id.as_str(), t.device_name.as_str(), t.is_lantern)).collect();
         assert_eq!(shown, [("tv", "Salon", true), ("web", "Firefox", false), ("phone", "Jellyfin Android", false)]);
         assert_eq!(found[1].client_name, "Jellyfin Web");
-        assert!(targets(Vec::new(), "own").is_empty());
+        assert!(targets(Vec::new(), "own", "u1").is_empty());
     }
 
     #[test]
@@ -140,5 +146,7 @@ mod tests {
         let body = rate_body(1.25);
         assert_eq!(body, json!({ "Name": "SendString", "Arguments": { "String": "lantern:rate:1.25" } }));
         assert_eq!(parse_rate(body["Arguments"]["String"].as_str().unwrap()), Some(1.25));
+        // the normal speed is sent too
+        assert_eq!(parse_rate(rate_body(1.)["Arguments"]["String"].as_str().unwrap()), Some(1.));
     }
 }
