@@ -116,17 +116,21 @@ import app.lantern.tv.attempt
 import app.lantern.tv.ScreenHold
 import app.lantern.tv.catalogueChanged
 import app.lantern.tv.catalogueStale
+import app.lantern.tv.jellyfin.AskedTracks
 import app.lantern.tv.jellyfin.Carry
 import app.lantern.tv.jellyfin.Chapter
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
+import app.lantern.tv.jellyfin.JellyfinException
 import app.lantern.tv.jellyfin.MediaSegment
 import app.lantern.tv.jellyfin.MediaSource
 import app.lantern.tv.jellyfin.MediaStream
+import app.lantern.tv.jellyfin.NO_SUBTITLE
 import app.lantern.tv.jellyfin.PlaybackReport
 import app.lantern.tv.jellyfin.QUALITIES
 import app.lantern.tv.jellyfin.REACTIONS
 import app.lantern.tv.jellyfin.RemoteCommand
+import app.lantern.tv.jellyfin.RemoteSession
 import app.lantern.tv.jellyfin.Quality
 import app.lantern.tv.jellyfin.TICKS_PER_SEC
 import app.lantern.tv.jellyfin.Tracks
@@ -244,6 +248,16 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
         return Wish(a, s?.takeIf { !it.isImageSubtitle })
     }
 
+    /** The tracks being played (or about to be), for another device. */
+    fun tracksNow(tracks: List<Track>): AskedTracks {
+        // (until the stream is open, mpv knows nothing of its tracks)
+        val wish = wish
+        if (wish == null && tracks.isEmpty()) return AskedTracks()
+        val a = wish?.audio ?: currentAudio(tracks)
+        val s = if (wish != null) stream?.burned ?: wish.subtitle else currentSubtitle(tracks)
+        return AskedTracks(a?.index, s?.index ?: NO_SUBTITLE)
+    }
+
     /** Subtitle going with the audio track `a`, by the settings (see `Tracks.subtitle`). */
     fun subtitleFor(a: MediaStream): MediaStream? {
         val prefs = App.prefs
@@ -318,7 +332,10 @@ private class Playback(val client: Client, val item: Item, val source: MediaSour
 }
 
 /** The title asked of the player last, to try it again. */
-private class Asked(val itemId: String, val start: Double?, val sourceId: String?)
+private class Asked(val itemId: String, val start: Double?, val sourceId: String?, val tracks: AskedTracks)
+
+/** Devices the playback can go on on, or why they are not known. */
+private class Devices(val found: List<RemoteSession>, val error: String? = null)
 
 /** What the player is busy with, in the app's scope: it can outlive the page, or be given up. */
 private class Work {
@@ -345,10 +362,10 @@ private val AUTO_SKIPPED = setOf("Intro", "Recap")
 /** Subtitles with a style of their own (see `Mpv.drawSubtitles`). */
 private val STYLED = setOf("ass", "ssa")
 
-private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters, Group }
+private enum class Menu { Audio, Subtitles, Settings, Quality, Sound, Speed, Chapters, Group, Devices }
 
 /** Menus opened from "Réglages": back returns to it. */
-private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters, Menu.Group)
+private val SUBMENUS = setOf(Menu.Quality, Menu.Sound, Menu.Speed, Menu.Chapters, Menu.Group, Menu.Devices)
 
 /** Playback speeds on offer. */
 internal val SPEEDS = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
@@ -420,6 +437,9 @@ fun Player(screen: PlayerScreen) {
     // segments already skipped automatically: seeking back into one does not skip it again
     val autoSkipped = remember { mutableSetOf<Pair<String, Double>>() }
 
+    // devices of the "Continuer sur…" menu: `null` while they are looked for
+    var devices by remember { mutableStateOf<Devices?>(null) }
+
     var leaving by remember { mutableStateOf(false) }
 
     /** Ends a stream on the server: final position, and the transcoding if there is one. */
@@ -471,12 +491,20 @@ fun Player(screen: PlayerScreen) {
 
     /**
      * Opens an item (its version `sourceId`): its record (`known` if it is already there), the
-     * stream, and meanwhile the extras (segments, next episode).
+     * stream, and meanwhile the extras (segments, next episode). `tracks`: those to play it
+     * with, in place of the default ones.
      */
-    fun play(itemId: String, start: Double?, sourceId: String? = null, finished: Boolean = mpv.ended, known: Item? = null) {
+    fun play(
+        itemId: String,
+        start: Double?,
+        sourceId: String? = null,
+        finished: Boolean = mpv.ended,
+        known: Item? = null,
+        tracks: AskedTracks = AskedTracks(),
+    ) {
         work.opening?.cancel()
         work.extras?.cancel()
-        work.asked = Asked(itemId, start, sourceId)
+        work.asked = Asked(itemId, start, sourceId, tracks)
         work.stayPaused = false
         cutRetry.reset()
         error = null
@@ -502,8 +530,10 @@ fun Player(screen: PlayerScreen) {
                     launch { runCatching { p.segments = client.mediaSegments(timed) } }
                     if (item.kind == "Episode") launch { runCatching { p.next = client.nextEpisode(item) } }
                 }
-                val wish = p.defaults()
-                open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, wish.audio, null, wish)
+                val (audio, sub) = p.defaults().let { tracks.over(it.audio to it.subtitle, source) }
+                // (an image subtitle can only have been asked for: the server draws it)
+                val burn = sub?.takeIf { it.isImageSubtitle }
+                open(p, App.quality, start ?: if (App.prefs.resume) item.resumeSecs else 0.0, audio, burn, Wish(audio, sub.takeIf { burn == null }))
             }
         }
     }
@@ -512,8 +542,8 @@ fun Player(screen: PlayerScreen) {
     fun retry() {
         val p = playback
         val asked = work.asked ?: return
-        if (p?.stream != null) play(p.item.id, mpv.pos, p.source.id, finished = false, known = p.item)
-        else play(asked.itemId, asked.start, asked.sourceId, finished = false)
+        if (p?.stream != null) play(p.item.id, mpv.pos, p.source.id, finished = false, known = p.item, tracks = asked.tracks)
+        else play(asked.itemId, asked.start, asked.sourceId, finished = false, tracks = asked.tracks)
     }
 
     /**
@@ -613,6 +643,33 @@ fun Player(screen: PlayerScreen) {
         }
     }
 
+    /**
+     * Goes on with the playback on another device: paused here, and closed once the server has
+     * passed it on (left open, its reports would put the resume point back to where it stands here).
+     */
+    fun handOff(target: RemoteSession) {
+        val p = playback ?: return
+        val pos = seekTarget ?: if (p.stream != null) mpv.pos else p.opensAt
+        val tracks = p.tracksNow(mpv.tracks)
+        val speed = mpv.speed
+        pause(true)
+        notice = tr("Envoi vers ${target.deviceName}…", "Sending to ${target.deviceName}…")
+        App.scope.launch {
+            if (p.stream != null) runCatching { p.client.reportProgress(p.report(mpv)) }
+            try {
+                p.client.sendPlayCommand(target.sessionId, p.item.id, toTicks(pos), p.source.id, tracks.audio, tracks.subtitle)
+            } catch (e: JellyfinException) {
+                notice = tr("Envoi impossible : ${e.message}", "Could not send: ${e.message}")
+                return@launch
+            }
+            // (it plays all the same without its speed)
+            if (target.isLantern && speed != 1.0) runCatching { p.client.sendPlaybackRate(target.sessionId, speed) }
+            App.say(tr("La lecture continue sur ${target.deviceName}", "Playback continues on ${target.deviceName}"))
+            // (unless something else plays by now)
+            if (mpv.alive && playback === p) leave()
+        }
+    }
+
     /** A command that does not come from the remote: another Jellyfin client, or the system. */
     fun obey(command: RemoteCommand) {
         if (leaving) return
@@ -655,8 +712,26 @@ fun Player(screen: PlayerScreen) {
         mpv.applySound(App.sound, formats)
         // (once: the next episodes keep the speed chosen in the menu)
         // (a group plays at the normal speed)
-        if (group == null) mpv.setSpeed(App.prefs.speed)
-        play(screen.itemId, screen.start, screen.sourceId, known = screen.item)
+        if (group == null) mpv.setSpeed(screen.rate?.value ?: App.prefs.speed)
+        play(screen.itemId, screen.start, screen.sourceId, known = screen.item, tracks = screen.tracks)
+    }
+
+    // another device hands its playback off with its speed, or changes it
+    LaunchedEffect(screen.rate) {
+        val rate = screen.rate ?: return@LaunchedEffect
+        if (group == null) mpv.setSpeed(rate.value)
+    }
+
+    // the devices the playback can go on on, looked for each time their menu opens
+    LaunchedEffect(menu == Menu.Devices) {
+        devices = null
+        if (menu != Menu.Devices) return@LaunchedEffect
+        val client = playback?.client ?: return@LaunchedEffect
+        devices = try {
+            Devices(client.listSessions())
+        } catch (e: JellyfinException) {
+            Devices(emptyList(), e.message)
+        }
     }
 
     if (group != null) {
@@ -1291,6 +1366,10 @@ fun Player(screen: PlayerScreen) {
                     App.sync?.group?.let { g ->
                         Choice("SyncPlay", false, groupBadge(g), opens = true, id = Menu.Group) { menu = Menu.Group }
                     },
+                    // (a group has its own way to share a playback)
+                    if (App.sync != null) null else Choice(tr("Continuer sur…", "Continue on…"), false, opens = true, id = Menu.Devices) {
+                        menu = Menu.Devices
+                    },
                     Choice(tr("Qualité", "Quality"), false, quality?.label ?: tr("Originale · ${current.source.resolutionLabel.orEmpty()}", "Original · ${current.source.resolutionLabel.orEmpty()}"), opens = true, id = Menu.Quality) {
                         menu = Menu.Quality
                     },
@@ -1320,6 +1399,14 @@ fun Player(screen: PlayerScreen) {
                     Choice(tr("Rester dans le groupe", "Stay in the group"), true, App.sync?.group?.participants?.joinToString(", ")) {},
                     Choice(tr("Quitter le groupe", "Leave the group"), false) { App.leaveGroup() },
                 )
+                Menu.Devices -> tr("Continuer sur…", "Continue on…") to devices.let { d ->
+                    when {
+                        d == null -> listOf(Choice(tr("Recherche des appareils…", "Looking for devices…"), false, stays = true) {})
+                        d.error != null -> listOf(Choice(d.error, false, stays = true) {})
+                        d.found.isEmpty() -> listOf(Choice(tr("Aucun autre appareil Lantern ouvert", "No other open device found"), false, stays = true) {})
+                        else -> d.found.map { Choice(it.deviceName, false, it.clientName) { handOff(it) } }
+                    }
+                }
                 Menu.Speed -> tr("Vitesse", "Speed") to SPEEDS.map { s ->
                     Choice(fmtSpeed(s), s == mpv.speed) { mpv.setSpeed(s) }
                 }
@@ -1335,7 +1422,8 @@ fun Player(screen: PlayerScreen) {
                     }
                 }
             }
-            key(open) {
+            // (the devices, once found, take the focus as a new menu does)
+            key(open, devices) {
                 ChoiceMenu(title, choices, wide = open == Menu.Sound || open == Menu.Settings, focusOn = menuLeft.takeIf { open == Menu.Settings }) {
                     menu = null
                     wantButtons = true

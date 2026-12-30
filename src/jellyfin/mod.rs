@@ -11,6 +11,7 @@ pub mod blurhash;
 mod catalogue;
 pub mod discovery;
 mod download;
+mod handoff;
 pub mod hls;
 mod http;
 pub mod images;
@@ -30,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use library::Known;
 
+pub use handoff::{NO_SUBTITLE, RemoteSession};
 pub use http::{is_forbidden, is_unauthorized};
 pub use images::ImageCache;
 pub use library::has_resolution_filter;

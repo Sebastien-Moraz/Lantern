@@ -9,6 +9,7 @@
 //! thread, connects again after a cut, and only raises flags and queues commands, both read by
 //! the interface.
 
+use super::handoff::parse_rate;
 use super::syncplay::SyncPlaySocialEvent;
 use super::{Client, Session, SyncPlayCommand, SyncPlayGroupUpdate, TICKS_PER_SEC};
 use std::io::{ErrorKind, Read, Write};
@@ -52,11 +53,17 @@ pub enum RemoteCommand {
     /// Position in seconds.
     Seek(f64),
     NextTrack,
-    /// Plays an item of the server from `start_secs`.
+    /// Plays an item of the server from `start_secs`: its version `media_source_id`, with these
+    /// tracks (Jellyfin indices, `NO_SUBTITLE` for none). What is not given is chosen here.
     Play {
         item_id: String,
         start_secs: f64,
+        media_source_id: Option<String>,
+        audio_stream_index: Option<i32>,
+        subtitle_stream_index: Option<i32>,
     },
+    /// Playback speed, sent by another Lantern along with `Play`.
+    SetPlaybackRate(f64),
     /// Command for every player of the SyncPlay group.
     SyncPlay(SyncPlayCommand),
     /// News of the SyncPlay group.
@@ -367,18 +374,25 @@ fn remote_command(kind: &str, data: &serde_json::Value) -> Option<RemoteCommand>
             let ids = data["ItemIds"].as_array()?;
             // a list may be sent whole, with the place to start from
             let index = data["StartIndex"].as_u64().unwrap_or(0) as usize;
+            let stream = |name: &str| data[name].as_i64().and_then(|i| i32::try_from(i).ok());
             Some(RemoteCommand::Play {
                 item_id: ids.get(index).or(ids.first())?.as_str()?.to_string(),
                 // (clients leave the position out to play from the beginning)
                 start_secs: secs("StartPositionTicks").unwrap_or(0.),
+                media_source_id: data["MediaSourceId"].as_str().filter(|id| !id.is_empty()).map(Into::into),
+                audio_stream_index: stream("AudioStreamIndex"),
+                subtitle_stream_index: stream("SubtitleStreamIndex"),
             })
         }
         // (one this version does not know is left out)
         "SyncPlayCommand" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlay),
         "SyncPlayGroupUpdate" => serde_json::from_value(data.clone()).ok().map(RemoteCommand::SyncPlayUpdate),
-        // (the text typed on another client is not followed, only the messages of the plugin)
+        // (the text typed on another client is not followed, only the messages of the plugin
+        // and of other Lanterns)
         "GeneralCommand" if data["Name"] == "SendString" => {
-            SyncPlaySocialEvent::parse(data["Arguments"]["String"].as_str()?).map(RemoteCommand::SyncPlaySocial)
+            let text = data["Arguments"]["String"].as_str()?;
+            let rate = || parse_rate(text).map(RemoteCommand::SetPlaybackRate);
+            SyncPlaySocialEvent::parse(text).map(RemoteCommand::SyncPlaySocial).or_else(rate)
         }
         _ => None,
     }
@@ -743,7 +757,15 @@ mod tests {
 
     #[test]
     fn play_command() {
-        let play = |id: &str, start_secs| [RemoteCommand::Play { item_id: id.into(), start_secs }];
+        let play = |id: &str, start_secs| {
+            [RemoteCommand::Play {
+                item_id: id.into(),
+                start_secs,
+                media_source_id: None,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+            }]
+        };
         assert_eq!(
             commands(
                 r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":["a","b"],"StartPositionTicks":600000000}}"#
@@ -756,6 +778,47 @@ mod tests {
         );
         assert_eq!(commands(r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":[]}}"#), []);
         assert_eq!(commands(r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayLast","ItemIds":["a"]}}"#), []);
+        // what the server leaves out may also be null
+        assert_eq!(
+            commands(
+                r#"{"MessageType":"Play","Data":{"PlayCommand":"PlayNow","ItemIds":["a"],"MediaSourceId":null,
+                "AudioStreamIndex":null,"SubtitleStreamIndex":null}}"#
+            ),
+            play("a", 0.)
+        );
+    }
+
+    #[test]
+    fn play_command_with_a_version_and_its_tracks() {
+        let play = |subtitle: i32| {
+            commands(&format!(
+                r#"{{"MessageType":"Play","Data":{{"PlayCommand":"PlayNow","ItemIds":["a"],"StartPositionTicks":905000000,
+                "MediaSourceId":"v2","AudioStreamIndex":2,"SubtitleStreamIndex":{subtitle}}}}}"#
+            ))
+        };
+        for subtitle in [4, crate::jellyfin::NO_SUBTITLE] {
+            let expected = RemoteCommand::Play {
+                item_id: "a".into(),
+                start_secs: 90.5,
+                media_source_id: Some("v2".into()),
+                audio_stream_index: Some(2),
+                subtitle_stream_index: Some(subtitle),
+            };
+            assert_eq!(play(subtitle), [expected]);
+        }
+    }
+
+    #[test]
+    fn playback_rate_command() {
+        let send = |name: &str, text: &str| {
+            commands(&format!(
+                r#"{{"MessageType":"GeneralCommand","Data":{{"Name":"{name}","Arguments":{{"String":"{text}"}}}}}}"#
+            ))
+        };
+        assert_eq!(send("SendString", "lantern:rate:1.5"), [RemoteCommand::SetPlaybackRate(1.5)]);
+        assert_eq!(send("SendString", "lantern:rate:50"), [RemoteCommand::SetPlaybackRate(2.)]);
+        assert_eq!(send("SendString", "lantern:rate:NaN"), []);
+        assert_eq!(send("DisplayMessage", "lantern:rate:1.5"), []);
     }
 }
 

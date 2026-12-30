@@ -185,6 +185,28 @@ pub struct Pick {
     pub subtitle: Option<i32>,
 }
 
+/// Tracks asked for by another device (Jellyfin indices; negative: none).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Asked {
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
+}
+
+impl Asked {
+    /// These tracks, those of `pick` for what is not asked for or not in `source`.
+    pub fn over(self, pick: Pick, source: &MediaSource) -> Pick {
+        let has = |kind: &str, index: i32| source.media_streams.iter().any(|s| s.kind == kind && s.index == index);
+        Pick {
+            audio: self.audio.filter(|i| has("Audio", *i)).or(pick.audio),
+            subtitle: match self.subtitle {
+                Some(i) if i < 0 => None,
+                Some(i) if has("Subtitle", i) => Some(i),
+                _ => pick.subtitle,
+            },
+        }
+    }
+}
+
 /// Chooses the tracks of `source`. `avoid_image`: the stream is transcoded, image
 /// subtitles have to be burned in (a text subtitle of the same kind is preferred).
 pub fn pick(source: &MediaSource, audio: AudioLang, subs: SubPref, carry: Option<&Carry>, avoid_image: bool) -> Pick {
@@ -409,6 +431,27 @@ mod tests {
         // nothing full in the language heard: no subtitles in another one
         let s = src(vec![st("Audio", 1, Some("spa"), None), st("Subtitle", 4, Some("fra"), None)]);
         assert_eq!(pick(&s, AudioLang::Spanish, subs(SubMode::Full, AudioLang::Spanish), None, false).subtitle, None);
+    }
+
+    #[test]
+    fn the_tracks_asked_for_take_the_place_of_the_default_ones() {
+        let s = src(vec![
+            st("Audio", 1, Some("fra"), None),
+            st("Audio", 2, Some("jpn"), None),
+            st("Subtitle", 3, Some("fra"), None),
+            st("Subtitle", 4, Some("eng"), None),
+        ]);
+        let default = Pick { audio: Some(1), subtitle: Some(3) };
+        let over = |audio, subtitle| {
+            let p = Asked { audio, subtitle }.over(default, &s);
+            (p.audio, p.subtitle)
+        };
+        assert_eq!(over(None, None), (Some(1), Some(3)));
+        assert_eq!(over(Some(2), Some(4)), (Some(2), Some(4)));
+        assert_eq!(over(Some(2), Some(-1)), (Some(2), None));
+        // not in this file, or of another kind
+        assert_eq!(over(Some(9), Some(9)), (Some(1), Some(3)));
+        assert_eq!(over(Some(3), Some(2)), (Some(1), Some(3)));
     }
 
     #[test]

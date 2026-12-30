@@ -60,6 +60,11 @@ impl Player {
             }
         }
 
+        self.report_progress(false);
+    }
+
+    /// Notes the position, and sends it to the server when it is time to (or `now`).
+    pub(super) fn report_progress(&mut self, now: bool) {
         let (paused, muted, volume, pos, idle) =
             (self.st.paused, self.st.muted, self.st.volume, self.st.pos, self.st.idle);
         let Some(j) = &mut self.jellyfin else { return };
@@ -69,7 +74,7 @@ impl Player {
         if pos > 0. && !j.position_frozen && j.position_known(&self.st) {
             j.last_pos = pos;
         }
-        if j.last_report.elapsed() < REPORT_EVERY && paused == j.report.is_paused {
+        if !now && j.last_report.elapsed() < REPORT_EVERY && paused == j.report.is_paused {
             return;
         }
         j.last_report = Instant::now();

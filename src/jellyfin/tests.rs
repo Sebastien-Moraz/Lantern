@@ -46,6 +46,28 @@ fn the_download_permission_is_read_and_denied_when_absent() {
 }
 
 #[test]
+fn a_playback_is_handed_off_with_all_it_needs() {
+    let (line, _) = request_line("", |c| c.send_play_command("s1", "film", 905_000_000, Some("v2"), Some(2), Some(-1)));
+    assert_eq!(
+        line,
+        "POST /Sessions/s1/Playing?PlayCommand=PlayNow&ItemIds=film&StartPositionTicks=905000000\
+         &MediaSourceId=v2&AudioStreamIndex=2&SubtitleStreamIndex=-1 HTTP/1.1"
+    );
+    let (line, _) = request_line("", |c| c.send_play_command("s1", "film", -5, None, None, None));
+    assert_eq!(line, "POST /Sessions/s1/Playing?PlayCommand=PlayNow&ItemIds=film&StartPositionTicks=0 HTTP/1.1");
+    let (line, _) = request_line("", |c| c.send_playback_rate("s1", 1.5));
+    assert_eq!(line, "POST /Sessions/s1/Command HTTP/1.1");
+}
+
+#[test]
+fn the_devices_this_account_can_drive_are_asked_for() {
+    let body = r#"[{"Id":"s1","DeviceId":"tv","DeviceName":"Salon","Client":"Lantern","SupportsRemoteControl":true}]"#;
+    let (line, found) = request_line(body, |c| c.list_sessions());
+    assert_eq!(line, "GET /Sessions?controllableByUserId=user1 HTTP/1.1");
+    assert_eq!((found.len(), found[0].session_id.as_str(), found[0].is_lantern), (1, "s1", true));
+}
+
+#[test]
 fn favorites_are_set_and_removed() {
     let (line, _) = request_line("{}", |c| c.set_favorite("i", true));
     assert_eq!(line, "POST /UserFavoriteItems/i?userId=user1 HTTP/1.1");

@@ -149,6 +149,16 @@ impl Client {
         Self::check(&mut resp, path)
     }
 
+    /// POST whose parameters are all in the address, with no response expected.
+    pub(super) fn post_query(&self, path: &str, query: &[(&str, String)]) -> Result<()> {
+        let mut req = self.0.agent.post(self.url(path)).header("Authorization", self.auth_header());
+        for (k, v) in query {
+            req = req.query(*k, v);
+        }
+        let mut resp = req.send_empty().map_err(|e| trf!("{path} : {e}", "{path}: {e}"))?;
+        Self::check(&mut resp, path)
+    }
+
     /// DELETE with no response expected; `what` names it in an error.
     pub(super) fn delete(&self, path: &str, what: &str) -> Result<()> {
         let req = self.0.agent.delete(self.url(path)).header("Authorization", self.auth_header());

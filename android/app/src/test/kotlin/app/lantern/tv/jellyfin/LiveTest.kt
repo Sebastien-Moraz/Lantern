@@ -36,6 +36,33 @@ class LiveTest {
     }
 
     @Test
+    fun `play takes the version and the tracks asked for`() {
+        fun handoff(subtitle: Int) = play(
+            """"PlayCommand":"PlayNow","ItemIds":["a"],"StartPositionTicks":905000000,"MediaSourceId":"v2",""" +
+                """"AudioStreamIndex":2,"SubtitleStreamIndex":$subtitle""",
+        )
+        for (subtitle in listOf(4, NO_SUBTITLE)) {
+            assertEquals(RemoteCommand.Play("a", 90.5, "v2", AskedTracks(2, subtitle)), handoff(subtitle))
+        }
+        // what the server leaves out may also be null
+        assertEquals(
+            RemoteCommand.Play("a", 0.0),
+            play(""""PlayCommand":"PlayNow","ItemIds":["a"],"MediaSourceId":null,"AudioStreamIndex":null,"SubtitleStreamIndex":null"""),
+        )
+    }
+
+    @Test
+    fun `another Lantern sets the speed`() {
+        fun send(name: String, text: String) =
+            command("""{"MessageType":"GeneralCommand","Data":{"Name":"$name","Arguments":{"String":"$text"}}}""")
+        assertEquals(RemoteCommand.SetPlaybackRate(1.5), send("SendString", "lantern:rate:1.5"))
+        assertEquals(RemoteCommand.SetPlaybackRate(2.0), send("SendString", "lantern:rate:50"))
+        for (text in listOf("lantern:rate:NaN", "lantern:rate:", "hello", "lantern:syncplay:{}")) assertNull(send("SendString", text))
+        assertNull(send("DisplayMessage", "lantern:rate:1.5"))
+        assertNull(command("""{"MessageType":"GeneralCommand","Data":{"Name":"SendString"}}"""))
+    }
+
+    @Test
     fun `other messages give no command`() {
         assertNull(playstate(""""Command":"Seek","SeekPositionTicks":null"""))
         assertNull(playstate(""""Command":"Rewind""""))

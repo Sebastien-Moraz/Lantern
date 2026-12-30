@@ -7,6 +7,7 @@
 //! there (see `jellyfin::hls`): the remaining delay is the time it needs to start; the last
 //! frame stays on screen meanwhile.
 
+mod handoff;
 mod playback;
 mod reporting;
 mod streams;
@@ -20,9 +21,10 @@ use super::up_next::{self, UpNext};
 use super::*;
 use crate::i18n::tr;
 use crate::jellyfin::hls::Relay;
-use crate::jellyfin::tracks::{self, Carry};
+use crate::jellyfin::tracks::{self, Asked, Carry};
 use crate::jellyfin::{
-    Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, PlaybackReport, Quality, TICKS_PER_SEC,
+    Client, FALLBACK_QUALITY, Item, MediaSegment, MediaSource, MediaStream, NO_SUBTITLE, PlaybackReport, Quality,
+    TICKS_PER_SEC,
 };
 use crate::mpv::{PlayerState, Track};
 use crate::offline::{Download, Offline, subtitle_format};
@@ -105,6 +107,7 @@ struct OpeningKey {
     start: f64,
     quality: Option<Quality>,
     carry: Option<(String, Carry)>,
+    asked: Asked,
     local: bool,
 }
 
@@ -142,6 +145,7 @@ impl Opening {
         let p = crate::prefs::get();
         let carry = key.carry.filter(|(series, _)| full.series_id.as_ref() == Some(series)).map(|(_, c)| c);
         let pick = tracks::pick(&source, p.audio_lang, p.subtitles, carry.as_ref(), quality.is_some());
+        let pick = key.asked.over(pick, &source);
         let sub = pick.subtitle.map_or(SubChoice::Off, SubChoice::Track);
         let wanted = Wanted { quality, audio: pick.audio, sub };
         let mut stream = prepare(&c, &full, &source, local.as_ref(), wanted, key.start)?;
@@ -598,6 +602,11 @@ impl JellyfinPlayback {
         Wanted { quality: self.transcoded, audio: self.current_audio(tracks).or(post.audio), sub }
     }
 
+    /// The tracks being played (or about to be), for another device or another try.
+    pub(super) fn tracks_now(&self, tracks: &[Track]) -> Asked {
+        Asked { audio: self.wanted(tracks).audio, subtitle: Some(self.chosen_sub(tracks).unwrap_or(NO_SUBTITLE)) }
+    }
+
     /// Conversion by the server to try after mpv failed on the original file: once per
     /// playback, and never for a stream that is already transcoded.
     fn take_fallback(&mut self, tracks: &[Track]) -> Option<Wanted> {
@@ -808,6 +817,20 @@ mod tests {
         assert_eq!(j.chosen_sub(&[]), Some(3));
         assert_eq!(playback(None, None, SubChoice::Off).chosen_sub(&[sub_track(1, true)]), None);
         assert_eq!(playback(None, None, SubChoice::Auto).chosen_sub(&[sub_track(1, true)]), Some(2));
+    }
+
+    #[test]
+    fn the_tracks_handed_off_are_those_chosen() {
+        let now = |j: JellyfinPlayback, tracks: &[Track]| {
+            let t = j.tracks_now(tracks);
+            (t.audio, t.subtitle)
+        };
+        assert_eq!(now(playback(None, None, SubChoice::Off), &[]), (Some(1), Some(NO_SUBTITLE)));
+        // still loading
+        assert_eq!(now(playback(None, None, SubChoice::Track(3)), &[]), (Some(1), Some(3)));
+        assert_eq!(now(playback(Some(Q), Some(2), SubChoice::Track(2)), &[]), (Some(1), Some(2)));
+        // left to mpv
+        assert_eq!(now(playback(None, None, SubChoice::Auto), &[sub_track(1, true)]), (Some(1), Some(2)));
     }
 
     #[test]

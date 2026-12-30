@@ -15,21 +15,36 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.play_with_tracks(item, source_id, start, Asked::default(), window, cx);
+    }
+
+    /// `play_jellyfin`, with the tracks `asked` for (a group chooses its own).
+    pub(in crate::player) fn play_with_tracks(
+        &mut self,
+        item: Item,
+        source_id: Option<String>,
+        start: f64,
+        asked: Asked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.launch_for_group(&item, source_id.clone(), start, cx) {
-            self.open_jellyfin(item, source_id, start, window, cx);
+            self.open_jellyfin(item, source_id, start, asked, window, cx);
         }
     }
 
-    /// `play_jellyfin`, on this player only.
+    /// `play_with_tracks`, on this player only.
     pub(in crate::player) fn open_jellyfin(
         &mut self,
         item: Item,
         source_id: Option<String>,
         start: f64,
+        asked: Asked,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(opening) = self.opening(item.clone(), source_id.clone(), start, cx) else { return };
+        self.opening_rate = None;
+        let Some(opening) = self.opening(item.clone(), source_id.clone(), start, asked, cx) else { return };
         let client = opening.client.clone();
         // (prepared already, or almost, if its card was shown)
         let early = self.next_up.take().filter(|n| n.is(&opening)).map(|n| n.ready);
@@ -50,7 +65,7 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.prepare_render();
         }
-        let retry = Retry::Jellyfin(Box::new(item), source_id, start);
+        let retry = Retry::Jellyfin(Box::new(item), source_id, start, asked);
         cx.spawn_in(window, async move |this, cx| {
             let early = match early {
                 Some(ready) => ready.await.ok(),
@@ -88,6 +103,7 @@ impl Player {
         item: Item,
         source_id: Option<String>,
         start: f64,
+        asked: Asked,
         cx: &Context<Self>,
     ) -> Option<Opening> {
         let browser = self.browser.read(cx);
@@ -104,6 +120,7 @@ impl Player {
             start,
             quality: self.jellyfin_quality,
             carry: self.carry.clone(),
+            asked,
             local: local.is_some(),
         };
         Some(Opening { client, offline: browser.offline().clone(), item, local, key })
@@ -117,7 +134,7 @@ impl Player {
             return;
         }
         let start = start_of(&next);
-        let Some(opening) = self.opening(next, None, start, cx) else { return };
+        let Some(opening) = self.opening(next, None, start, Asked::default(), cx) else { return };
         if self.next_up.as_ref().is_some_and(|n| n.is(&opening)) {
             return; // the card shows again
         }
@@ -160,9 +177,17 @@ impl Player {
         self.ended_naturally = false;
         // (for a group: paused until everyone is ready)
         let grouped = self.opens_for_group();
+        if let Some(rate) = self.opening_rate.take().filter(|_| !grouped) {
+            m.set_f64("speed", rate);
+        }
         if let Err(e) = load_into(&m, &item, &stream, start, grouped) {
             self.error = Some(trf!("mpv : {e}", "mpv: {e}").into());
-            self.retry = Some(Retry::Jellyfin(Box::new(item), Some(source.id), start));
+            self.retry = Some(Retry::Jellyfin(
+                Box::new(item),
+                Some(source.id),
+                start,
+                Asked { audio: stream.pick.audio, subtitle: Some(stream.pick.subtitle.unwrap_or(NO_SUBTITLE)) },
+            ));
             self.lost_group();
             cx.notify();
             return;

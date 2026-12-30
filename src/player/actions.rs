@@ -108,10 +108,14 @@ impl Player {
     /// Command of another Jellyfin client (web, phone) driving this one.
     pub(super) fn remote_command(&mut self, command: &RemoteCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            RemoteCommand::Play { item_id, start_secs } => {
+            RemoteCommand::Play { item_id, start_secs, media_source_id, audio_stream_index, subtitle_stream_index } => {
                 let item = crate::jellyfin::Item { id: item_id.clone(), ..Default::default() };
-                self.play_jellyfin(item, None, *start_secs, window, cx);
+                let asked =
+                    crate::jellyfin::tracks::Asked { audio: *audio_stream_index, subtitle: *subtitle_stream_index };
+                self.play_with_tracks(item, media_source_id.clone(), *start_secs, asked, window, cx);
+                self.take_early_rate();
             }
+            RemoteCommand::SetPlaybackRate(rate) => self.remote_rate(*rate, cx),
             RemoteCommand::SyncPlay(c) => self.sync_command(c, window, cx),
             RemoteCommand::SyncPlayUpdate(u) => self.sync_update(u, window, cx),
             RemoteCommand::SyncPlaySocial(e) => self.sync_social(e, cx),
@@ -259,6 +263,9 @@ impl Player {
     /// Opens a submenu of the settings.
     pub(super) fn open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = menu;
+        if menu == Menu::Devices {
+            self.find_devices(cx);
+        }
         if menu == Menu::Chapters {
             // the list can be long: opened on the current chapter (after the title)
             let current = current_chapter(self.chapters(), self.st.pos).unwrap_or(0);

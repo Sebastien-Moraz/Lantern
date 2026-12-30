@@ -45,7 +45,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 
-private const val CLIENT_NAME = "Lantern"
+internal const val CLIENT_NAME = "Lantern"
 private val CLIENT_VERSION get() = app.lantern.tv.BuildConfig.VERSION_NAME
 
 /** Fields requested for lists (posters, progress): without the overviews. */
@@ -929,6 +929,35 @@ class Client(val session: Session, val memory: ClientMemory = ClientMemory()) {
             put("SupportsPersistentIdentifier", true)
         }
         call("POST", "/Sessions/Capabilities/Full", body = body.toString())
+    }
+
+    /** The other devices this account can drive, Lantern's first. */
+    suspend fun listSessions(): List<RemoteSession> =
+        get<List<SessionInfo>>("/Sessions", "controllableByUserId" to user).targets(session.deviceId)
+
+    /** Makes the session `sessionId` play an item at once. `subtitleStreamIndex`: see `NO_SUBTITLE`. */
+    suspend fun sendPlayCommand(
+        sessionId: String,
+        itemId: String,
+        startPositionTicks: Long,
+        mediaSourceId: String? = null,
+        audioStreamIndex: Int? = null,
+        subtitleStreamIndex: Int? = null,
+    ) {
+        val query = listOfNotNull(
+            "PlayCommand" to "PlayNow",
+            "ItemIds" to itemId,
+            "StartPositionTicks" to "${startPositionTicks.coerceAtLeast(0)}",
+            mediaSourceId?.let { "MediaSourceId" to it },
+            audioStreamIndex?.let { "AudioStreamIndex" to "$it" },
+            subtitleStreamIndex?.let { "SubtitleStreamIndex" to "$it" },
+        )
+        call("POST", "/Sessions/$sessionId/Playing", query)
+    }
+
+    /** Sets the playback speed of another Lantern. */
+    suspend fun sendPlaybackRate(sessionId: String, rate: Double) {
+        call("POST", "/Sessions/$sessionId/Command", body = rateBody(rate))
     }
 
     /** SyncPlay groups open on the server. */

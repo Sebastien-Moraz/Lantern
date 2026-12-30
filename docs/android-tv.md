@@ -11,6 +11,7 @@
 - [Subtitles and transcoding](#subtitles-and-transcoding)
 - [SyncPlay](#syncplay)
 - [Remote control from other devices](#remote-control-from-other-devices)
+- [Handoff](#handoff)
 - [Accounts](#accounts)
 - [Settings](#settings)
 - [TV home screen row](#tv-home-screen-row)
@@ -75,7 +76,7 @@ Trailers open in an app able to play them, such as YouTube.
 
 The original file is played as it is, using the TV's hardware decoder. If the device cannot decode the format, the server converts it.
 
-In the player's buttons and its **Settings** menu you find: **Quality**, **Chapters** (if enabled), **Audio**, **Subtitles**, **Sound**, **Speed** (0.5× to 2×), **Start over** and **Playback statistics**.
+In the player's buttons and its **Settings** menu you find: **Continue on…** ([Handoff](#handoff)), **Quality**, **Chapters** (if enabled), **Audio**, **Subtitles**, **Sound**, **Speed** (0.5× to 2×), **Start over** and **Playback statistics**.
 
 - The seek bar shows preview thumbnails when your server has generated them.
 - **Skip intro**, **Skip recap** and **Skip credits** appear when the server provides media segments.
@@ -127,6 +128,12 @@ Everyone watches at normal speed: Lantern only changes it slightly (up to 5%, pi
 ## Remote control from other devices
 
 While Lantern is open and signed in, Jellyfin Web or the mobile app can select it as a playback device, start a video and control playback.
+
+## Handoff
+
+During playback, open **Settings → Continue on…** in the player and pick a device: playback stops on the TV and continues there from the same position, with the same version, audio track and subtitles. It works the other way round from the [desktop app](desktop.md#handoff), as long as Lantern is on the TV's screen.
+
+The playback speed only follows to another Lantern. An image subtitle (PGS, VobSub…) handed to the TV is burned in by the server. **Continue on…** is not shown in a SyncPlay group.
 
 ## Accounts
 

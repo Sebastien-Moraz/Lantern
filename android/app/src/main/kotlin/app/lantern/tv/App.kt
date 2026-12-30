@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
 import app.lantern.tv.jellyfin.AesGcmTokenCipher
+import app.lantern.tv.jellyfin.AskedTracks
 import app.lantern.tv.jellyfin.Client
 import app.lantern.tv.jellyfin.Item
 import app.lantern.tv.jellyfin.JSON
@@ -274,6 +275,7 @@ data class Prefs(
  * `sourceId`: version to play (see `Item.source`).
  * `entry`: opened by the SyncPlay group, for this entry of its queue.
  * `item`: the title with its files, when the page that opens the player has just loaded it.
+ * `tracks`: those asked for by the device that hands its playback off.
  */
 class PlayerScreen(
     val itemId: String,
@@ -281,7 +283,17 @@ class PlayerScreen(
     val sourceId: String? = null,
     val entry: String? = null,
     val item: Item? = null,
-) : Screen()
+    val tracks: AskedTracks = AskedTracks(),
+) : Screen() {
+    /** Speed asked for by another device; the player may not be there yet. */
+    var rate by mutableStateOf<AskedRate?>(null)
+}
+
+/** A speed asked for by another device, and when (the same one asked for twice counts twice). */
+class AskedRate(val value: Double, private val at: Long = System.nanoTime()) {
+    /** Received so little before a title that it goes with it. */
+    fun isRecent(now: Long = System.nanoTime()): Boolean = now - at < 5_000_000_000
+}
 
 /** Rows of the home page. `library`: name of the library whose latest additions they are. */
 @kotlinx.serialization.Serializable
@@ -566,10 +578,24 @@ object App {
     /** Commands of another Jellyfin client for the playback on screen (followed by `Player`). */
     val remoteCommands = remote.asSharedFlow()
 
+    /** The last speed asked for by another device, until a title is. */
+    private var earlyRate: AskedRate? = null
+
     /** A command of another Jellyfin client; without a playback, only `Play` does something. */
     fun onRemote(command: RemoteCommand) {
         when (command) {
-            is RemoteCommand.Play -> playFromTv(command.itemId, command.startSecs)
+            is RemoteCommand.Play -> {
+                playFromTv(command.itemId, command.startSecs, command.sourceId, command.tracks)
+                (stack.lastOrNull() as? PlayerScreen)?.rate = earlyRate?.takeIf { it.isRecent() }
+                earlyRate = null
+            }
+            // (a group plays at the normal speed)
+            is RemoteCommand.SetPlaybackRate -> if (sync == null) {
+                // (it should follow its title, but may also come right before)
+                val rate = AskedRate(command.rate)
+                earlyRate = rate
+                (stack.lastOrNull() as? PlayerScreen)?.rate = rate
+            }
             is RemoteCommand.SyncPlay -> sync?.let {
                 if (sameId(it.group.groupId, command.command.groupId)) it.events.tryEmit(GroupEvent.Command(command.command))
             }
@@ -648,13 +674,13 @@ object App {
 
     /**
      * Plays a title chosen on the TV's home screen or from another Jellyfin client, in place
-     * of what was playing. `startSecs`: see `PlayerScreen.start`.
+     * of what was playing. `startSecs`, `sourceId`, `tracks`: see `PlayerScreen`.
      */
-    fun playFromTv(itemId: String, startSecs: Double? = null) {
+    fun playFromTv(itemId: String, startSecs: Double? = null, sourceId: String? = null, tracks: AskedTracks = AskedTracks()) {
         if (!client.session.loggedIn) return
-        sync?.let { return it.launch(itemId, startSecs, null) }
+        sync?.let { return it.launch(itemId, startSecs, sourceId) }
         while (stack.lastOrNull() is PlayerScreen) stack.removeAt(stack.lastIndex)
-        open(PlayerScreen(itemId, startSecs))
+        open(PlayerScreen(itemId, startSecs, sourceId, tracks = tracks))
     }
 
     /** Shows a screen; in a SyncPlay group, a title is launched for everyone instead. */

@@ -1,4 +1,4 @@
-//! Settings menu: quality (Jellyfin), statistics, keyboard shortcuts, shaders, HDR → SDR,
+//! Settings menu: other devices, quality (Jellyfin), statistics, keyboard shortcuts, shaders, HDR → SDR,
 //! speed, sound processing, audio tracks, subtitles and chapters.
 
 use super::*;
@@ -126,6 +126,9 @@ impl Player {
                 let quality_row = self.jellyfin.as_ref().map(|_| {
                     row("m-quality", Icon::Hd, tr("Qualité", "Quality"), self.quality_label(), Menu::Quality, cx)
                 });
+                let devices_row = self.can_hand_off().then(|| {
+                    row("m-devices", Icon::Tv, tr("Continuer sur…", "Continue on…"), String::new(), Menu::Devices, cx)
+                });
                 let chapters = self.chapters();
                 let chapters_row = (!chapters.is_empty()).then(|| {
                     let name = current_chapter(chapters, self.st.pos).map(|i| chapter_label(chapters, i));
@@ -142,10 +145,11 @@ impl Player {
                     let value = format!("{} · {}", g.group_name, g.participants.len());
                     row("m-group", Icon::Users, "SyncPlay", value, Menu::Group, cx)
                 });
-                // order from the mockup: group (if any), quality, chapters, audio, subtitles, speed,
+                // order from the mockup: group (if any) or another device, quality, chapters, audio, subtitles, speed,
                 // shaders, HDR → SDR, statistics, shortcuts, then starting over
                 group_row
                     .into_iter()
+                    .chain(devices_row)
                     .chain(quality_row)
                     .chain(chapters_row)
                     .chain([
@@ -354,6 +358,42 @@ impl Player {
                             .child(tr("Quitter le groupe", "Leave the group"))
                             .into_any_element(),
                     );
+                }
+                v
+            }
+            Menu::Devices => {
+                let mut v = vec![header(tr("Continuer sur…", "Continue on…"), cx).into_any_element()];
+                let note = |t: String| {
+                    div().px(px(10.)).py(px(6.)).text_color(theme::c(theme::T3)).child(t).into_any_element()
+                };
+                match &self.devices {
+                    None => v.push(note(tr("Recherche des appareils…", "Looking for devices…").into())),
+                    Some(Err(e)) => v.push(note(e.clone())),
+                    Some(Ok(found)) if found.is_empty() => {
+                        v.push(note(tr("Aucun autre appareil Lantern ouvert", "No other open device found").into()))
+                    }
+                    Some(Ok(found)) => v.extend(found.iter().enumerate().map(|(i, target)| {
+                        let chosen = target.clone();
+                        item(format!("device-{i}").into())
+                            .on_click(cx.listener(move |this, _, w, cx| this.hand_off(chosen.clone(), w, cx)))
+                            .child(icon(Icon::Tv, 20.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().truncate().child(target.device_name.clone()))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(theme::c(theme::T3))
+                                            .child(target.client_name.clone()),
+                                    ),
+                            )
+                            .into_any_element()
+                    })),
                 }
                 v
             }

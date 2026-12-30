@@ -42,7 +42,17 @@ sealed interface RemoteCommand {
     data object Stop : RemoteCommand
     data object NextTrack : RemoteCommand
     data class Seek(val secs: Double) : RemoteCommand
-    data class Play(val itemId: String, val startSecs: Double) : RemoteCommand
+
+    /** Plays the version `sourceId` of an item, with these tracks. What is not given is chosen here. */
+    data class Play(
+        val itemId: String,
+        val startSecs: Double,
+        val sourceId: String? = null,
+        val tracks: AskedTracks = AskedTracks(),
+    ) : RemoteCommand
+
+    /** Playback speed, sent by another Lantern along with `Play`. */
+    data class SetPlaybackRate(val rate: Double) : RemoteCommand
 
     /** Command for every player of the SyncPlay group. */
     data class SyncPlay(val command: SyncPlayCommand) : RemoteCommand
@@ -76,7 +86,20 @@ internal fun remoteCommand(message: JsonObject): RemoteCommand? {
             // a list may be sent whole, with the place to start from
             val id = ids.getOrNull(text("StartIndex")?.toIntOrNull() ?: 0) ?: ids.firstOrNull()
             // (clients leave the position out to play from the beginning)
-            (id as? JsonPrimitive)?.contentOrNull?.let { RemoteCommand.Play(it, secs("StartPositionTicks") ?: 0.0) }
+            (id as? JsonPrimitive)?.contentOrNull?.let {
+                RemoteCommand.Play(
+                    it,
+                    secs("StartPositionTicks") ?: 0.0,
+                    text("MediaSourceId")?.ifEmpty { null },
+                    AskedTracks(text("AudioStreamIndex")?.toIntOrNull(), text("SubtitleStreamIndex")?.toIntOrNull()),
+                )
+            }
+        }
+        // (see `liveEvent` for the messages of the plugin)
+        "GeneralCommand" -> {
+            if (text("Name") != "SendString") return null
+            val sent = ((data["Arguments"] as? JsonObject)?.get("String") as? JsonPrimitive)?.contentOrNull
+            sent?.let { parseRate(it) }?.let { RemoteCommand.SetPlaybackRate(it) }
         }
         // (one this version does not know is left out)
         "SyncPlayCommand" -> runCatching { JSON.decodeFromJsonElement(SyncPlayCommand.serializer(), data) }

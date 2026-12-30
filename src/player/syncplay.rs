@@ -507,7 +507,8 @@ impl Player {
         let item = Item { id: current.item_id, ..Default::default() };
         self.error = None;
         self.retry = None;
-        self.open_jellyfin(item, source, queue.start_position_ticks as f64 / TICKS_PER_SEC, window, cx);
+        let start = queue.start_position_ticks as f64 / TICKS_PER_SEC;
+        self.open_jellyfin(item, source, start, Default::default(), window, cx);
     }
 
     /// What a member of the group has just done.

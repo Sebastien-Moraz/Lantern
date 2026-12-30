@@ -13,6 +13,7 @@
 - [Local files and URLs](#local-files-and-urls)
 - [SyncPlay](#syncplay)
 - [Remote control](#remote-control)
+- [Handoff](#handoff)
 - [Preferences](#preferences)
 - [Keyboard and mouse](#keyboard-and-mouse)
 - [Command line](#command-line)
@@ -98,7 +99,7 @@ Filters apply immediately. **Reset filters** clears them. They start fresh each 
 
 The bar at the bottom has the seek bar (with buffered range and preview thumbnails when your server has generated them), play/pause, −10 s, +10 s, next episode, volume (up to 130 %), the time (click it to show the remaining time), subtitles, the settings gear and fullscreen.
 
-The gear menu holds: **Quality**, **Chapters** (if [enabled](#preferences)), **Audio**, **Subtitles**, **Sound**, **Speed** (0.25× to 2×), **Shaders**, **Statistics**, **Keyboard shortcuts** and **Start over**. In a SyncPlay group it also shows the group.
+The gear menu holds: **Continue on…** ([Handoff](#handoff)), **Quality**, **Chapters** (if [enabled](#preferences)), **Audio**, **Subtitles**, **Sound**, **Speed** (0.25× to 2×), **Shaders**, **Statistics**, **Keyboard shortcuts** and **Start over**. In a SyncPlay group it also shows the group.
 
 ### Direct play and transcoding
 
@@ -211,6 +212,14 @@ With the [server plugin](server-plugin.md#syncplay-events-and-reactions), you al
 ## Remote control
 
 While Lantern is open and signed in, Jellyfin Web or the mobile app can pick it as a playback device and send it a video, then play, pause, stop, seek or jump to the next episode. Volume cannot be controlled remotely.
+
+## Handoff
+
+Start on the computer, finish on the TV, or the other way round. During playback, open **gear → Continue on…** and pick a device: playback stops here and continues there from the same position, with the same version, audio track and subtitles.
+
+- The other device must be signed in to the same Jellyfin server with its app open. Lantern devices are listed first. No server plugin is needed.
+- Other Jellyfin clients that accept remote control are listed too. The playback speed only follows to another Lantern.
+- **Continue on…** is not shown for local files, nor in a SyncPlay group.
 
 ## Preferences
 

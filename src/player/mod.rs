@@ -117,8 +117,8 @@ impl SeekHold {
 /// Playback to restart after an error.
 #[derive(Clone)]
 enum Retry {
-    /// Item, version (`None`: the first one), position.
-    Jellyfin(Box<crate::jellyfin::Item>, Option<String>, f64),
+    /// Item, version (`None`: the first one), position, tracks asked for.
+    Jellyfin(Box<crate::jellyfin::Item>, Option<String>, f64, crate::jellyfin::tracks::Asked),
     Local(String),
 }
 
@@ -135,6 +135,7 @@ enum Menu {
     Sound,
     Chapters,
     Group,
+    Devices,
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +225,12 @@ pub struct Player {
     play_seq: u64,
     /// `play_seq` of the playback whose stream is being asked of the server.
     opening: Option<u64>,
+    /// Speed another device asked for, for the title being opened (instead of the preferred one).
+    opening_rate: Option<f64>,
+    /// The last speed another device asked for, and when: its title may only come after it.
+    early_rate: Option<(f64, Instant)>,
+    /// Devices the playback can go on on ("Continuer sur…" menu); `None` while they are looked for.
+    devices: Option<Result<Vec<crate::jellyfin::RemoteSession>, String>>,
     /// Next episode being prepared, or ready, while its card shows.
     next_up: Option<jellyfin::NextUp>,
     /// Playback reports on their way to the server.
@@ -452,6 +459,9 @@ impl Player {
             preparing: false,
             play_seq: 0,
             opening: None,
+            opening_rate: None,
+            early_rate: None,
+            devices: None,
             next_up: None,
             reports: reports::Reports::new(),
             disk: disk::Disk::new(),
@@ -874,7 +884,10 @@ impl Player {
     /// error dialog, with what is needed to retry at the last position.
     fn playback_failed(&mut self, detail: String, cx: &mut Context<Self>) {
         self.retry = match &self.jellyfin {
-            Some(j) => Some(Retry::Jellyfin(Box::new(j.item.clone()), Some(j.source.id.clone()), j.last_pos)),
+            Some(j) => {
+                let (item, source) = (Box::new(j.item.clone()), Some(j.source.id.clone()));
+                Some(Retry::Jellyfin(item, source, j.last_pos, j.tracks_now(&self.tracks)))
+            }
             None => self.last_local.clone().map(Retry::Local),
         };
         self.error = Some(detail.into());

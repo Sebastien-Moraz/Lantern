@@ -62,6 +62,35 @@ class ClientTest {
     }
 
     @Test
+    fun `the devices this account can drive are asked for`() = runBlocking {
+        answer("""[{"Id":"me","DeviceId":"device1","Client":"Lantern","SupportsRemoteControl":true},
+            {"Id":"s1","DeviceId":"pc","DeviceName":"Bureau","Client":"Lantern","SupportsRemoteControl":true}]""")
+        assertEquals(listOf(RemoteSession("s1", "Bureau", "Lantern", true)), client.listSessions())
+        val request = server.takeRequest()
+        assertEquals("GET /Sessions?controllableByUserId=user1", "${request.method} ${request.target}")
+    }
+
+    @Test
+    fun `a playback is handed off with all it needs`() = runBlocking {
+        answer("", 204)
+        client.sendPlayCommand("s1", "film", 905_000_000, "v2", 2, NO_SUBTITLE)
+        val full = server.takeRequest()
+        assertEquals(
+            "POST /Sessions/s1/Playing?PlayCommand=PlayNow&ItemIds=film&StartPositionTicks=905000000" +
+                "&MediaSourceId=v2&AudioStreamIndex=2&SubtitleStreamIndex=-1",
+            "${full.method} ${full.target}",
+        )
+        answer("", 204)
+        client.sendPlayCommand("s1", "film", -5)
+        assertEquals("/Sessions/s1/Playing?PlayCommand=PlayNow&ItemIds=film&StartPositionTicks=0", server.takeRequest().target)
+        answer("", 204)
+        client.sendPlaybackRate("s1", 1.5)
+        val rate = server.takeRequest()
+        assertEquals("POST /Sessions/s1/Command", "${rate.method} ${rate.target}")
+        assertEquals("""{"Name":"SendString","Arguments":{"String":"lantern:rate:1.5"}}""", rate.body!!.utf8())
+    }
+
+    @Test
     fun `a refused token is told apart from other errors`() = runBlocking {
         for ((code, unauthorized) in listOf(401 to true, 500 to false)) {
             answer("oops", code)
